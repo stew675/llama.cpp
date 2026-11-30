@@ -265,6 +265,7 @@ constexpr int ggml_cuda_fattn_native_type_from_kernel() {
 
 // Is the DIAGONAL typed instance for this K/V type compiled?  Since D104 a tile/mma instance is a
 // (type_K, type_V) pair, and a dispatcher whose pair was not compiled falls back to f16-f16 WITH the
+// guards are the same set, so the two cannot disagree about whether the scratch exists.
 static inline bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_F16:     return GGML_CUDA_FA_F16_F16;
@@ -288,6 +289,7 @@ static inline ggml_type ggml_cuda_fattn_native_ggml_type(const int native_type) 
 }
 
 // instantiation (the runtime K/V switch in fattn-tile.cu, since D104 the diagonal typed instance the
+// dispatch selects) and the F16 scratch sizing (ggml_cuda_flash_attn_ext_get_alloc_size, fattn.cu).  They drifted three times
 // (the missing q4_0 arm, the mixed-K/V NaNs, the missing RDNA2 bf16 scratch), so the selection is
 // this one function now: "the allocator and the launcher agree" is a property of the code, not of a
 // comment.  bf16 only where the hardware reads it natively; otherwise the native dequant arm (the
@@ -305,7 +307,13 @@ static inline ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const g
 
 // The tile pair an OPERAND SET takes, which for an indexed-bias op is always F16 (upstream #33063).
 //
+// Upstream's biased launch stages BOTH operands (need_f16 = true) and applies the bias at the KQ level,
+// hs=128 nh=2 gqa=3 kv=768 nb=7 n_stream=2 sinks=1 q8_0 and q4_0, exact-size K/V; forcing the F16 pair,
+// biased kernels were validated on, and no delivery model is an indexed-bias op, so the native win is
+// The two call sites (the dispatcher and the node's scratch sizing) share this one function, which is
+// what keeps `need_f16_K/V` and the scratch honest (TODO 71).
 static inline ggml_type ggml_cuda_fattn_tile_type_op(const ggml_tensor * K, const ggml_tensor * V,
+        const int cc, const bool indexed_bias) {
     return indexed_bias ? GGML_TYPE_F16 : ggml_cuda_fattn_tile_type(K, V, cc);
 }
 

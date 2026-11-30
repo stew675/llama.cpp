@@ -41,6 +41,10 @@
     const auto type = (cparams.flash_attn || force_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
 
+void llm_graph_input_kq_derived::set_input(const llama_ubatch * ubatch) {
+
+bool llm_graph_input_kq_derived::can_reuse(const llm_graph_params & params) {
+
     return res;
 }
 
@@ -3172,6 +3176,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         // the mask: the two cannot both apply, and ggml_flash_attn_ext_set_bias asserts that the
         // port the bias was folded into a fresh mask node in build_attn(), so the derived form could
         // never be keyed to it; keeping the lookup unguarded would make it reach a mask-less node.)
+        const auto it = bias == nullptr ? kq_derived.find(kq_mask) : kq_derived.end();
         if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);

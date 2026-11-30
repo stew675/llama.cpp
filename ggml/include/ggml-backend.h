@@ -413,7 +413,9 @@ extern "C" {
     //   reduce_scatter: src[i] = backend i's partial sum (whole tensor), dst[i] = its slice of the sum
     //                   (elements [offsets[i], offsets[i] + nelements(dst[i]))).
     //   all_gather    : src[i] = backend i's slice, dst[i] = the whole tensor, slice r lands at offsets[r].
+    typedef bool   (*ggml_backend_comm_reduce_scatter_tensor_t)(void * comm_ctx, struct ggml_tensor ** src,
                                                                 struct ggml_tensor ** dst, const int64_t * offsets);
+    typedef bool   (*ggml_backend_comm_all_gather_tensor_t)(void * comm_ctx, struct ggml_tensor ** src,
                                                             struct ggml_tensor ** dst, const int64_t * offsets);
 
     // Split buffer type for tensor parallelism (old)

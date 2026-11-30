@@ -74,6 +74,7 @@ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for bet
 //     ntj = ceil(n_tokens*n_expert_used / tile_width) + n_experts
 // blocks in the grid: the entries at < ntj - n_experts are the tile-aligned tiles indexed by their column
 // position, and the last n_experts entries ("between the seams") hold each expert's remaining columns.
+static __device__ __forceinline__ void mm_ids_write_tile_spec(
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int expert, const int nex_prev, const int n_dumped,
         const uint3 tile_width, const int n_tokens, const int n_expert_used) {
     if (tile_spec == nullptr) {
@@ -267,6 +268,7 @@ static __global__ void mm_ids_helper(
 //
 // An expert id may repeat within a token's row: every occurrence is an independent destination column and
 // gets its own compact row, which is why the scatter is per (token, iex) slot and not per token.
+static __global__ void __launch_bounds__(1024) mm_ids_helper_512_10(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, int32_t * __restrict__ expert_bounds,
         const int n_tokens, const int nchannels_y,
@@ -415,6 +417,7 @@ void ggml_cuda_launch_mm_ids_helper(
 // Re-seam a tile_spec for a second tile width without repeating the compaction.  `expert_bounds` is what the
 // single helper launch already wrote (expert -> first compact column, with the total at [n_experts]), so one
 // this width -- the two-pass walk over `ids` is the only thing skipped (TODO #301).
+static __global__ void mm_id_retile_kernel(
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int32_t * __restrict__ expert_bounds,
         const int n_tokens, const int n_expert_used, const uint3 tile_width) {
     if (threadIdx.x != 0) {
@@ -425,6 +428,8 @@ void ggml_cuda_launch_mm_ids_helper(
     const int it_compact = expert_bounds[expert + 1] - nex_prev;
     mm_ids_write_tile_spec(tile_spec, expert, nex_prev, it_compact, tile_width, n_tokens, n_expert_used);
 }
+
+void ggml_cuda_launch_mm_id_retile(
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int tile_width, cudaStream_t stream) {
     if (tile_spec == nullptr || expert_bounds == nullptr) {

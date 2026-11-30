@@ -43,6 +43,7 @@ static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne
 // unit, and the row index comes from the grid, so there is no integer division at all; `cpy_scalar` above does
 // three divisions and three modulos per ELEMENT.  Bit-identical (same type, whole F32 elements per unit).
 // Measured on gfx1201: a 47 MiB qwen4exp indexer-cache copy 0.10 -> 0.02 ms.
+static __global__ void cpy_2d_vec16(const char * GGML_CUDA_RESTRICT cx, char * GGML_CUDA_RESTRICT cdst,
         const int64_t n_units, const int64_t height, const int64_t spitch, const int64_t dpitch) {
     ggml_cuda_pdl_lc();
 
@@ -60,6 +61,7 @@ static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne
 
 // Byte-wise strided row copy: the fallback for ggml_cuda_cpy_2d_rows when the 16-byte alignment does not hold.
 // One block per row, a grid-stride walk over the row's bytes (the caller chunks the rows to the grid's y limit).
+static __global__ void cpy_2d_rows_bytes(const char * GGML_CUDA_RESTRICT cx, char * GGML_CUDA_RESTRICT cdst,
         const int64_t width, const int64_t spitch, const int64_t dpitch) {
     const int64_t row = blockIdx.y;
     const char * s = cx + row*spitch;

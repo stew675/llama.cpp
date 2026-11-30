@@ -236,6 +236,8 @@ extern "C" {
         // (optional) op-offload H2D staging (issue #50 WIP): overlap a whole-tensor host->device
         // weight upload with the previous split's compute.  `stage_buffer` returns a device buffer of
         // host->device copy into `dst` on the backend's auxiliary copy stream and records `ev` there;
+        // `stage_wait` makes that copy stream wait for `ev` (recorded on the main stream); `stage_d2d`
+        // copies the staged bytes to their destination on the main stream.  A backend that does not
         // (optional) like `stage_upload`, but for a split upload whose device slice is strided in the
         // source weight: the device owns `n_copies` blocks of `width` bytes, `stride_src` apart, starting
         // `offset` bytes into the contiguous host source `src`.  The implementation assembles the compacted
@@ -243,6 +245,7 @@ extern "C" {
         // `src_pinned` is true when `src` is device-accessible pinned host memory (a GPU host buffer, not
         // the pageable model mmap), which lets a backend copy the strided slice directly with a 2-D H2D
         // instead of staging the whole contiguous range.
+        void   (*stage_wait)  (ggml_backend_t backend, ggml_backend_event_t ev);
         // (optional) measured H2D bandwidth in GB/s (one-off calibration, cached); 0 if unknown.  The
         // scheduler uses it to pick the staging gate (a narrow link needs a wider batch).
         float  (*stage_h2d_gbps)(ggml_backend_t backend);
@@ -357,12 +360,15 @@ extern "C" {
         // -- so an unimplemented, declining or failing hook can only be slower, never wrong.  APPENDED so the
         // other backends' positional initializers stay valid (NULL).
         bool (*moe_cache_prefill_stream)(ggml_backend_t backend, const struct ggml_tensor * weight,
+                                         const struct ggml_tensor * weight_cpy, const void * used,
                                          int64_t n_expert, int64_t n_tok);
 
         // wide band, the slab's reserved transport region, or the allocator).  The scheduler calls it at the
         // prefill -> decode transition -- a graph with no host-weight staging at all -- so the pipeline buffers hand
         // their VRAM back to the slab, and therefore to the ARENA, for decode-only operation.  APPENDED so the other
         // backends' positional initializers stay valid (NULL = the backend keeps its slots).
+        void (*stage_release)(ggml_backend_t backend, int slot);
+
         // (optional) wip/flash-next-prefill: how much of this backend's host-resident expert set the device could
         // actually KEEP (`covered` = slots the arena/cache can hold, `host` = one copy of the set), in bytes.  The
         // prefill ubatch, `(host - covered)`.  It is the same figure the MoE census prints as "resident <x> MiB
@@ -468,6 +474,8 @@ extern "C" {
         // pipeline's buffers).  Armed during prefill (the region is not the arena's), disarmed at the prefill ->
         // decode transition (returned to the arena, so a decode-only stretch gets the VRAM back).  Appended like
         // the fields above, so every backend that does not set it is zero-initialized.
+        void (*slab_stage_set)(ggml_backend_dev_t dev, bool arm);
+
         // the allocator can place the transport region above it.  Appended like the fields above.
         // (optional) wip/first-prefill-latency: reserve the wide (prefill) work region before the MoE
         // Appended like the fields above, so backends that do not set it are zero-initialized.
@@ -476,6 +484,8 @@ extern "C" {
         // base 0.  Appended like the fields above, so backends that do not set it are zero-initialized.
         // (optional) wip/moe-verify-fusions (narrow-2): route this context's COMPUTE allocations to the
         // pinned narrow-2 region (the MTP draft).  Appended like the fields above.
+        void (*slab_compute_narrow2)(ggml_backend_dev_t dev, bool enable);
+
         // (optional) wip/host-expert-dio-cache: enable the bounded pinned host pool and register the
         // on-disk source of a host-resident expert tensor.  Routed through the device API so libllama
         // does not forward-declare a ggml-cuda symbol (issue #130).  Appended like the fields above,
@@ -483,6 +493,8 @@ extern "C" {
         // (optional) allocate this context's COMPUTE buffers outside the slab and without the chunk
         // quantization: for a buffer the slab never serves (the MTP draft's second scheduler).  Appended like
         // the fields above, so backends that do not set it are zero-initialized.
+        void (*slab_compute_plain)(ggml_backend_dev_t dev, bool enable);
+
         // pipeline's buffers), or 0 when the slab has none carved.  `llama_context` uses it to skip the narrow ->
         // wide compute-buffer drop when there is no region to arm (the drop would only churn the layout).  Appended
         // like the fields above, so every backend that does not set it is zero-initialized.
@@ -518,12 +530,15 @@ extern "C" {
         // arena sizing -- which fills EVERY registered table -- reads a freed master: a host memcpy SIGSEGV
         // second llama-bench test, which reloads the model because its params differ).  APPENDED at the very
         // end for the positional-initializer reason above; zero-initialized for backends that do not set it.
+        void (*moe_cache_forget)(ggml_backend_dev_t dev);
+
         // (optional) wip/host-expert-tier: the persisted per-expert heat prior, exposed so the model loader
         // can fill the pinned host-master tier in DESCENDING HOTNESS (the budget is usually smaller than the
         // host expert set, so which tensors get pinned decides whether the tier is worth its bytes).  `open`
         // sum for one tensor, or -1 when the sidecar has no record of it.  APPENDED at the very end for the
         // positional-initializer reason above; zero-initialized for backends that do not set them, so a
         // backend that does not answer simply leaves the loader in its own tensor order.
+        void    (*moe_heat_open)(ggml_backend_dev_t dev, const char * model_path);
         // means the model was loaded with O_DIRECT, so the pool must fill the same way; 0 means a mapped
         // bypassed the page cache contradicted it (measured on a 113 GB model at `-ncmoe 48 -lme 60`:
         // O_DIRECT chosen from a MemAvailable heuristic read 95.20 GiB off the drive at 2 785 MiB/s during

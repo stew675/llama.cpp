@@ -225,6 +225,7 @@ bool ggml_cuda_gdn_store_match_at_concat(const ggml_cgraph * cgraph, int i, ggml
 // One thread a channel, 256 a block, one block row a sequence; the q / k blocks (channels below 2 nk 128, a multiple of 256)
 // hold two whole heads.
 // and each thread reads its three state values before it writes any slot.
+static __global__ void __launch_bounds__(256) gdn_conv_store_kernel(
         const float * state, const int32_t * __restrict__ state_ids, const int64_t state_row,
         const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ y,
         float * __restrict__ q_out, float * __restrict__ k_out, char * slots, const int64_t slot_nb1, const int64_t slot_nb3,

@@ -158,6 +158,12 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
+    bool has_kv_pool() const;
+    bool kv_pool_serves(uint32_t n_rows) const;
+    ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_pool(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * build_kv_pool_resolve(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * wids, int32_t il) const;
+    ggml_tensor * build_kv_pool_drop(ggml_context * ctx, ggml_tensor * wids, int32_t il) const;
 
     bool get_has_shift() const;
 
@@ -433,6 +439,13 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+
+    bool has_kv_pool() const;
+    ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_pool(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * build_kv_pool_resolve(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * wids, int32_t il) const;
+    bool kv_pool_serves(uint32_t n_rows) const;
+    ggml_tensor * build_kv_pool_drop(ggml_context * ctx, ggml_tensor * wids, int32_t il) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

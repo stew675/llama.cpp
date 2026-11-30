@@ -604,6 +604,7 @@ struct ggml_cuda_unroll<1> {
 //   * upstream's `ec3dac264` ddp/ds_swizzle arm (`-DGGML_HIP_WARP_REDUCE_UPSTREAM`): quad_perm for the
 //     offsets 1-2, `row_half_mirror` for 4, `row_ror:8` for 8, `ds_swizzle` swap16 for 16 on wave32 and
 //     `row_bcast`+`wave_ror:1` on wave64.  The same butterfly with the offsets applied in the OPPOSITE
+//     order (1,2,4,8,16), so its result differs from the delivery's in the last bits.  OFF by default
 //   * the plain `__shfl_xor` loop: every non-HIP backend, and what `-DGGML_HIP_NO_DPP_XOR` selects.  That
 // `only_lane0_is_used` is upstream's `ec3dac264` capability.  It is honoured by upstream's arm (the wave64
 // result -- a superset of "lane 0 only".  The choice is build-time on purpose: a device-side RUNTIME gate for
@@ -671,6 +672,7 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
         return x;
     }
 #elif defined(GGML_CUDA_DPP_XOR)
+    // the delivery's arm (default) -- offsets applied 16,8,4,2,1, i.e. __shfl_xor's own order
     static_assert(width <= 32, "wave32 DPP butterfly");
     GGML_UNUSED(only_lane0_is_used); // this arm already leaves every lane with the correct result
     if constexpr (width >= 32) { x += ggml_cuda_xor_lane<16>(x); }
@@ -1696,6 +1698,7 @@ struct ggml_cuda_graph_key {
 
 struct ggml_cuda_graph_key_hash {
         h ^= std::hash<int64_t>()(k.n_tokens) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<const void *>()(k.first_weight_ptr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= std::hash<uint64_t>()(k.shape_sig) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         return h;
     }
@@ -1837,6 +1840,7 @@ struct ggml_backend_cuda_context {
     // backend's streams -- the loader's `-lm none` async uploader creates its own meta backend and
     // `hipEventSynchronize` with `hipErrorUnknown`.
     struct splice_pin_slot {
+        void *      buf = nullptr;
         cudaEvent_t ev  = nullptr;
     };
     std::vector<splice_pin_slot> splice_pin_ring;
@@ -1963,6 +1967,7 @@ struct ggml_backend_cuda_context {
     bool                mwr_fold_log      = false;  // the MWR_DEBUG census lines for this fold
     const ggml_cgraph * mwr_done_graph   = nullptr;
     int                 mwr_done_idx     = -1;
+    // Q norm+rope deferred to its layer's K norm+rope node (one rms_norm_mul_rope_f32_qk_pair launch): the Q chain at
     // qk_pend_i of qk_pend_graph, the K chain at qk_pend_j
     const ggml_cgraph * qk_pend_graph = nullptr;
     int                 qk_pend_i     = -1;
@@ -1970,6 +1975,7 @@ struct ggml_backend_cuda_context {
     // (expert slot, 32-row group) counters of the fused MoE gate/up -> Q8_1 publish (mul_mat_vec_q_moe); self-resetting
     int * moe_red_counters() {
         if (moe_red_cnt == nullptr) {
+            CUDA_CHECK(ggml_cuda_device_malloc((void **) &moe_red_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_MOE_RED_CNT*sizeof(int), device));
             CUDA_CHECK(cudaMemsetAsync(moe_red_cnt, 0, GGML_CUDA_MAX_STREAMS*GGML_CUDA_MOE_RED_CNT*sizeof(int), stream()));
         }
         return moe_red_cnt + curr_stream_no*GGML_CUDA_MOE_RED_CNT;
@@ -1977,6 +1983,7 @@ struct ggml_backend_cuda_context {
 
     int * moe_glu_q8_counters() {
         if (moe_glu_q8_cnt == nullptr) {
+            CUDA_CHECK(ggml_cuda_device_malloc((void **) &moe_glu_q8_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_MOE_GLU_Q8_CNT*sizeof(int), device));
             CUDA_CHECK(cudaMemsetAsync(moe_glu_q8_cnt, 0, GGML_CUDA_MAX_STREAMS*GGML_CUDA_MOE_GLU_Q8_CNT*sizeof(int), stream()));
         }
         return moe_glu_q8_cnt + curr_stream_no*GGML_CUDA_MOE_GLU_Q8_CNT;
@@ -1984,6 +1991,7 @@ struct ggml_backend_cuda_context {
 
     int * hc_q8_counters() {
         if (hc_q8_cnt == nullptr) {
+            CUDA_CHECK(ggml_cuda_device_malloc((void **) &hc_q8_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_Q8_CNT*sizeof(int), device));
             CUDA_CHECK(cudaMemsetAsync(hc_q8_cnt, 0, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_Q8_CNT*sizeof(int), stream()));
         }
         return hc_q8_cnt + curr_stream_no*GGML_CUDA_HC_Q8_CNT;
@@ -1991,6 +1999,7 @@ struct ggml_backend_cuda_context {
 
     unsigned int * hc_down_done_counters() {
         if (hc_down_done == nullptr) {
+            CUDA_CHECK(ggml_cuda_device_malloc((void **) &hc_down_done, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_DOWN_DONE*sizeof(unsigned int), device));
             CUDA_CHECK(cudaMemset(hc_down_done, 0, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_DOWN_DONE*sizeof(unsigned int)));
             CUDA_CHECK(cudaDeviceSynchronize());
         }
@@ -2015,6 +2024,7 @@ struct ggml_backend_cuda_context {
     std::vector<q8_1_cache_entry> q8_1_cache;
     size_t q8_1_arena_pos = 0;
 
+    void q8_1_cache_clear() {
         q8_1_cache.clear();
         q8_1_arena_pos = 0;
     }
@@ -2023,6 +2033,7 @@ struct ggml_backend_cuda_context {
     // otherwise allocates a new one from the arena and records it. The buffer
     // is valid until the next q8_1_cache_clear().
     // into the previous one when it continues it contiguously; out = (n, s) pairs, padded with (1, 0).
+    static void q8_1_rows_canon(int64_t ne11, int64_t ne12, int64_t ne13, int64_t s11, int64_t s12, int64_t s13, int64_t out[6]) {
         const int64_t ne[3] = { ne11, ne12, ne13 };
         const int64_t st[3] = { s11, s12, s13 };
         int k = 0;
@@ -2074,6 +2085,7 @@ struct ggml_backend_cuda_context {
             // Issue/TODO #42: go through the shared helper, not a bare cudaMalloc -- it yields the
             // lowest-priority MoE expert-cache arena on OOM instead of aborting the run (measured: this
             // exact allocation was the one that failed when the arena held the last free VRAM).
+            CUDA_CHECK(ggml_cuda_device_malloc((void **) &new_arena, new_size, device));
             if (q8_1_arena != nullptr) {
                 CUDA_CHECK(cudaMemcpy(new_arena, q8_1_arena, q8_1_arena_pos, cudaMemcpyDeviceToDevice));
                 // Captured CUDA/HIP graphs keep pointers into the old arena, and the multi-token graph that
@@ -2101,6 +2113,7 @@ struct ggml_backend_cuda_context {
     // this the kernel faults (MEMORY_APERTURE_VIOLATION) or silently reads reused memory.
     // Log the layout and return false so the caller aborts.  A pointer fully outside the
     // buffer is not this fault class (some buffer types keep the data elsewhere): let it run.
+    static bool q8_1_src_range_ok(const ggml_tensor * src, const void * src_d) {
         if (src == nullptr || src_d == nullptr) {
             return true;
         }
@@ -2129,6 +2142,8 @@ struct ggml_backend_cuda_context {
             GGML_LOG_ERROR("%s: q8_1 source out of range (stale pointer?): tensor '%s' data=%p, root '%s' "
                          "data=%p, buffer=[%p, %p), bytes=%zu, ne=(%lld, %lld, %lld, %lld), "
                          "nb=(%llu, %llu, %llu, %llu)\n",
+                         __func__, src->name, (const void *) src_d, root->name, (const void *) root->data,
+                         (const void *) base, (const void *) (base + bsize), bytes,
                          (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2], (long long) src->ne[3],
                          (unsigned long long) src->nb[0], (unsigned long long) src->nb[1], (unsigned long long) src->nb[2],
                          (unsigned long long) src->nb[3]);
@@ -2261,6 +2276,7 @@ struct ggml_backend_cuda_context {
             // (~762 MiB on the field GSQ config, more on a wide-ubatch config) and returns its bytes to
             // the arena on the prefill -> decode transition, exactly like the ring and the wide view.
             if (ggml_cuda_slab_active(device)) {
+                void * p = ggml_cuda_slab_wide_aux_alloc(device, want, &gen);
                 if (p != nullptr) {
                     if (fattn_stage[stream_no] != nullptr && !fattn_stage_slab[stream_no]) {
                         ggml_cuda_graph_mem_freed(device);   // captured graphs may read the old arena
@@ -2281,6 +2297,7 @@ struct ggml_backend_cuda_context {
                     if (cudaMalloc(&new_arena, want) == cudaSuccess) {
                         alloc_size = want;
                     } else {
+                        (void) cudaGetLastError(); // clear the sticky error, fall back to the growth step
                     }
                 }
             }
@@ -2300,6 +2317,7 @@ struct ggml_backend_cuda_context {
                     return nullptr;
                 }
                 if (cudaMalloc(&new_arena, new_size) != cudaSuccess) {
+                    (void) cudaGetLastError(); // clear the sticky error
                     if (!fattn_stage_oom_warned) {
                         fattn_stage_oom_warned = true;
                         GGML_LOG_WARN("%s: not enough free device memory for a %zu MiB FA prefill staging "
@@ -2490,6 +2508,7 @@ struct ggml_backend_cuda_context {
     // A slab-served slot lives INSIDE the transport region, i.e. in the work band, which `arena_free` cannot
     // reclaim (it only serves the arena's own range) -- the region's bump cursor is what makes the space reusable,
     // prefill would find the region exhausted and silently stream from the host.
+    void h2d_stage_release(int slot) {
         GGML_ASSERT(slot >= 0 && slot < H2D_STAGE_SLOTS);
         if (h2d_stage[slot] == nullptr) {
             return;
@@ -2526,6 +2545,7 @@ struct ggml_backend_cuda_context {
                 // `ggml_cuda_slab_arena_alloc_transient`.
                 if (cap > 0) {
                     const size_t want = cap >= new_size ? cap : new_size;
+                    void * p = ggml_cuda_slab_arena_alloc_transient(device, want);
                     if (p != nullptr) {
                         // held.  The slab branch used to return before the cudaFree below, so the old block
                         // was neither freed nor counted (h2d_stage_total still subtracted `old_size`).
@@ -2593,7 +2613,9 @@ struct ggml_backend_cuda_context {
                 h2d_stage[slot]      = nullptr;
                 h2d_stage_size[slot] = 0;
             }
+            void * p = nullptr;
             if (cudaMalloc(&p, new_size) != cudaSuccess) {
+                (void) cudaGetLastError(); // clear the sticky error
                 return nullptr;
             }
             h2d_stage[slot]      = p;
@@ -2610,6 +2632,8 @@ struct ggml_backend_cuda_context {
         }
         return h2d_stage[slot];
     }
+
+    void h2d_stage_free() {
         for (int s = 0; s < H2D_STAGE_SLOTS; ++s) {
             if (h2d_stage[s] != nullptr) {
                 if (!h2d_stage_slab[s]) {
@@ -2656,11 +2680,14 @@ struct ggml_backend_cuda_context {
                 h2d_pin[slot]      = nullptr;
                 h2d_pin_size[slot] = 0;
             }
+            void * p = nullptr;
+                (void) cudaGetLastError(); // clear the sticky error
                 return nullptr;
             }
             h2d_pin[slot]      = p;
         if (h2d_pin_ev[slot] == nullptr) {
             if (cudaEventCreateWithFlags(&h2d_pin_ev[slot], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
                 return nullptr;
             }
         }
@@ -2680,6 +2707,8 @@ struct ggml_backend_cuda_context {
             h2d_scratch_ptr  = nullptr;
             h2d_scratch_size = 0;
         }
+        void * p = nullptr;
+            (void) cudaGetLastError(); // clear the sticky error
             return nullptr;
         }
         h2d_scratch_ptr  = p;
@@ -2754,10 +2783,13 @@ struct ggml_backend_cuda_context {
     // `hc_live=0` can be told apart from an arm that never makes a copy at all.
     size_t pool_stack_hc_made = 0;
 
+    void pool_stack_pop_dead() {
         while (!pool_stack.empty() && pool_stack.back().dead) {
             pool_stack.back().del(pool_stack.back().obj);
             pool_stack.pop_back();
         }
+    }
+    void pool_stack_kill(void * obj) {
         if (obj == nullptr) {
             return;
         }
@@ -2768,6 +2800,7 @@ struct ggml_backend_cuda_context {
         }
         pool_stack_pop_dead();
     }
+    void pool_stack_release_all() {
             pool_stack[i].del(pool_stack[i].obj);
         }
         pool_stack.clear();
@@ -2778,6 +2811,7 @@ struct ggml_backend_cuda_context {
     // reaches its end, i.e. before the per-graph caches are yielded.  The per-kind counts are LIVE entries
     // (still keyed and in use); `dead` is the pile of KILLED entries that could not reach the top -- the
     // LIFO-blocked class behind issue #290 -- and `bytes` is what the graph really still holds (live + dead).
+    void pool_stack_census() {
         static const bool on = [] {
             const char * e = getenv("GGML_CUDA_POOL_STACK_CENSUS");
             return e != nullptr && atoi(e) != 0;
@@ -2815,8 +2849,10 @@ struct ggml_backend_cuda_context {
         std::unique_ptr<ggml_cuda_pool_alloc<nv_bfloat16>> buf;
     } bf16_src1_cache;
 
+    static void bf16_src1_buf_del(void * p) {
         delete (ggml_cuda_pool_alloc<nv_bfloat16> *) p;
     }
+    void bf16_src1_cache_clear() {
         bf16_src1_cache.src1 = nullptr;
         bf16_src1_cache.data = nullptr;
         bf16_src1_cache.cap  = 0;
@@ -2916,6 +2952,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
 
 // src[2+i] for MUL_MAT and src[3+i] for MUL_MAT_ID).  The delivery's fused arms (mmvq/mmq/mvf/MMB gate+up,
 // the +bias and +MUL folds) do not thread it into their kernels, so a SCALED matmul is not fused here: the
+// row).  Every validated model here is unscaled, so this costs the delivery nothing; threading the scale into
 static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
     return t != nullptr && (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(t, 0) != nullptr;
 }
@@ -2934,6 +2971,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_scale = nullptr;
     const ggml_tensor * gate_scale = nullptr;
     // when set (with glu_op == GGML_GLU_OP_NONE), the gate result is written
+    // to this separate destination instead of being combined into the main output
     const ggml_tensor * dst_gate = nullptr;
     // SSM conv-input fusion: the matmul output is the last row of an
     // interleaved [conv_kernel_size, channels] conv input. The kernel writes
@@ -3123,6 +3161,7 @@ struct ggml_cuda_wide_scratch {
     }
         n = n_;
         if (n > 0 && ggml_cuda_slab_wide_available(device)) {
+            void * p = ggml_cuda_slab_wide_aux_alloc(device, n * sizeof(T), &gen);
             if (p != nullptr) {
                 ptr  = (T *) p;
                 slab = true;

@@ -17,13 +17,19 @@
 // cap -- otherwise a launch with ncols_dst > cap fails outright.
 template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
 __launch_bounds__(MMVQ_MOE_MAX_BATCH_SIZE*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_moe(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride, const uint32_t nchannels_dst,
+        const void * cold_base, const uint32_t n_res_cold,
         const uint32_t cold_channel_stride, const uint32_t cold_row_stride,
+        const void * cold_gate_base, const uint32_t cold_gate_n_res,
         const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride) {
+    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     float         * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -43,6 +49,7 @@ __launch_bounds__(MMVQ_MOE_MAX_BATCH_SIZE*ggml_cuda_get_physical_warp_size(), 1)
 
     // fuse gate, bias, scales, and glu_op into the up projection
     bool use_gate = false;
+    const void  * vgate      = nullptr;
     const float * x_bias     = nullptr;
     const float * gate_bias  = nullptr;
     const float * x_scale    = nullptr;
@@ -95,12 +102,14 @@ __launch_bounds__(MMVQ_MOE_MAX_BATCH_SIZE*ggml_cuda_get_physical_warp_size(), 1)
     // uses the host pitch.  The default (cold_base == nullptr, n_res_cold == 0) leaves the resident-only
     // 1a contract untouched.
     const bool     cold      = !shared_expert && cold_base != nullptr && channel_x_raw >= n_res_cold;
+    const void *   vx_use    = cold ? cold_base : vx;
     const uint32_t channel_x = shared_expert ? 0u : (cold ? (channel_x_raw - n_res_cold) : channel_x_raw);
     const uint32_t stride_channel_x_use = cold ? cold_channel_stride : stride_channel_x;
     const uint32_t stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
     // The fused gate lane is a SEPARATE expert table with its own host geometry (same raw routing id,
     // but its own slot count and pinned host master), so resolve it independently of the up lane.
     const bool     gate_cold        = !shared_expert && cold_gate_base != nullptr && channel_x_raw >= cold_gate_n_res;
+    const void *   vgate_use        = gate_cold ? cold_gate_base : vgate;
     const uint32_t gate_channel_x   = shared_expert ? 0u : (gate_cold ? (channel_x_raw - cold_gate_n_res) : channel_x_raw);
     const uint32_t gate_channel_x_st = gate_cold ? cold_gate_channel_stride : stride_channel_x;
     const uint32_t gate_row_x_st     = (gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
@@ -370,6 +379,8 @@ __launch_bounds__(MMVQ_MOE_MAX_BATCH_SIZE*ggml_cuda_get_physical_warp_size(), 1)
 }
 
 template <ggml_type type>
+void mul_mat_vec_q_moe_launch(
+        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
@@ -382,9 +393,13 @@ template <ggml_type type>
     // kernel.  The default lookup misses and the kernel gets (nullptr, 0, 0, 0): the resident-only 1a
     // contract, unchanged.  The fused gate lane is a different table/arena, so resolve its cold geometry
     // too (without it the fused kernel would index the compact gate arena with a cold (host) expert id).
+    void *  cold_base  = nullptr;
     int64_t n_res_cold = 0;
+    void *  cold_gate_base     = nullptr;
     int64_t cold_gate_n_res    = 0;
+        (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
         if (cold_base != nullptr && fusion.gate != nullptr) {
+            (void) moe_cache_get_cold(fusion.gate, &cold_gate_base, &cold_gate_n_res,
                                       &cold_gate_channel_bytes, &cold_gate_row_bytes);
         }
     }
@@ -489,6 +504,8 @@ template <ggml_type type>
 // The dense dispatch (mmvq.cu) instantiates the surrounding per-type switch, so every
 // type it can reach must have its MoE launch specialization available here.
 #define GGML_CUDA_MMVQ_MOE_INSTANTIATE(TYPE) \
+    template void mul_mat_vec_q_moe_launch<TYPE>( \
+        const void *, const void *, const int32_t *, const ggml_cuda_mm_fusion_args_device, float *, \
         const uint32_t, const uint3, const uint32_t, const uint32_t, const uint32_t, const uint32_t, \
         const uint32_t, const uint32_t, const uint32_t, const uint32_t, const uint32_t, const int, \
         const int, cudaStream_t);

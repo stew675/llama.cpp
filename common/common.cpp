@@ -1428,6 +1428,7 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
+common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool preload_draft) {
 
     llama_model * model = res->model();
     if (model == NULL) {

@@ -37,4 +37,5 @@ bool ggml_cuda_mmf32_enabled(int cc);
 bool ggml_cuda_mmf32_supported(int cc, int64_t m, int64_t n, int64_t k, int64_t ldc);
 
 // Launch.  Requires ggml_cuda_mmf32_supported() to have returned true.
+void ggml_cuda_mul_mat_f32_skinny(ggml_backend_cuda_context & ctx, int64_t m, int64_t n, int64_t k,
                                   int64_t ldc, const float * x, const float * y, float * dst);

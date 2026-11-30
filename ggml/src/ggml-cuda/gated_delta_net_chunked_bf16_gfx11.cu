@@ -188,10 +188,12 @@ __device__ __forceinline__ gdn_v8f gdn_mma(gdn_v8bf a, gdn_v8bf b, gdn_v8f c) {
 // Store the 8 acc elements into an LDS row [row][col0 + ...] as bf16. gfx12: two 8-byte
 // stores (contiguous columns); gfx11: 8 scalar stores (columns 2e+hi). Implemented as
 // __device__ functions (preprocessor directives are illegal inside #define bodies).
+__device__ __forceinline__ void gdn_store_acc8_b16(unsigned short * row, int col0,
                                                    const float * acc, int hi) {
 #pragma unroll
     for (int e = 0; e < 8; ++e) row[col0 + 2 * e + hi] = gdn_f2bf(acc[e]);
 }
+__device__ __forceinline__ void gdn_store_acc8_f32(float * ptr, int base,
                                                    const float * acc, int hi) {
 #pragma unroll
     for (int e = 0; e < 8; ++e) ptr[base + 2 * e + hi] = acc[e];
@@ -236,6 +238,7 @@ __device__ __forceinline__ void gdn_kkt_tile(int ti, int * mt, int * nt) {
 }
 
 template <int HG_RATIO>
+__global__ static void __launch_bounds__(GDN_BF16_KKT_NTHR)
 gdn_bf16_kkt_cuda(
         const float * __restrict__ k,       // [S_v, H_k, T, N] fp32
         const float * __restrict__ g,       // [1, H, T, N] fp32
@@ -422,6 +425,7 @@ gdn_bf16_kkt_cuda(
 // ---------------------------------------------------------------------------------------------
 // Write the state accumulator to s.S (B-operand storage for the next chunk's U = K@S).
 // The k-rows are 2e+hi apart on gfx11 (interleaved acc), contiguous on gfx12.
+__device__ __forceinline__ void gdn_swrite(unsigned short (*S)[GDN_BF16_KP],
                                            const gdn_v8f * St, int kt0, int vt0, int lo, int hi) {
 #pragma unroll
     for (int t = 0; t < GDN_BF16_NST; ++t) {
@@ -448,6 +452,7 @@ struct gdn_bf16_scan_smem {
 #define GDN_BF16_NKB (GDN_BF16_BT * GDN_BF16_KD / (GDN_BF16_NTHR * GDN_BF16_PFW))
 #define GDN_BF16_NVB (GDN_BF16_BT * GDN_BF16_BV / (GDN_BF16_NTHR * GDN_BF16_PFW))
 
+__global__ static void __launch_bounds__(GDN_BF16_NTHR)
 gdn_bf16_scan_cuda(
         const float * __restrict__ q,       // [S_v, H_k, T, N] fp32
         const float * __restrict__ k,       // [S_v, H_k, T, N] fp32
@@ -862,9 +867,11 @@ gdn_bf16_scan_cuda(
 // runtime-cc dispatch never launches these on non-RDNA3 hardware; they exist only so the
 // host-pass launch stubs in the launchers below link on every arch.
 template <int HG_RATIO>
+__global__ static void gdn_bf16_kkt_cuda(
         const float * __restrict__ k, const float * __restrict__ g, const float * __restrict__ beta,
         unsigned short * __restrict__ A_sc, int64_t H, int64_t H_k, int64_t n_tokens,
         int64_t n_seqs, int64_t sq1, int64_t sq2, int64_t sq3, int dbg) {}
+__global__ static void gdn_bf16_scan_cuda(
         const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
         const float * __restrict__ g, const float * __restrict__ beta, const float * __restrict__ state_in,
         float * __restrict__ attn_out, float * __restrict__ state_out,

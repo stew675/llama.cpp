@@ -209,6 +209,7 @@ __device__ __forceinline__ void gdn_kkt_tile(int ti, int * mt, int * nt) {
 }
 
 template <int HG_RATIO>
+__global__ static void __launch_bounds__(GDN_BF16_KKT_NTHR)
 gdn_bf16_kkt_cuda(
         const float * __restrict__ k,       // [S_v, H_k, T, N] fp32
         const float * __restrict__ g,       // [1, H, T, N] fp32
@@ -412,6 +413,7 @@ struct gdn_bf16_scan_smem {
 #define GDN_BF16_NKB (GDN_BF16_BT * GDN_BF16_KD / (GDN_BF16_NTHR * GDN_BF16_PFW))
 #define GDN_BF16_NVB (GDN_BF16_BT * GDN_BF16_BV / (GDN_BF16_NTHR * GDN_BF16_PFW))
 
+__global__ static void __launch_bounds__(GDN_BF16_NTHR)
 gdn_bf16_scan_cuda(
         const float * __restrict__ q,       // [S_v, H_k, T, N] fp32
         const float * __restrict__ k,       // [S_v, H_k, T, N] fp32
@@ -844,9 +846,11 @@ gdn_bf16_scan_cuda(
 // The runtime-cc dispatch never launches these on non-RDNA4 hardware; they exist only so the
 // host-pass launch stubs in the launchers below link on every arch.
 template <int HG_RATIO>
+__global__ static void gdn_bf16_kkt_cuda(
         const float * __restrict__ k, const float * __restrict__ g, const float * __restrict__ beta,
         unsigned short * __restrict__ A_sc, int64_t H, int64_t H_k, int64_t n_tokens,
         int64_t n_seqs, int64_t sq1, int64_t sq2, int64_t sq3, int dbg) {}
+__global__ static void gdn_bf16_scan_cuda(
         const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
         const float * __restrict__ g, const float * __restrict__ beta, const float * __restrict__ state_in,
         float * __restrict__ attn_out, float * __restrict__ state_out,

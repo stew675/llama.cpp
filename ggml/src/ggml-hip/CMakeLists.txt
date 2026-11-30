@@ -61,6 +61,7 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
 list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
+# per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
@@ -157,6 +158,8 @@ if (NOT GGML_BACKEND_DL)
 endif()
 
 add_compile_definitions(GGML_USE_HIP)
+
+# GGML_USE_HIP must also be visible to the main libraries: src/llama-arch.cpp's
 # qwen4exp tensor-split gate reads it.  ggml_add_backend() only publishes the
 # GGML_USE_<backend> macro on the `ggml` target when GGML_BACKEND_DL is OFF, so
 # a dynamic-backend build (e.g. the published containers) would otherwise

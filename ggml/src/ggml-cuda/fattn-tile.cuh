@@ -422,6 +422,7 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
 // It stays a function of its own BESIDE the loader matrix (fattn-common.cuh) rather than becoming a
 // typed instances stage every non-F16 pair through the F16 conversion), and this loader is addressed
 template<ggml_type type_KV, int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
         const int stride_KV, const int el_off, const int i_sup) {
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
@@ -1526,6 +1527,9 @@ static __global__ void flash_attn_tile(
 template <bool use_logit_softcap>
 void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+extern template void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<false>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<true >(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 // Default ON (the delivery's default-on policy): `GGML_HIP_FA_TILE_GQA6_FOLD=0` is the kill switch, read
 // once per process.  DIAGNOSTIC.md §8 is the catalogue entry.
 static inline bool ggml_cuda_fattn_tile_gqa6_fold_enabled() {
@@ -1541,6 +1545,8 @@ static inline void ggml_cuda_fattn_tile_gqa6_fold_census(const int cc, const int
         GGML_LOG_INFO("%s: padded GQA-6 tile fold ON (cc 0x%x, n_q %d, ncols1 1 / ncols2 8)\n", __func__, cc, n_q);
         return true;
     }();
+    (void) logged;
+}
 
 template <int DKQ, int DV, int ncols2, bool use_logit_softcap, ggml_type type_K, ggml_type type_V, bool bias_indexed, bool use_kv_rows>
 static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1549,7 +1555,11 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     const ggml_tensor * V = dst->src[2];
 
     // Per operand: a K (or V) whose type is not the instance's own is converted to it by the launcher.
+    const bool need_f16_K = K->type != type_K;
+    const bool need_f16_V = V->type != type_V;
+
     // The instance's own native read type, per operand.  FATTN_KV_NATIVE_NONE = the launcher stages.
+    // kv_native_kernel override for the whole launch: a diagonal instance (the only pair the host
     constexpr int kv_native_cap_K =
         type_K == GGML_TYPE_BF16 ? FATTN_KV_NATIVE_BF16 : ggml_cuda_fattn_native_type_from_kernel<type_K>();
     constexpr int kv_native_cap_V =

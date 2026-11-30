@@ -46,6 +46,7 @@ static __device__ __forceinline__ float mwr_acc(const float sum, const float x, 
 // n_embd % 4 != 0, where a vectorized kernel could neither cover the trailing 1-3
 // columns nor assume per-row alignment.
 template <bool exact>
+static __global__ void moe_weighted_reduction_f32_vec4(const float * __restrict__ experts,
                                                        const float * __restrict__ expert_scale,
                                                        const float * __restrict__ weights,
                                                        float * __restrict__ dst,
@@ -89,6 +90,7 @@ template <bool exact>
 // tensor metadata stays F32 while the bytes are BF16 - the caller checks ggml_cuda_mmb_is_bf16_only.
 static __device__ __forceinline__ float moe_bf2f(const uint16_t h) { return __uint_as_float(((uint32_t) h) << 16); }
 
+static __global__ void moe_weighted_reduction_bf16_v4(const uint16_t * __restrict__ experts,
                                                       const float * __restrict__ expert_scale,
                                                       const float * __restrict__ weights,
                                                       float * __restrict__ dst,
@@ -131,6 +133,7 @@ __device__ __forceinline__ uint16_t moe_f2bf(const float f) {
 
 // BF16 in, BF16 out: the only consumer is the fused HC combine, which reads block_out as BF16.
 // `merge` (the other operand of the shared-expert ADD, F32) is folded into the same pass when set.
+static __global__ void moe_weighted_reduction_bf16_v4_out(const uint16_t * __restrict__ experts,
                                                           const float * __restrict__ expert_scale,
                                                           const float * __restrict__ weights,
                                                           uint16_t * __restrict__ dst,
@@ -171,6 +174,7 @@ __device__ __forceinline__ uint16_t moe_f2bf(const float f) {
 }
 
 // F32 experts, BF16 out (same merge semantics as above)
+static __global__ void moe_weighted_reduction_f32in_bf16out_v4(const float * __restrict__ experts,
                                                                const float * __restrict__ expert_scale,
                                                                const float * __restrict__ weights,
                                                                uint16_t * __restrict__ dst,
@@ -398,6 +402,7 @@ int ggml_cuda_moe_weighted_reduction_try_fuse(ggml_backend_cuda_context & ctx, c
 void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_MWR_FOLD"); return e == nullptr || atoi(e) != 0; }();
     static const bool disable_mwr = [] { const char * e = getenv("GGML_CUDA_DISABLE_MWR"); return e != nullptr && std::atoi(e); }();
+    (void) ggml_cuda_mwr_exact();   // names the arm under GGML_CUDA_MWR_DEBUG even when both paths are switched off
     ctx.mwr_fold_experts = nullptr;
     const ggml_tensor * node = cgraph->nodes[i];
     if (!on || disable_mwr || node->op != GGML_OP_MUL_MAT_ID || node->type != GGML_TYPE_F32 || node->ne[2] != 1 ||

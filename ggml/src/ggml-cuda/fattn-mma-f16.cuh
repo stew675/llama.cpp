@@ -372,6 +372,7 @@ static __host__ fattn_mma_config ggml_cuda_fattn_mma_get_config(const int DKQ, c
 
 static constexpr __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config(const int DKQ, const int DV, const int ncols, const int ncols2 = 1,
         const bool band_wide = false) {
+    (void) ncols2;
 #if defined(AMPERE_MMA_AVAILABLE)
     return ggml_cuda_fattn_mma_get_config_ampere(DKQ, DV, ncols);
 #elif defined(TURING_MMA_AVAILABLE)
@@ -551,6 +552,7 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
 // not its index -- see the same parameter in flash_attn_ext_f16_load_tile_impl.
 template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, bool use_sparse,
          bool use_indices = false>
+static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_native(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int el_off, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -614,6 +616,7 @@ template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa
 // round-to-nearest), so the arithmetic is unchanged.  Same (i, k) thread/chunk mapping as the q8_0
 // loader above.
 template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, bool use_sparse, bool use_indices = false>
+static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_bf16(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int el_off, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -671,11 +674,14 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
 
 // `type_KV` is the INSTANCE's K/V type for this operand (D104: the type is compile-time, the arm choice
 // is not).  `kv_native_type` still says whether the launcher handed the raw cache (decode/verify) or an
+// F16 staging copy (prefill) -- that is a per-launch decision, and both arms stay compiled.
          bool use_indices>
+static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_impl(
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
         const int kv_native_type) {
     // The launcher's per-operand decision is WHETHER this operand is native; the instance's own type
+    // says WHICH arm reads it.  For every pair the host dispatch compiles, the two agree -- the launch
     // T-30's structure is untouched: this whole function is the DENSE arm (inlined, `use_indices`
     // false, so `k_VKQ_0 + i` stays affine) and flash_attn_ext_f16_load_tile_rows is the __noinline__
     if (kv_native_type != FATTN_KV_NATIVE_NONE) {
@@ -757,12 +763,16 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
 // multi-sequence unified KV, mutually exclusive with sparse -- see the assert in fattn-common.cuh) and letting
 // the compiler inline BOTH specialisations into one loop costs 16 B/thread of scratch and 25 % of the kernel on
 // the shapes that do not use it (TODO #302: 19.6 -> 14.6 ms on 30B-A3B pp512 with the indirection gone).
+static __device__ __noinline__ void flash_attn_ext_f16_load_tile_rows(
+        const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
         const int kv_native_type) {
     flash_attn_ext_f16_load_tile_impl<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, true>
         (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type);
 }
+static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
+        const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
         const int kv_native_type) {
@@ -923,6 +933,7 @@ struct flash_attn_ext_f16_band_batch {
 };
 
 template<int nwarps, int nbatch_fa, int D2, bool oob_check>
+static __device__ __forceinline__ void flash_attn_ext_f16_band_fetch(
         flash_attn_ext_f16_band_batch<nwarps, nbatch_fa, D2> & batch, const char * const __restrict__ KV, const int stride_KV,
         const int el_off, const int k_VKQ_0, const int i_sup) {
     using batch_t = flash_attn_ext_f16_band_batch<nwarps, nbatch_fa, D2>;
@@ -938,6 +949,7 @@ template<int nwarps, int nbatch_fa, int D2, bool oob_check>
 }
 
 template<int stride_tile, int nwarps, int nbatch_fa, int D2>
+static __device__ __forceinline__ void flash_attn_ext_f16_band_stage(
         const flash_attn_ext_f16_band_batch<nwarps, nbatch_fa, D2> & batch, half2 * const __restrict__ tile_KV) {
     using batch_t = flash_attn_ext_f16_band_batch<nwarps, nbatch_fa, D2>;
     constexpr int h2_per_chunk = 16/sizeof(half2);
@@ -1041,6 +1053,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const int k_VKQ_sup, const kq_derived_t derived, const fattn_kv_native_t kv_native,
         // RDNA4 band fetch-ahead (see flash_attn_ext_f16_band_depth): the caller's ring of fetched batches, which holds
         // the first batches of this iteration when band_on, and the next iteration's kb0 (-1: none).
+        void * const band_ring_v = nullptr, const bool band_on = false, const int band_kb0_next = -1) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     constexpr int  warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int  ncols           = ncols1 * ncols2;
@@ -1778,6 +1791,7 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 };
 #endif // defined(TURING_MMA_AVAILABLE)
 
+    bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup,
     bool band_fetch_ahead = false, bool band_wide = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,
@@ -3028,6 +3042,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     const bool async_kv_preload = nstages == 2 && !use_sparse;
     // Per operand: the arm THIS instance compiled for that operand's own type (D104's typed instances
     // an operand this instance has no arm for -- the f16-f16 fallback of an uncompiled pair -- reads
+    // NONE and takes the classic F16 conversion, which is the scratch the node reserved.
     constexpr int kv_native_cap_K =
         type_K == GGML_TYPE_BF16 ? FATTN_KV_NATIVE_BF16 : ggml_cuda_fattn_native_type_from_kernel<type_K>();
     constexpr int kv_native_cap_V =

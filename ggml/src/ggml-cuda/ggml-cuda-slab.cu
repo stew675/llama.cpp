@@ -58,14 +58,19 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
 
     CUmemGenericAllocationHandle handle;
     if (cuMemCreate(&handle, aligned, &prop, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
         return false;
     }
     // Every step below is checked explicitly rather than with CU_CHECK: a failure must leave the caller
     // on that (it is offered to every device, including ones whose driver refuses part of this sequence).
     if (cuMemMap(addr, aligned, 0, handle, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cuMemRelease(handle);
         return false;
     }
     if (cuMemRelease(handle) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cuMemUnmap(addr, aligned);
         return false;
     }
 
@@ -102,10 +107,13 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
     // returned `invalid argument` or faulted the GPU.  A refused peer keeps owner access only, and copies
     // between those devices stage through host memory (see `ggml_cuda_slab_peer_copy_ok`).
     if (cuMemSetAccess(addr, aligned, &access.front(), 1) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cuMemUnmap(addr, aligned);
         return false;
     }
     uint32_t granted = 1u << (uint32_t) phys;
         if (cuMemSetAccess(addr, aligned, &access[i], 1) != cudaSuccess) {
+            (void) cudaGetLastError();
             static std::set<std::pair<int,int>> warned;
             if (warned.insert({ device, (int) access[i].location.id }).second) {
                 GGML_LOG_WARN("%s: device %d: the driver refused peer access to the %.2f GiB slab range for "
@@ -833,6 +841,7 @@ size_t ggml_cuda_slab_chunk_size(int device) {
 void * ggml_cuda_slab_work_base(int device) {
     std::lock_guard<std::mutex> lock(g_slab_mutex);
     const ggml_cuda_slab & s = g_slabs[device];
+    return s.inited ? (void *) s.base : nullptr;
 }
 
 size_t ggml_cuda_slab_work_size(int device) {
@@ -874,6 +883,7 @@ bool ggml_cuda_slab_extend(int device) {
     }
     ggml_cuda_set_device(device);
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
         return false;
     }
     if (free_b <= headroom + s.chunk) {
@@ -963,6 +973,7 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
     }
     ggml_cuda_set_device(device);
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
         s.declined       = true;
         s.decline_reason = "cudaMemGetInfo failed";
         return false;
@@ -1013,6 +1024,7 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
                     ? (free_b - ggml_cuda_slab_headroom_bytes()) / s.chunk * s.chunk
                     : want;
     s.mapped = want;
+        (void) cudaGetLastError();
         return false;
     }
     if (!ggml_cuda_vmm_map_phys(device, s.base, s.mapped, &s.peer_mask)) {
@@ -1058,6 +1070,7 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
 // alloc).  Removing it lowers the floor the boundary may shrink to; the actual shrink happens on the next
 // `work_alloc`, which knows the new need.
 //
+// This is a MULTISET, not a flag: more than one compute buffer is live at a time (the main context and the
 // boundary was wide was handed the wide range, so the graph allocator may have laid its tensors out
 // anywhere in it.
 // boundary may shrink to; the actual shrink happens on the next `work_alloc`, which knows the new need.
@@ -1213,13 +1226,17 @@ static void * ggml_cuda_slab_narrow2_alloc(int device, size_t need) {
             ggml_cuda_slab & s = g_slabs[device];
             top  = s.mapped;
         }
+        slab_engine_evict_tables(device, (void *) (uintptr_t) (base + off),
+                                 (void *) (uintptr_t) (base + top));
     }
+    void * ret = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_slab_mutex);
         ggml_cuda_slab & s = g_slabs[device];
         ggml_cuda_slab_narrow2_commit_locked(device, s, need);
         if (s.narrow2_floor != 0 && ggml_cuda_slab_up(need, s.chunk) <= s.narrow2_floor) {
             s.narrow2_live++;
+            ret = (void *) (uintptr_t) ((char *) s.base + s.narrow2_off);
             if (ggml_cuda_work_alloc_debug()) {
                 GGML_LOG_WARN("NARROW2_ALLOC dev=%d need=%.1f MiB off=%.1f MiB live=%d\n",
                     device, (double) need/1048576.0, (double) s.narrow2_off/1048576.0, s.narrow2_live);
@@ -1249,11 +1266,14 @@ void ggml_cuda_slab_narrow2_floor(int device, size_t bytes) {
             ggml_cuda_slab & s = g_slabs[device];
             top  = s.mapped;
         }
+        slab_engine_evict_tables(device, (void *) (uintptr_t) (base + off),
+                                 (void *) (uintptr_t) (base + top));
     }
     std::lock_guard<std::mutex> lock(g_slab_mutex);
     ggml_cuda_slab_narrow2_commit_locked(device, g_slabs[device], bytes);
 }
 
+// This is a MULTISET, not a flag: more than one compute buffer is live at a time (the main context and the
 // arena re-took chunks that view was still using: MTP acceptance 0.010, `////` output).
 void ggml_cuda_slab_work_release(int device, size_t off, size_t need) {
     std::lock_guard<std::mutex> lock(g_slab_mutex);
@@ -1313,6 +1333,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
             }
             s.work_needs.insert(ggml_cuda_slab_up(need, s.chunk));
             // Provisional base 0: the first reserve is the WIDE one, before the narrow floor exists.
+            return (void *) s.base;
         }
         // Establish the fixed narrow floor: the first reserve smaller than the boundary (the
         // prefill -> decode drop re-reserves the decode/verify layout there).  Its stage region then sits
@@ -1505,6 +1526,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
             }
             s.wide_armed = s.stage_requested && s.narrow_floor > 0 && s.boundary >= contrib;
             s.work_needs.insert(contrib);
+            return (void *) (uintptr_t) ((char *) s.base + ret_off);
         }
         lo   = s.boundary;
         hi   = target;
@@ -1512,6 +1534,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
     }
     if (move) {
         // Evict everything the arena still holds in [lo, hi).  MUST run without `g_slab_mutex`.
+        slab_engine_evict_tables(device, (void *) (uintptr_t) ((char *) base + lo), (void *) (uintptr_t) ((char *) base + hi));
         std::lock_guard<std::mutex> lock(g_slab_mutex);
         ggml_cuda_slab & s = g_slabs[device];
         if (s.inited && hi > s.boundary) {
@@ -1533,6 +1556,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
             s.wide_armed = s.stage_requested && s.narrow_floor > 0 && s.boundary >= contrib;
             s.work_needs.insert(contrib);
         }
+        return (void *) (uintptr_t) ((char *) base + ret_off);
     }
     return nullptr;
 }
@@ -1559,6 +1583,7 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
         if (run_sz > want) {
             s.arena_free[run_off] = run_sz - want;
         }
+        return (void *) (uintptr_t) ((char *) s.base + (run_off + run_sz - want));
     }
 }
 
@@ -1641,6 +1666,7 @@ static void ggml_cuda_slab_log_stats_locked(int device, const char * tag) {
     // this, every device's line repeats the first device's figure and a per-device shortfall is invisible.
     ggml_cuda_set_device(device);
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
     }
     ggml_cuda_free_min_sample(device, free_b);
     // wip/flash-next-prefill: EVERY field here is one of four kinds of number, and the point of the audit is
@@ -1732,6 +1758,7 @@ void * ggml_cuda_slab_arena_alloc_transient(int device, size_t size) {
         }
         return nullptr;
     }
+    void * p = (void *) (uintptr_t) ((char *) s.base + ggml_cuda_slab_transport_base(s) + s.stage_used);
     s.stage_used += want;
     return p;
 }
@@ -1819,11 +1846,14 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out) 
             if (gen_out != nullptr) {
                 *gen_out = s.wide_aux_gen;
             }
+            return (void *) (uintptr_t) ((char *) s.base + off);
         }
     }
     if (move) {
         // The arena may hold tables in [lo, hi): evict them (this syncs the devices).  MUST run without
         // `g_slab_mutex` (the eviction callback re-enters via `ggml_cuda_slab_arena_free`).
+        slab_engine_evict_tables(device, (void *) (uintptr_t) ((char *) base + lo),
+                                 (void *) (uintptr_t) ((char *) base + hi));
         std::lock_guard<std::mutex> lock(g_slab_mutex);
         ggml_cuda_slab & s = g_slabs[device];
         // Another thread (the MTP draft context's reserve) may have moved the boundary or released the
@@ -1871,6 +1901,7 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out) 
         if (gen_out != nullptr) {
             *gen_out = s.wide_aux_gen;
         }
+        return (void *) (uintptr_t) ((char *) s.base + off);
     }
     return nullptr;
 }

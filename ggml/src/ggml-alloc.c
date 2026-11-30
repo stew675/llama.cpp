@@ -23,6 +23,7 @@
 // 624.97 -> 475.37 MiB of compute buffer, and +7.1 % greedy decode on the 35B-A3B host-expert shape at
 // -ncmoe 40 --host-experts pool (see WORKLOG.md r323 and benchmarks/2026-11-19-glu-inplace.md).  The kernels
 // that write a GLU read the element at index i of BOTH operands before writing index i of the output, so
+// dst == src0 is safe on the CPU (ggml_vec_*glu_*, no restrict), CUDA/HIP (unary_gated_op_kernel), Metal
 // (kernel_*glu), Vulkan/SYCL/WebGPU/OpenCL (one element per invocation).  Only the GATE is ever taken (see
 // ggml_gallocr_allocate_node): a backend whose gated GLU is a chain would break on the up operand.
 // The switch exists for A/B and bisection; text and prefill logits are bit-identical with it on and off
