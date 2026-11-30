@@ -69,6 +69,7 @@ static constexpr int64_t QSA_DECODE_BAND = 8;
 // LLAMA_QSA_DENSE_* values: a token count, optionally K/M/G suffixed.  -1 when unset or invalid.
 static int64_t qsa_env_tokens(const char * name) {
     const char * env = getenv(name);
+    if (env != nullptr && env[0] != '\0') {
         char * end = nullptr;
         const long long v = std::strtoll(env, &end, 10);
         if (end != env && v >= 0) {
@@ -81,6 +82,7 @@ static int64_t qsa_env_tokens(const char * name) {
             }
             return (int64_t) v * mult;
         }
+    }
     return -1;
 }
 
@@ -115,10 +117,12 @@ static int qsa_arch_gfx() {
 // depth text diverge -- was fixed by the per-context HC16 state + whole-graph consumer scan
 // (patches/0023), so the feature is pure with HC16 on.  LLAMA_MTP_SPARSE=0 disables it (plain KV
 // cache + dense draft attention); the decode/verify arm stays opt-in (LLAMA_MTP_SPARSE_DECODE=1).
+static bool qwen4exp_mtp_sparse_enabled() {
     static const bool enabled = [] {
         return env == nullptr || std::atoi(env) != 0;
     }();
     return enabled;
+}
 
 // LLAMA_QSA_OFF=1 forces the dense no-indexer regime everywhere (a plain-dense reference: no
 // indexer store, scoring or sparse selection at any layer).  graph_mtp consults it so the draft
@@ -148,6 +152,32 @@ static bool qwen4exp_qsa_off() {
 // measured the same direction on their Flash-Next head and the other direction on the OLDER Qwen4 head
 // (neutral with the current one), which is what keeps the switch: a head file that prefers upstream's form is
 // one `=0` away.
+static bool qwen4exp_mtp_hnorm_grouped() {
+    static const bool grouped = [] {
+        const char * env = getenv("LLAMA_MTP_HNORM_GROUPED");
+        const bool g = env == nullptr || std::atoi(env) != 0;
+        // the arm taken is logged once, so a mechanism arm can prove which one ran (neither form can be seen
+        // in the target's text)
+        LLAMA_LOG_INFO("qwen4exp_mtp_hnorm_grouped: MTP h norm: %s\n", g
+                ? "the GROUPED per-stream form (the default; LLAMA_MTP_HNORM_GROUPED=0 restores upstream's whole-width form)"
+                : "the WHOLE-WIDTH form (LLAMA_MTP_HNORM_GROUPED=0)");
+        return g;
+    }();
+    return grouped;
+}
+
+// Sequence parallelism (default on, LLAMA_SEQPAR=0: off): in a 2-GPU -sm tensor prefill ubatch the
+// per-token hyper-connection work (DSV4_HC_POST/PRE, their norms and BF16 GEMMs, the shared expert, the residual
+// adds) runs on each GPU's half of the tokens instead of on all tokens on both.  The residual streams stay
+// token-split from layer 0 to the last layer; each block gathers its [n_embd, T] input (all_gather, F32) for the
+// feature-split attention / router / MoE, and the attention and MoE partial sums are reduce-scattered by tokens
+// (token_scatter) instead of all-reduced.  The PLE layers and the last layer (output rows, MTP export) run on the
+// gathered streams as before.  Off (LLAMA_SEQPAR=0, or any case it does not engage for): the graph is unchanged.
+// Not bit-identical to off: the per-token work runs at half the batch width on each device, a rounding-level change
+// (same as changing -ub).  Why it does not engage is logged once per reason (seqpar_not_engaged).
+//   LLAMA_SEQPAR_MIN  smallest ubatch that splits (default 512; an odd ubatch splits ceil/floor, LLAMA_SEQPAR_ODD=0: even only)
+//   LLAMA_SEQPAR_RS   bit 0: reduce-scatter the attention output, bit 1: the MoE output (default 3); a cleared
+//                     bit all-reduces that output and slices it locally (same values, more link bytes)
 static int qwen4exp_seqpar_rs_mask() {
     static const int mask = [] {
         const char * env = getenv("LLAMA_SEQPAR_RS");
@@ -253,9 +283,21 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
     return true;
 }
 
+static ggml_tensor * qsa_get_cell_kq_mask(
         const llm_graph_context & gctx,
         const llama_kv_cache_context * mctx_attn,
         const llm_attn_mask & self_attn_mask,
+        std::map<uint32_t, llama_model_qwen4exp::llm_graph_input_qsa *> & qsa_inps);
+
+// Sparse-draft attention arm.  The draft's dense attention is O(n_q*n_kv) while the sparse cap is
+// top_k + r - 1, but the indexer score + top-k cost is fixed per query, so the sparse arm only
+// pays once the cache is much deeper than the selection budget.  Measured on gfx1151 (qwen4exp
+// IQ4_NL, f16 KV, MTP n3, -b/-ub 2048, this campaign):
+//   prefill  5K -0.9 %, 16K -0.2 %, 40K +1.6 %, 150K +6.9 %  -> sparse above ~32K tokens
+//   decode   16K -13 %, 40K -15 %, 150K -16 %                -> OFF (opt-in for A/B)
+// Both arms still store the indexer keys when they attend dense, so the cache stays complete.
+// LLAMA_MTP_SPARSE_MIN_KV overrides the prefill depth; LLAMA_MTP_SPARSE_DECODE=1 opts the decode/
+// verify band back in (LLAMA_MTP_SPARSE_DECODE_UNTIL then gates it on depth, 0 = whole band).
 static bool qwen4exp_mtp_sparse_arm(int64_t n_tokens, int64_t n_kv,
         const llama_memory_hybrid_idx_context * mctx,
         const llama_cparams & cparams, const llama_hparams & hparams) {
