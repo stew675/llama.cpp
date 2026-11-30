@@ -13173,6 +13173,21 @@ static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev
 // their own would drop the over-commit guard that stops a >RAM load (measured 2026-10-19: 121 GiB resident +
 // 13 GiB swap on a 123 GiB box), so an integrated device answers FALSE there -- byte for byte today's
 // arithmetic.
+static bool ggml_backend_cuda_device_mem_pool_separate(ggml_backend_dev_t dev) {
+    const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
+    if (dev_ctx == nullptr) {
+        return true;
+    }
+    if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
+        return true;   // VRAM on a discrete device: never system RAM, on any platform
+    }
+#if defined(_WIN32)
+    return true;       // WDDM: a dedicated frame-buffer segment (the BIOS/UMA carve-out)
+#else
+    return false;      // GTT: the device allocation IS system RAM
+#endif
+}
+
 static void ggml_backend_cuda_device_gtt_store_report(ggml_backend_dev_t dev, size_t filled_bytes,
         int n_tables, int64_t n_slots) {
     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
@@ -13346,6 +13361,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .gtt_store_arena           = */ ggml_backend_cuda_device_gtt_store_arena,
     /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
     /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
+    /* .mem_pool_separate         = */ ggml_backend_cuda_device_mem_pool_separate,
 };
 
 // backend reg
@@ -13436,6 +13452,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+
+// wip/kv-residency (TODO #117): the KV cache reaches the region buffer type by proc address, so the delivery
+// library gains no new public symbol and a backend without VMM simply does not answer.
+//   ggml_backend_cuda_kv_region_buft : ggml_backend_buffer_type_t (*)(ggml_backend_dev_t)  -- nullptr = no region
+//   ggml_backend_cuda_kv_region_grow : int (*)(ggml_backend_buffer_t, uint32_t n_cells, uint32_t n_used)
+//                                      -- 1 ok, 0 n/a, -1 refused   (n_used = the unpadded extent: the
+//                                      window's spill boundary follows it, the MAPPING follows n_cells)
 static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_for_dev(ggml_backend_dev_t dev) {
     for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
         if (ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i) == dev) {
