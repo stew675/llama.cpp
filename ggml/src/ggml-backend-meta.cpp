@@ -3300,11 +3300,35 @@ struct ggml_backend_meta_context {
                 stage_free_ev[j].resize(stage_n_slots, nullptr);
         }
 
+        // The comm layer (an all-reduce / reduce-scatter domain) lives INSIDE one backend library: it takes
+        // the split's backends, maps each to a device of ITS OWN table and opens one collective rank per
+        // device.  A split whose devices come from more than one library -- a per-arch variant library per
+        // architecture, i.e. a mixed-architecture box -- must therefore NOT reach it: the other library's
+        // backends name devices in an index space this one does not share, so the ranks would be built on
+        // the wrong GPUs (silently, when every position happens to be in range) or abort in
+        // `ggml_cuda_set_device` when one is not (issue #453).  No comm context is created in that case and
+        // the all-reduce takes `allreduce_fallback()` below, which pairs the devices through the generic
+        // per-device copies and the copy-engine event proxy.  One library serving the whole split -- every
+        // homogeneous box, and every plain source build -- is unchanged.
         if (n_devs > 1) {
-            ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
-                ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
-            if (comm_init != nullptr) {
-                comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
+            ggml_backend_reg_t comm_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
+            std::vector<ggml_backend_reg_t> comm_regs = { comm_reg };
+            for (size_t j = 1; j < simple_backends.size(); j++) {
+                ggml_backend_reg_t reg_j = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[j]));
+                if (std::find(comm_regs.begin(), comm_regs.end(), reg_j) == comm_regs.end()) {
+                    comm_regs.push_back(reg_j);
+                }
+            }
+            if (comm_regs.size() == 1) {
+                ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
+                    comm_reg, "ggml_backend_comm_init");
+                if (comm_init != nullptr) {
+                    comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
+                }
+            } else {
+                GGML_LOG_INFO("%s: the split spans %zu backend libraries (one per architecture): no comm domain "
+                              "is created across libraries, the all-reduce uses the generic per-device path "
+                              "(issue #453)\n", __func__, comm_regs.size());
             }
         }
         if (comm_ctx != nullptr) {

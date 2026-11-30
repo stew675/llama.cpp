@@ -124,6 +124,7 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         list(APPEND SRCS "${SRC}")
 
         file(GLOB TILE_SRCS "${DIR}/template-instances/fattn-tile-instance-${COMBINATION}-*.cu")
+        # pair (upstream 94a1e4b72's form, carrying the delivery's whole type set).  D104's decision
         # (option 1, the maintainer's priority) is typed instances for both families, so the mma
         # family's runtime K/V dispatch is gone with its untyped names -- its files carry the
         if (NOT TILE_SRCS)

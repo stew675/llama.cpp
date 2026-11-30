@@ -1726,5 +1726,13 @@ void ggml_cuda_op_mul_mat_vec_q(
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
 }
+                                                                       mm_ids, ctx.device, ctx.stream(),
+    // the weight scale is a matmul operand now, and the MUL / gate / GLU / bias arms do not apply it (#405); the
+    // NVFP4 scale fold arm does (result *= x_scale[channel_x] on the reduced row, as ggml_cuda_op_mul_mat_scale's
+    // post-multiply), so the plain scaled matmul may still take it. GGML_CUDA_MMVQ_SCALE_FOLD=0: separate pass again.
+    static const bool scale_fold_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_SCALE_FOLD"); return e == nullptr || atoi(e) != 0; }();
+    if (ggml_cuda_mm_scaled(tensor) && !(scale_arm && scale_fold_on)) {
+        return false;
+    }
     const ggml_tensor * up_ids = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
         const ggml_tensor * ids = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;

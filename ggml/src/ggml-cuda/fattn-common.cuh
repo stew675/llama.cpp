@@ -822,6 +822,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                 }
 
                 const __align__(16) half2 zero[cpy_ne] = {{0.0f, 0.0f}};
+                GGML_UNUSED(zero);
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
@@ -1629,6 +1630,13 @@ void launch_fattn(
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
+                (const float2 *) Q->data,
+                mask ? ((const half *) mask->data + k0) : nullptr,
+                // Attention sinks contribute exp(sink - max) to the ROWSUM, so they belong to exactly
+                // one chunk's partial: chunk 0 carries them and the merge then combines the sink as if
+                // it were one more (max, rowsum) pair.  Passing them to every chunk would count them
+                // n_chunks times.
+                (sinks && ci == 0) ? ((const float *) sinks->data) : nullptr,
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
         (const float2 *) Q->data,

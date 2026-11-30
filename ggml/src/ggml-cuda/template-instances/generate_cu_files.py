@@ -82,6 +82,7 @@ for type_k in TYPES_KV_TILE_MMA:
             with open(f"fattn-tile-instance-{get_short_name(type_k)}-{get_short_name(type_v)}-dkq{head_size_kq}-dv{head_size_v}.cu", "w") as f:
                 f.write(SOURCE_FATTN_TILE.format(
                     head_size_kq=head_size_kq, head_size_v=head_size_v, type_k=type_k, type_v=type_v))
+# 94a1e4b72's typed-instance grouping, with the delivery's type set (TYPES_KV, IQ4_NL included).
 
 for type_k in TYPES_KV:
     for type_v in TYPES_KV:
@@ -115,6 +116,7 @@ for type_k in TYPES_KV_TILE_MMA:
                         f.write(SOURCE_FATTN_MMA_CASE.format(
                             ncols1=ncols1, ncols2=ncols2, head_size_kq=head_size_kq, head_size_v=head_size_v,
                             type_k=type_k, type_v=type_v))
+        # is dispatched for every K/V type, so every pair carries it.
         # q8_0-q8_0 pair: the variant exists for a q8_0 K/V cache, and the dispatch gates it on the pair.
 
 for type in TYPES_MMQ:

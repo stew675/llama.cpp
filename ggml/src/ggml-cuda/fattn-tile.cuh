@@ -714,6 +714,7 @@ static __global__ void flash_attn_tile(
         const int   * KV_rows_ptr,
         float       * dst_ptr,
         float2      * dst_meta_ptr,
+        float      * dst_ptr,
         const float scale,
         const float max_bias,
         const float m0,
@@ -744,6 +745,7 @@ static __global__ void flash_attn_tile(
     const float  * GGML_CUDA_RESTRICT sinks  = sinks_ptr;
     // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
     // per query tile on the packed path.  See launch_fattn.
+    float      * GGML_CUDA_RESTRICT dst      = dst_ptr;
 
     // Skip unused kernel variants for faster compilation:
 

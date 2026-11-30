@@ -406,6 +406,18 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
 
 // ------------------------------------------------------------------------------------------------------------------
 
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
+    // The minimum granularity is 16 bytes.
+        const half2 zero[4] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+                    if constexpr (use_sparse) {
+                    } else if (!oob_check || i < i_sup) {
+                    } else {
+                        src = zero;
+                    }
+                    // Keep the typed store when the tile is not swizzled (every AMD target): the
+                    // byte-pointer form drops the half2 alignment and HIP then splits the 16-byte
+                    // shared-memory store (issue #47).  The address is identical either way.
 template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
@@ -1830,6 +1842,7 @@ static __global__ void flash_attn_ext_f16(
         float        * dst_ptr,
         float2       * dst_meta_ptr,
         const float * sinks_ptr,
+        float      * dst_ptr,
         const float scale,
         const float max_bias,
         const float m0,

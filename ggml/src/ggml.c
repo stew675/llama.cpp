@@ -2129,6 +2129,7 @@ struct ggml_tensor * ggml_all_gather(
     result->src[0] = a;
 
     return result;
+}
 
 struct ggml_tensor * ggml_all_gather_wire(
         struct ggml_context * ctx,
@@ -5675,6 +5676,7 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
 // Frontend hint for the CUDA/HIP FA chooser (see ggml.h).  Process-wide; set once per context.
 static bool g_fa_tensor_parallel = false;
 
+void ggml_set_fa_tensor_parallel(bool enable) {
     g_fa_tensor_parallel = enable;
 }
 

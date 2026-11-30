@@ -950,6 +950,10 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+void llama_context_drop_compute_buffers(struct llama_context * ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
 }
 
 void llama_context::synchronize() {
@@ -3935,7 +3939,6 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
-    std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size, this);
 
     try {
@@ -3955,7 +3958,6 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
                 throw std::runtime_error(format("no device state stored for seq_id %d", seq_id_read));
             }
 
-            io = std::make_unique<llama_io_read_device>(src, size, it->second);
             io = std::make_unique<llama_io_read_device>(src, size, it->second, this);
         }
 

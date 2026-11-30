@@ -686,6 +686,7 @@ static void quantize_mmq_q8_1_cuda(
 
     // ne1 tends to assume the highest values, therefore use it as the "x" dimension of the CUDA grid:
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+    // halo-box merge: divide gridDim.y by the chunk count (kernel loops the slices).
     const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     switch (mmq_get_q8_1_ds_layout(type_src0)) {
@@ -709,9 +710,9 @@ static void quantize_mmq_q8_1_cuda(
 void quantize_mmq_q8_1_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, const int n_chunks, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
-        quantize_mmq_q8_1_cuda(x_t, ids, vy, type_src0, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+        quantize_mmq_q8_1_cuda(x_t, ids, vy, type_src0, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, n_chunks, stream);
     });
 }
 
@@ -1137,6 +1138,10 @@ static void quantize_mmq_few_id_q8_1_cuda(
     }
 }
 
+// upstream 8d19519d4 (A239): the typed entry point that picks src_t for the id variant.  The merge kept the
+// static template above but lost this wrapper, so mmq-few.cu's call had no definition and the shared library
+// carried an undefined symbol -- invisible to the build (lld allows it in a .so) and caught only by
+// scripts/check-shlib-symbols.sh (issue #353's class, TRAPS.md T-47's postscript, T-2).
 void quantize_mmq_few_id_q8_1_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
@@ -1147,6 +1152,9 @@ void quantize_mmq_few_id_q8_1_cuda(
     });
 }
 
+// Dense SWIGLU -> mmq down-projection feed (any ds layout): quantize silu(gate) * up without
+// materializing the GLU output.  2-D only (ne2 == ne3 == 1); same grid and chunking as
+// quantize_mmq_q8_1_cuda, so the blocks land exactly where the unfused quantize writes them.
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D4, false, true>
         case MMQ_Q8_1_DS_LAYOUT_DS4:
