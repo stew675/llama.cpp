@@ -624,10 +624,23 @@ extern "C" {
         GGML_BACKEND_SPLIT_AXIS_PARTIAL  = 11, // each backend has a partial sum
         GGML_BACKEND_SPLIT_AXIS_NONE     = 98, // the entire data is on a single device, effectively running without parallelization
 
+        // Same shape and element positions on every backend, but each backend holds its OWN values: a
+        // per-device scalar.  Produced only by a reduction that no single backend can complete, currently
+        // the MoE amax row max (`build_amax_src1_f16`) pooled over an axis-0 split, where each backend can
+        // only see its own slice of the row.
+        //
+        // It is legal ONLY to consume it elementwise on the backend that produced it, with its inverse
+        // applied to that backend's own partial BEFORE the cross-device reduction (which is what makes the
+        // per-device value cancel exactly: `e` is a power of two, so the scaling commutes with the sum).
+        // It must never be copied, gathered, reconciled or read back as one tensor, and only `-sm
+        // relaxed-tensor` permits it -- the graph is otherwise rejected rather than silently relaxed.
+        //
         // Its consumer is elementwise with a MIRRORED, PARTIAL or axis-split other operand -- never with a
         // single-device (`GGML_BACKEND_SPLIT_AXIS_NONE`) tensor: the meta backend's single-device compatibility
         // check admits MIRRORED only, so a NONE + PER_DEVICE mix is a loud assert rather than a silent layout
         // guess.  Measured on `flint` (2 devices, the mode's own model): 374 PER_DEVICE nodes, 0 such mixes.
+        GGML_BACKEND_SPLIT_AXIS_PER_DEVICE = 12,
+
         // for internal bookkeeping only:
         GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99,
     };
