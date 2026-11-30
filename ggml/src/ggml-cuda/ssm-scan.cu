@@ -931,6 +931,8 @@ int ggml_cuda_try_ssm_scan_cache_fusion(
     }
 
     const int64_t n_written = std::min<int64_t>(n_tok, K);
+    const size_t  tail_off  = ggml_row_size(GGML_TYPE_F32, ggml_nelements(x));
+
     // snapshot cpy is the first real node after the scan (skip views/no-ops)
     const ggml_tensor * cpy  = nullptr;
     int                 skip = 0;
@@ -962,6 +964,7 @@ int ggml_cuda_try_ssm_scan_cache_fusion(
     const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, n_seqs, n_written, 1 };
     if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
         !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) ||
+        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) || dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
         return 0;
     }
 

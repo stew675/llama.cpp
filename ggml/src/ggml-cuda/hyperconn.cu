@@ -229,6 +229,7 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
     // the delivery's numerics selector (issue #229, ggml_cuda_rms_norm_vec() in common.cuh):
     //   * default   -> the strided scalar reduction, whose 1024-thread tree this branch reproduces by
     //                  owning three strided columns per lane (n_embd <= HC_CN_MAX_EMB = 3*HC_CN_BLOCK);
+    //   * GGML_CUDA_RMS_NORM_VEC=1 -> the **vec4** path (n_embd % 4 == 0, 16-byte-aligned operands):
     //                  a lane owns the four columns 4*i .. 4*i+3 of `i = tid + k*block_size`, summed as
     //                  one `a*a + b*b + c*c + d*d` (n_embd 2560 -> n4 640 -> block 1024, vpt 1).
     // measured 0.0185 mean KLD / 95.6 % same-top-p of r140.
@@ -475,9 +476,11 @@ int ggml_cuda_match_hc_mix(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc
     const int64_t n_tokens = cont->ne[1];
     const int64_t hc_dim   = mul->ne[0];
     const int     hc       = n_embd > 0 ? (int) (hc_dim / n_embd) : 0;
+    const size_t  row_size = hc_dim * sizeof(float);
 
     auto stream_view_ok = [&](const ggml_tensor * v, int c) {
         return v->op == GGML_OP_VIEW && v->view_src == mul && v->type == GGML_TYPE_F32 &&
+            v->view_offs == (size_t) c * n_embd * sizeof(float) &&
             v->ne[0] == n_embd && v->ne[1] == n_tokens && v->ne[2] == 1 && v->ne[3] == 1 &&
             v->nb[0] == sizeof(float) && v->nb[1] == row_size;
     };
@@ -661,6 +664,7 @@ void ggml_cuda_hc_combine_norm_set_bf16(ggml_backend_cuda_context & ctx, ggml_cu
     // F32 (the hc_norm half of the mmb_cvt_f32_bf16 traffic).  Writing it here is bit-identical to
     // the on-the-fly conversion (same RNE rounding) and lets the F32 store be dropped.
     if (ggml_cuda_mmb_active() && ggml_cuda_mmb_is_bf16_only(args.out_xn)) {
+        args.out_xn_bf16  = ggml_cuda_mmb_reserve_auto(ctx, args.out_xn, (size_t) ggml_nelements(args.out_xn));
         args.store_xn_f32 = args.out_xn_bf16 == nullptr;
     }
     // BF16 HC streams (LLAMA_HC_BLK16 / LLAMA_HC_RES16, both default OFF).
@@ -951,6 +955,7 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
                                             }
                                         }
                                         ggml_cuda_op_hc_combine_norm(ctx, args);
+                                        // read only by the kernel just queued: release it now (it is the newest
                                         // pool block, so this frees rather than defers)
                                         ctx.pool_stack_kill(base_copy_buf);
                                         return g - i;

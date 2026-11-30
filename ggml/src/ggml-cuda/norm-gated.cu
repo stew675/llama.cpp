@@ -69,9 +69,12 @@ static bool norm_rows_debug() {
     return enabled;
 }
 
+// The byte extent a tensor's elements actually span.  ggml_nbytes() is the DENSE size and understates a
 // padded view, which is a real shape here: x is frequently a strided reshape of a projection output.
 static size_t norm_rows_span(const ggml_tensor * t) {
+    size_t span = ggml_type_size(t->type);
     for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        span += (size_t) (t->ne[d] - 1) * t->nb[d];
     }
     return span;
 }
@@ -167,6 +170,7 @@ int ggml_cuda_norm_rows_match_at(const ggml_cgraph * cgraph, int i, ggml_cuda_no
     if (!w || !ggml_node_has_n_uses(cgraph, i, 1)) return 0;
     if (!rows_shape_ok(x, w, mul) || !ggml_are_same_shape(rms, mul)) return 0;
     float eps; memcpy(&eps, rms->op_params, sizeof(float)); if (eps < 0.0f) return 0;
+    // A plain match has no gate (issue #285): clear the field explicitly, so this path cannot read or
     // pre-dispatch a MUL_MAT even if a caller hands it a struct a failed gated match already touched.
     m.x = x; m.w = w; m.z = nullptr; m.dst = mul; m.eps = eps; m.pre = -1;
     return 1;
@@ -210,6 +214,7 @@ int ggml_cuda_norm_rows_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
         return 0;
     }
     // Aliasing guard (issue #276): see norm_rows_alias_conflict().  Never fires on the delivery's own
+    // path (the scheduler's alloc deps prevent it); it is the safety net for a caller that computes
     // this graph without them.
     const ggml_tensor * pre_out = nm.pre >= 0 ? cgraph->nodes[nm.pre] : nullptr;
     if (const char * conflict = norm_rows_alias_conflict(nm, pre_out)) {

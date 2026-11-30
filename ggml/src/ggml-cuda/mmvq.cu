@@ -931,6 +931,7 @@ static __global__ void mul_mat_vec_q(
     // cross-warp combine: each warp reduces its own lanes first (deterministic
     // tree), then one value per warp is summed serially by warp 0. The shared
     // footprint no longer scales with ncols_dst x rows_per_block, which lets the
+    // short-K rows_per_block override fill the thread groups at any batch size.
     __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block];
     [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block];
 
@@ -947,6 +948,7 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
                 if (threadIdx.y > 0) {
+                    // reduction the other lanes' values are not the sum, and an unguarded write would
                     // race a different value into the same slot
                     if (threadIdx.x % warp_size == 0) {
                         if constexpr (has_fusion) {
@@ -1112,6 +1114,8 @@ static __device__ __forceinline__ float ggml_cuda_lf_reduce_scatter(const float 
 // down/router) but its per-thread accumulator fan-out (tmp[ncols_dst][rpb])
 // collapses multi-token decode batches (ncols_dst 2..8, e.g. the speculative
 // verify step). Those batches dispatch here instead. Kept bit-identical to the
+// 12-block release kernel (same per-row chunk->group mapping as the old
+// ncols_dst == 1 path).
 // ---------------------------------------------------------------------------
 // GDN gate / beta epilogue of a row concat (ggml_cuda_mm_fusion_args_host::gdn_*, mmvq_gdn_epi_find): the ADD(dt) ->
 // SOFTPLUS -> MUL(ssm_a) and SIGMOID nodes after ssm_alpha / ssm_beta, computed as unary.cu's op_softplus / op_sigmoid and
@@ -1404,6 +1408,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
     };
 
     if (has_ids) {
+        // MUL_MAT_ID path - dedicated MoE kernel.  This must cover ncols_dst == 1
+        // as well: the dense ksplit path below computes the same rows with a
         // different accumulation order, so a 1-token decode and a multi-token
         // verify batch of the same MoE matmul would not be bit-identical (the
         // decode == verify invariant).  The kernel is column-generic -- each
@@ -1594,6 +1600,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     }
                 }
                 // Single-token decode, two rows per block where a gfx1201 row sweep measured a steady win at every
+                // row count (not a grid-size effect, see GGML_MMVQ_RDNA4_DECODE_GRID; above that many blocks the pairs
                 // not long-K weights above 16384 rows, e.g. 17408-row FFN up/gate, where one row is ~1 % faster),
                 // IQ4_XS short-K from 6144 rows (below that the one-row loop is faster), Q8_0 short-K (8-warp blocks,
                 // K 640 / 2560: -19..-37 % / -4..-6 %), Q6_K long-K at 2176..3584 rows (-6..-8 %; fewer rows lose up
@@ -1641,6 +1648,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     // into greedy flips between --spec-type none and draft-mtp
                     // (and under --split-mode tensor, where the per-GPU K shard
                     // drops below 4096).  MoE rows keep the item-split: their
+                    // multi-token path is the dedicated mul_mat_vec_q_moe kernel.
                     if (table_id >= MMVQ_PARAMETERS_RDNA2) {
                         if (!has_ids || ncols_x >= 4096) {
                             launch_ksplit(std::integral_constant<int, 1>{});
@@ -1983,6 +1991,7 @@ void ggml_cuda_mul_mat_vec_q(
             if (shared_q8_on && fusion->shared_up && sd != nullptr && sd->ne[0] == dst->ne[0] && sd->ne[1] == 1 &&
                     sd->ne[2] == 1 && sd->ne[3] == 1 && ggml_is_contiguous(sd) &&
                     (dst->ne[1] + 1)*(dst->ne[0]/QK8_1) <= GGML_CUDA_MOE_GLU_Q8_CNT) {
+                const size_t ts_sd = ggml_type_size(sd->type);
                 bool sfound = false;
                 void * sq8 = ctx.q8_1_cache_get(sd, ctx.curr_stream_no, ne0_padded/QK8_1*sizeof(block_q8_1),
                                                 sd->ne[0], sd->ne[1], sd->ne[2], sd->ne[3],
@@ -2067,6 +2076,8 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t src1_q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+
     // Quantize src1 to Q8_1 once per graph; matmuls sharing the same src1 data
     // (views of the same tensor included) reuse the buffer.  The cache identity is the
     // root's data pointer, but the buffer is filled from this tensor's pointer, so only
@@ -2155,6 +2166,7 @@ static __global__ void ssm_gate_beta_fused_q8_0(
     const int row = blockIdx.x;
     constexpr int warp_size = 32;
     const int tid = warp_size*threadIdx.y + threadIdx.x;
+    constexpr int qk = 32; // Q8_0 block size
     constexpr int qi = QI8_0; // int32 per Q8_0 block
     constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
     const int blocks_per_row_x = ncols_x / qk;
@@ -2224,6 +2236,7 @@ void ggml_cuda_op_ssm_gate_beta(
     // matmuls over this input.  The cache identity is the root's data pointer, but the
     // the root's entry.
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const ggml_tensor * src1_key = src1;
     while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
         src1_key = src1_key->view_src;
@@ -2325,6 +2338,7 @@ static __global__ void ssm_conv_l2_gatebeta_fused(
     if (bidx >= n_qk_heads + n_v_heads) {
         // gate/beta: nwarps per head, heads_per_block heads per block. The
         // per-lane loop and the cross-warp reduction replicate mul_mat_vec_q
+        // (nwarps) so the sums are bit-identical to the unfused mmvq path used
         // by verify batches.
         constexpr int warp_size = 32;
         constexpr int threads_per_head = nwarps * warp_size;
@@ -2451,6 +2465,7 @@ void ggml_cuda_op_ssm_conv_l2_gatebeta(
     // matmuls over this input.  The cache identity is the root's data pointer, but the
     // the root's entry.
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const ggml_tensor * src1_key = src1;
     while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
         src1_key = src1_key->view_src;
@@ -2544,6 +2559,7 @@ static __global__ void shexp_down_gated_q8_0(
     const int row = blockIdx.x;
     constexpr int warp_size = 32;
     const int tid = warp_size*threadIdx.y + threadIdx.x;
+    constexpr int qk = 32; // Q8_0 block size
     constexpr int qi = QI8_0; // int32 per Q8_0 block
     constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
 
@@ -2595,6 +2611,7 @@ static __global__ void shexp_down_gated_q8_0(
         // so the epilogue owes the same three roundings, and it owed them by MECHANISM, not by comment:
         // the previous `__fmul_rn(a, b) + c + d` was contracted into v_fma_f32 / v_fmac_f32 on HIP (issue
         // #377), i.e. one rounding where the chain has two.  mmvq_mul_rn/mmvq_add_rn pin it (inline asm on
+        // HIP, the same terms as before on CUDA).  The fused path still differs from the chain through the
         // GATE's reduction order (shexp_gate_sigmoid, see `ggml_cuda_shexp_down_gate_try_fuse`), which is a
         // separate, documented difference and not this epilogue's.  Every instantiation now rounds the same
         // way at every width, so decode == verify holds by construction (GREEDY-PURITY.md §19, §102).
@@ -2627,9 +2644,13 @@ void ggml_cuda_op_shexp_down_gate(
         GGML_LOG_INFO("SHEXP DOWN GATE %s ncols=%d exact=1\n", dst->name, (int) dst->ne[1]);
     }
 
+    cudaStream_t stream = ctx.stream();
+    const size_t ts_src1 = ggml_type_size(swiglu->type);
+
     // Quantize the swiglu to Q8_1 once per graph.  The cache identity is the root's data
     // pointer, but the buffer is filled from this tensor's pointer, so only offset-free
     const int64_t ne10_padded = GGML_PAD(swiglu->ne[0], MATRIX_ROW_PADDING);
+    const size_t q8_1_size = swiglu->ne[3]*swiglu->ne[2] * swiglu->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const ggml_tensor * src1_key = swiglu;
     while (src1_key->view_src != nullptr && swiglu->data == src1_key->data) {
         src1_key = src1_key->view_src;
@@ -2912,6 +2933,8 @@ int ggml_cuda_mul_mat_id_weighted_down_try_fuse(ggml_backend_cuda_context & ctx,
         const ggml_tensor * view = cgraph->nodes[i + 2 + j];
         valid = view->op == GGML_OP_VIEW && view->src[0] == mul &&
             view->ne[0] == mul->ne[0] && view->ne[1] == mul->ne[2] && view->ne[2] == 1 && view->ne[3] == 1 &&
+            view->nb[0] == sizeof(float) && view->nb[1] == mul->nb[2] && view->view_offs == size_t(j) * mul->nb[1];
+    }
     const int add_start = i + 2 + n_used;
     if (valid) {
         const ggml_tensor * first = cgraph->nodes[add_start];
@@ -3267,6 +3290,7 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
 
 
 // MoE down fold: ffn_moe_weighted = moe_down * topk_weights.  Fold the MUL into the matmul epilogue
+// via the x_scale_channel_dst path.  Returns 1 when fused.  GGML_CUDA_DISABLE_MOE_DOWN_FOLD=1 off.
 bool ggml_cuda_mwr_fold_serve_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     return ggml_cuda_info().devices[ctx.device].warp_size == 32 &&
            dst->ne[2] == 1 && dst->ne[3] == 1 &&
@@ -3516,6 +3540,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool 
 }
 
 // Match the upstream fused shared-expert subgraph (routed pair + shared pair).  Structure-only
+// (graph_optimize must produce the same topology for every ubatch size); the MMVQ batch-size check
 // is done in the fusion site.
 bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
@@ -3603,6 +3628,8 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
         fusion.gate = &gate_c;
         ggml_cuda_mul_mat_vec_q(ctx, &src0_c, up->src[1], &ids_c, routed, &fusion);
     } else {
+        // left empty).  src[2] is ids only for MUL_MAT_ID; on a dense MUL_MAT it is the weight scale
+        // (upstream a38695013), so never hand it over as ids.
         const ggml_tensor * ids = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
         ggml_cuda_mul_mat_vec_q(ctx, up->src[0], up->src[1], ids, routed, &fusion);
     }

@@ -35,6 +35,7 @@
 // minimum batch position of the sequence.
 //
 // The predicate below is the *only* shape the phase-1 host oracle proved value-identical to the
+// packed fill (cell-by-cell, including both SWA cache variants and the non-causal path), so it
 // deliberately stays narrow: one sequence, one stream, prefill-sized batches, no alibi, no 2-D
 // (M-RoPE) positions with a live ext clause.  Everything else keeps the packed mask.  Note that
 // this is not a correctness escape hatch - the host oracle has to be re-run on every model when
@@ -57,6 +58,7 @@ bool llama_kv_cache::kq_mask_derived_multiseq_enabled() {
 }
 
 bool llama_kv_cache::kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t n_seqs, llama_pos pos_max) const {
+    if (!kq_mask_derived_multiseq_enabled() || n_stream != 1 || n_seqs > LLAMA_MAX_SEQ || pos_max >= KQ_DERIVED_SEQ_STRIDE) {
         return false;
     }
 
@@ -64,6 +66,7 @@ bool llama_kv_cache::kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t 
 
     llama_kv_cells::seq_set_t in_batch;
     for (uint32_t k = 0; k < n_seqs; ++k) {
+        if (seqs[k] < 0 || seqs[k] >= LLAMA_MAX_SEQ || cells.seq_pos_max(seqs[k]) >= KQ_DERIVED_SEQ_STRIDE) {
             return false;
         }
         in_batch.set(seqs[k]);
@@ -101,12 +104,14 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
     }
 
     // prefill-shaped batches only: below this the packed mask is a few hundred KiB, the launcher may
+    // pick the vec/tile kernels and decode has to stay on the packed path
     if (ubatch.n_tokens <= 8) {
         return false;
     }
 
     // one sequence: every cell is either "own" or "foreign", which is what the INT32_MIN sentinel encodes.
     // Several sequences (one KV stream, as checked above): each gets its own position range, see
+    // kq_mask_derivable_seqs - every token in one sequence, no cell shared between two of them
     if (ubatch.n_seqs_unq != 1) {
         if (ubatch.n_tokens <= KQ_DERIVED_MULTISEQ_MIN_TOKENS) {
             return false;
@@ -118,6 +123,7 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
             }
             pos_max = std::max(pos_max, ubatch.pos[i]);
         }
+        if (!kq_mask_derivable_seqs(ubatch.seq_id_unq, ubatch.n_seqs_unq, pos_max)) {
             return false;
         }
     }
@@ -141,6 +147,7 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
             in_batch.set(ubatch.seq_id_unq[k]);
         }
 
+        for (uint32_t j = 0; j < cells.size(); ++j) {
             if (cells.is_empty(j) || (cells.seq_get_all(j) & in_batch).none()) {
                 continue;
             }
@@ -170,10 +177,12 @@ void llama_kv_cache::set_input_kq_derived(
     GGML_ASSERT(tok_hi->ne[0] == n_tps && tok_lo->ne[1] == n_stream_l && tok_hi->ne[1] == n_stream_l);
     GGML_ASSERT(n_tps*n_stream_l == (int64_t) ubatch->n_tokens);
 
+    // the derived form is only created for the shape kq_mask_derivable() accepts; the asserts above
     // and here keep the fill aligned with the packed fill in set_input_kq_mask
     GGML_ASSERT(n_stream_l == 1);
 
     // several sequences: sequence k of the ubatch lives in [k*KQ_DERIVED_SEQ_STRIDE, (k + 1)*KQ_DERIVED_SEQ_STRIDE)
+    // (see kq_mask_derivable_seqs); one sequence keeps offset 0 and the unbounded non-causal window
     const bool multi_seq = ubatch->n_seqs_unq > 1;
     auto seq_offset = [&](llama_seq_id s) -> int32_t {
         return multi_seq ? ubatch->seq_idx[s]*KQ_DERIVED_SEQ_STRIDE : 0;
@@ -185,10 +194,13 @@ void llama_kv_cache::set_input_kq_derived(
     }
 
     // the min position in the batch for each sequence
+    llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+    std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
 
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
+        seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
     }
 
     const bool swa = swa_type != LLAMA_SWA_TYPE_NONE;
@@ -224,6 +236,7 @@ void llama_kv_cache::set_input_kq_derived(
                 continue;
             }
 
+            // kq_mask_derivable_seqs: exactly one of the batch's sequences
             for (uint32_t k = 0; k < ubatch->n_seqs_unq; ++k) {
                 if (cells.seq_has(j, ubatch->seq_id_unq[k])) {
                     cell_pos_data[j] = (int32_t) cells.pos_get(j) + seq_offset(ubatch->seq_id_unq[k]);
@@ -256,7 +269,9 @@ void llama_kv_cache::set_input_kq_derived(
             }
 
             // LLAMA_NON_CAUSAL_TYPE_SWA_FULL keeps every cell at or after the batch's first position
+            // of this sequence, i.e. a union of two ranges - the floor lowers to seq_pos_min
             if (swa_full) {
+                lo = std::min(lo, seq_pos_min[seq_id]);
             }
         }
 
@@ -271,6 +286,7 @@ void llama_kv_cache::set_input_kq_derived(
 // ==============================================================================================
 
 bool llama_kv_cache_context::kq_mask_derivable(const llama_ubatch & ubatch) const {
+    return kv->kq_mask_derivable(ubatch);
 }
 
 void llama_kv_cache_context::set_input_kq_derived(

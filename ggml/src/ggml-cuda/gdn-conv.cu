@@ -7,6 +7,7 @@
 // The direct kernel is bit-identical to the CONCAT+SSM_CONV+SILU reference: same 4-tap reduction
 // order, same silu, and `gdn_concat_tail` still materializes the snapshot tail.
 // The conv state may be a VIEW of the recurrent cache row that the snapshot CPY writes back (upstream #28841's in-place
+// read, llama_memory_recurrent_context::get_rs_in_place): then the folded kernel is the only correct reader, because it
 // reads this channel's three taps before it writes them -- see gdn_conv_snap_safe / gdn_conv_check.
 //
 // It was gated to single-device graphs from 2026-09-23 (r13) because under a multi-device tensor split
@@ -17,6 +18,7 @@
 // (35B-A3B, including the `-ncmoe` server shape), and so is greedy text; the prefill-logit gate
 // reads KLD 0.000000 / same-top-p 99.990 % for the fused arm against the unfused one on 3 GPU
 // `-sm tensor`.  The likely fix is the r183 rework of exactly the suspect area (the snapshot write
+// moved into the conv kernel and the conv-state gather was deferred into it), but that is unproven.
 // Relative throughput of the fused arm on 3 GPU `-sm tensor`: 27B IQ3_S tg128 +5.7 % / pp2048
 // +1.1 %, 35B-A3B Q4_K_M tg128 +3.0 % (prefill flat).
 //
@@ -35,6 +37,7 @@ static __global__ void gdn_concat_tail(const float * __restrict__ state, const f
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (int64_t) C * ncols) return;
     const int c = (int) (idx / ncols), j = tail_from + (int) (idx % ncols);
+    out[(size_t) c * row_stride + j] = (j < 3) ? state[c * 3 + j] : x[(size_t) (j - 3) * C + c];
 }
 
 struct gdn_conv_snap_args {
@@ -63,6 +66,7 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
     const int c  = blockIdx.x * 256 + threadIdx.x;
     const int t0 = blockIdx.y * TT;
     if (c >= C) return;
+    // a deferred conv-state gather (ggml_cuda_gdn_conv_gather_deferrable): the state is the cache row itself
     if (state_ids != nullptr) {
         state += (int64_t) state_ids[0] * state_row;
     }
@@ -80,6 +84,7 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
 #pragma unroll
             for (int j = 0; j < 3; ++j) {
                 const int jp = snap.col[s] + j;
+                snap.dst[s][c * 3 + j] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * C + c];
             }
     }
     float wr[4];
@@ -87,6 +92,7 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
     for (int j = 0; j < 4; ++j) wr[j] = w[c * 4 + j];
     float xw[4];
 #pragma unroll
+    for (int k = 0; k < 4; ++k) { const int jp = t0 + k; xw[k] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * C + c]; }
     const float b = 0.0f;
     const int tend = min(T, t0 + TT);
     for (int t = t0; t < tend; ++t) {
@@ -95,6 +101,7 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
         for (int j = 0; j < 4; ++j) sumf += xw[j] * wr[j];
         sumf += b;
         const float yv = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        y[(size_t) t * C + c] = yv;
         if constexpr (fuse_norm) {
             // rms_norm_scale_pair_f32<256> on a 128-column row: thread col holds 0 + x*x (threads 128..255 hold 0), the
             // warp butterfly, then warp 0 butterflies the 8 warp sums (warps 4..7 are 0, lanes 8..31 the 0 sentinel).
@@ -124,16 +131,20 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
                 const int   is_k  = c >= norm.nk*128;
                 const int   h     = c / 128 - is_k*norm.nk;
                 float * dst = is_k ? norm.dst1 : norm.dst0;
+                dst[((size_t) t*norm.nk + h)*128 + c % 128] = norm.scale_out * (scale * yv);
             }
             __syncthreads();
         }
         xw[0] = xw[1]; xw[1] = xw[2]; xw[2] = xw[3];
+        const int jp = t + 4; xw[3] = (jp < 3) ? st(jp) : ((jp - 3) < T ? x[(size_t) (jp - 3) * C + c] : 0.0f);
     }
 }
 
 // byte span of a (possibly strided) tensor
 static void gdn_conv_span(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
     lo = (uintptr_t) t->data;
+    size_t last = 0;
+    for (int k = 0; k < 4; ++k) last += (size_t) (t->ne[k] - 1) * t->nb[k];
     hi = lo + last + ggml_type_size(t->type);
 }
 
@@ -154,6 +165,7 @@ static bool gdn_conv_noop(const ggml_tensor * t) {
 // the read is ordered ahead of the write inside one thread -- the same order the CPY it replaces would give.  Refusing
 // here is what does NOT work: it leaves the CONCAT fold in place with the snapshot CPY still in the graph, so the store
 // lands between the read and the conv and the conv then reads the state the store has ALREADY replaced.
+// The extent is compared too, so a destination that merely starts at the state row (a shorter or longer window) is still
 // refused.
 //
 // `live` (see gdn_conv_check): a tensor's `data` is only meaningful once the allocator has assigned it, and before that
@@ -220,6 +232,7 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
     if (tr->ne[0] != T || tr->ne[1] != C || tr->view_offs != 0) return false;
     if (cc->ne[0] != T + 3 || cc->ne[1] != C || cc->ne[2] != 1 || cc->ne[3] != 1 || !ggml_is_contiguous(cc)) return false;
     int n_snap = 0; bool snap_ok = true;
+    // their CONCAT is a generic non-contiguous copy per layer (decode: the ssm_conv_in epilogue, which steps aside for this path).
     // Same kernels, bit-identical.  GGML_CUDA_FUSE_GDN_CONV_VERIFY=0 turns it off.
     static const bool conv_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_VERIFY"); return e == nullptr || atoi(e) != 0; }();
     const int  cc_verify = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -395,6 +408,7 @@ static bool gdn_conv_norm_one(const ggml_cgraph * cgraph, int j, const ggml_cuda
     const ggml_tensor * v = rn->src[0];
     if (!v || v->op != GGML_OP_VIEW || v->view_src != m.conv_out || v->type != GGML_TYPE_F32) return false;
     if (v->ne[0] != 128 || v->ne[1] != nk || v->ne[2] != m.T || v->ne[3] != 1 || v->nb[0] != sizeof(float) ||
+            v->nb[1] != 128*sizeof(float) || v->nb[2] != (size_t) m.C*sizeof(float) || v->view_offs != (size_t) ch0*sizeof(float)) return false;
     if (sc->ne[0] != 128 || sc->ne[1] != nk || sc->ne[2] != m.T || sc->ne[3] != 1) return false;
     float bias;
     memcpy(&eps,   rn->op_params, sizeof(float));
@@ -436,8 +450,11 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
         const uintptr_t a0 = (uintptr_t) a->data, a1 = a0 + ggml_nbytes(a), b0 = (uintptr_t) b->data, b1 = b0 + ggml_nbytes(b);
         return a0 < b1 && b0 < a1;
     };
+    // What the conv genuinely reads as the state.  A deferred conv-state gather (ggml_cuda_gdn_conv_gather_deferrable) is
+    // the one case where it is NOT m.state: the direct kernel reads the cache row itself through the gather's row id
     // (state_ids), so the dead GET_ROWS output may legitimately hold the SCALE outputs, and the cache tensor is then the
     // buffer that must not be aliased.  This is the CPY-snapshot verify shape (2..16 tokens, one sequence); the rollback
+    // SET_ROWS store takes its own path (gdn-conv-store.cu) and never reaches this matcher.
     const ggml_tensor * state_read = m.state;
     if (ctx != nullptr) {
         const ggml_tensor * root = m.state;
@@ -460,6 +477,7 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
 
 // One token (decode; GGML_CUDA_FUSE_GDN_CONV_DECODE=0: off): the direct conv only where it also takes the q / k l2 norm pair (otherwise the ssm_conv_in epilogue,
 // which writes the CONCAT inside the in-proj GEMV, is cheaper) and only where the decode-only ssm_prescan fusion would not
+// stand-down, the snapshot and gather folds) goes through the two matchers above, so they all decide the same way.
 static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m) {
     if (m.T > 1) {
         return true;

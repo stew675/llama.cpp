@@ -28,6 +28,7 @@ bool ggml_cuda_ar_allreduce(
     ggml_tensor           ** tensors);
 
 // ---------------------------------------------------------------------------
+// WIP fused-stage hook: the CUDA backend's graph-capture path calls
 // ggml_cuda_ar_stage_hook_run() right before cudaStreamEndCapture so the AR
 // stage kernel (shard -> wire + arrival token) becomes the captured graph's
 // LAST node.  With the stage inside the graph, the wire data + arrival token

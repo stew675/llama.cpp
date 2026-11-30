@@ -20,6 +20,7 @@
 //   dst       [k, n_tps, 1, n_stream] I32
 //
 // Each row (tps, stream) is an independent top-k over n_kv cells.  The
+// score gather goes through cell_blk, which has only n_blocks distinct
 // values (r cells per block), so the score column stays in L2.
 
 static __device__ __forceinline__ uint32_t indexer_topk_float_to_ordered(float value) {
@@ -54,6 +55,7 @@ struct indexer_topk_extra {
 };
 
 // ordered key of a whole block when the additive is null: value = score[block] + derived bias.
+// every cell of the block shares it, so the histogram/gather evaluate it once per block.
 static __device__ __forceinline__ uint32_t indexer_topk_block_key(
         const float * __restrict__ score,
         const indexer_topk_extra extra,
@@ -123,6 +125,7 @@ static __global__ void indexer_topk_radix_histogram(
 
     const indexer_topk_radix_state state = states[row];
     // contiguous column range per block (instead of the old interleaved stride): this lets the
+    // per-block histograms yield the gather's per-block greater/equal counts directly, so the
     // old full-width count pass is gone (see indexer_topk_hist_accum)
     const int chunk = (ncols + blocks_per_row - 1) / blocks_per_row;
     const int col0 = row_block * chunk;
@@ -136,12 +139,16 @@ static __global__ void indexer_topk_radix_histogram(
     }
     __syncthreads();
 
+    const size_t histogram_offset =
+        ((size_t) row * blocks_per_row + row_block) * NBINS;
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
 
+// block-granularity histogram: with no additive the per-cell value is
 // `score[cell_blk[c]] + derived-bias` and the visibility is a per-cell predicate, so every cell of
 // one block shares one ordered key.  each thread walks a contiguous run of VEC cells and recomputes
 // the block key only when the block changes (the common `ratio == 4` case: once per thread step),
+// which removes the per-cell score gather.  bit-identical to the cell-level kernel -- only the
 // integer bin counts matter, and they are the same.
 template<int BLOCK_SIZE, int RADIX_BITS, int VEC>
 static __global__ void indexer_topk_radix_histogram_grouped(
@@ -203,6 +210,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
     }
     __syncthreads();
 
+    const size_t histogram_offset =
+        ((size_t) row * blocks_per_row + row_block) * NBINS;
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
 
@@ -222,6 +231,7 @@ static __global__ void indexer_topk_radix_select(
     for (int i = tid; i < NBINS; i += BLOCK_SIZE) {
         count = 0;
         for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
+            const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
             count += block_histograms[offset + i];
         }
         histogram[i] = count;
@@ -241,12 +251,14 @@ static __global__ void indexer_topk_radix_select(
 }
 
 // ---------------------------------------------------------------------------
+// deterministic gather.  the old implementation placed the selected cells with
 // atomicAdd counters, so with more than one block per row the output LIST ORDER
 // (and, at the rank boundary, which tied cells made it) varied run to run.  the
 // QSA kernel's online softmax is order-sensitive at the ulp level, and this
 // model's f16-state recurrences amplify that into llama-cli-visible
 // nondeterminism.  Instead, cells are written in ascending column order.
 //
+// The gather's per-block greater/equal counts no longer need a second full-width
 // key-evaluation pass: a cell with key > the final prefix is greater exactly at
 // the first byte where it differs, so it lands in a bin above the selected one in
 // exactly one radix pass, and the equal cells are the selected bin of the last
@@ -264,6 +276,7 @@ static __global__ void indexer_topk_hist_accum(
     const int row = idx / blocks_per_row;
     const int bin = threadIdx.x;
     const int sel = (int) ((states[row].prefix >> shift) & (NBINS - 1));
+    const int * hist = block_histograms + (size_t) idx * NBINS;
 
     // coalesced read of the block's bins, summed with a warp shuffle reduction
     const int v = (bin > sel) ? hist[bin] : 0;
@@ -353,6 +366,7 @@ static __global__ void indexer_topk_write_blocks(
     const int col0  = b * chunk;
     const int col1  = min(col0 + chunk, ncols);
 
+    int * row_dst = dst + (size_t) row*k;
     const int g_base_b = g_base[row*blocks_per_row + b];
     const int e_base_b = e_base[row*blocks_per_row + b];
     const int rank = states[row].rank;
@@ -402,12 +416,14 @@ static __global__ void indexer_topk_write_blocks(
 }
 
 // ---------------------------------------------------------------------------
+// regular-layout fast path (GGML_QSA_TOPK_REGULAR=0 off).
 //
 // One stream whose cache is laid out in position order: every visible cell j holds position j
 // (cell_pos[j] == j) and sits in block j / r (cell_blk[j] == j / r), and the visible cells are a
 // prefix [0, n_used) of the cell range.  Then a query with position q sees exactly the cells
 // [0, min(q, n_used - 1)], block b's cells are [b*r, b*r + r), and every per-cell quantity of the
 // passes below follows from the block: its visible cells are the leading w(b) cells, the rest carry
+// the -inf key.  The fast path evaluates the same keys and the same counts per BLOCK instead of per
 // cell (no cell_blk / cell_pos reads, no wvis buffer), and writes the same cells in the same
 // ascending order, so histograms, selection and output are identical.  The check runs on the device
 // (one workgroup) so no host sync is needed and a reused graph re-checks every call.
@@ -464,8 +480,10 @@ static __device__ __forceinline__ int indexer_topk_reg_qlim(const indexer_topk_r
     return min(extra.q_pos[t + s*n_tps], reg->n_used - 1);
 }
 
+// the regular-layout gather.  Each thread walks VEC whole blocks (VEC*r cells) of the range;
 // within a block the visible cells [b*r, b*r+w) carry the block key and the rest the -inf key, in
 // ascending cell order, so per-thread (greater, equal) counts, the same block scan and the same
+// base arithmetic place every cell exactly where the cell-level gather does.
 template<int VEC>
 static __device__ __forceinline__ void indexer_topk_write_regular(
         const float * __restrict__ score,
@@ -484,6 +502,7 @@ static __device__ __forceinline__ void indexer_topk_write_regular(
     const int B0    = col0 / r;
     const int B1    = (col1 + r - 1) / r;
 
+    int * row_dst = dst + (size_t) row*k;
     const int g_base_b = g_base[row*blocks_per_row + hb];
     const int e_base_b = e_base[row*blocks_per_row + hb];
     const int rank = states[row].rank;
@@ -569,8 +588,10 @@ static __device__ __forceinline__ void indexer_topk_write_regular(
     }
 }
 
+// [QSA_TOPK_REGULAR_LOG] reachability census for the fast path above.  The layout verdict is a
 // DEVICE flag (the check kernel re-evaluates it on every call, including every replay of a captured
 // graph), and the fallback is SILENT: a cache that stops being laid out in position order takes the
+// cell-level path and every text gate stays green while the win is gone.  That is the same blind spot
 // GGML_CUDA_QSA_SCORE_LOG exists for on the fused indexer ops, so the census follows it: stderr (it
 // lands in every arm's log and can never perturb the generated text), first four launches, default
 // OFF.  The verdict is MIRRORED to mapped pinned host memory by the check kernel itself, so there is
@@ -624,6 +645,7 @@ static void indexer_topk_reg_log(const indexer_topk_reg * prev, int n_tps, int r
     fflush(stderr);
 }
 
+// block-key-sharing gather for the additive==null case.  each thread walks VEC contiguous cells
 // and caches the block key; the block scan then runs over the per-thread totals (the cells stay in
 // ascending column order across threads) so the placement is identical to indexer_topk_write_blocks.
 template<int VEC>
@@ -652,6 +674,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
     const int col0  = b * chunk;
     const int col1  = min(col0 + chunk, ncols);
 
+    int * row_dst = dst + (size_t) row*k;
     const int g_base_b = g_base[row*blocks_per_row + b];
     const int e_base_b = e_base[row*blocks_per_row + b];
     const int rank = states[row].rank;
@@ -746,11 +769,13 @@ static __global__ void indexer_topk_write_blocks_grouped(
 }
 
 // ---------------------------------------------------------------------------
+// block-level histogram path (additive == nullptr, derived default).
 //
 // A block-aligned partition: hist-block h covers blocks [h*bchunk, (h+1)*bchunk) and the cells
 // [h*bchunk*r, min((h+1)*bchunk*r, n_kv)).  Pass 1 is cell-level (it must see every cell to count
 // per-block visibility) and accumulates wvis[row*n_blocks + b] = the block's visible-cell count.
 // Passes 2..4 are block-level: they walk blocks, read wvis, and bin the count at the block key, so
+// three of the four radix passes do ~n_blocks work instead of ~n_kv.  The gather stays cell-level
 // (so its ascending-column output order is unchanged); its partition uses the same chunk.
 
 template<int BLOCK_SIZE, int RADIX_BITS, int VEC>
@@ -780,6 +805,7 @@ static __global__ void indexer_topk_histogram_pass1(
     const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
     const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
     const int nskv = s*n_kv;
+    int * row_wvis = wvis + (size_t) row * n_blocks;
 
     if (reg != nullptr && reg->ok) {
         // regular layout - per block (see indexer_topk_regular_check); wvis is not written,
@@ -805,6 +831,7 @@ static __global__ void indexer_topk_histogram_pass1(
             atomicAdd(&histogram[(key_inf >> shift) & (NBINS - 1)], inv);
         }
         __syncthreads();
+        const size_t off = ((size_t) row * blocks_per_row + hb) * NBINS;
         block_histograms[off + tid] = histogram[tid];
         return;
     }
@@ -871,6 +898,7 @@ static __global__ void indexer_topk_histogram_pass1(
         atomicAdd(&histogram[inf_bin], inf_pending);
     }
     __syncthreads();
+    const size_t off = ((size_t) row * blocks_per_row + hb) * NBINS;
     block_histograms[off + tid] = histogram[tid];
 }
 
@@ -905,6 +933,7 @@ static __global__ void indexer_topk_histogram_blocks(
     const indexer_topk_radix_state state = states[row];
     const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
     const int nsblk = s*n_blocks;
+    const int * row_wvis = wvis + (size_t) row * n_blocks;
 
     const int B0 = hb * bchunk;
     const int B1 = min(B0 + bchunk, n_blocks);
@@ -949,6 +978,7 @@ static __global__ void indexer_topk_histogram_blocks(
         }
     }
     __syncthreads();
+    const size_t off = ((size_t) row * blocks_per_row + hb) * NBINS;
     block_histograms[off + tid] = histogram[tid];
 }
 
@@ -966,6 +996,11 @@ static void indexer_topk_radix_cuda(
     const int blocks_per_row = std::min((ncols + 1023) / 1024, 8);
 
     ggml_cuda_pool_alloc<indexer_topk_radix_state> states_alloc(pool, nrows);
+    ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) nrows * blocks_per_row * NBINS);
+    ggml_cuda_pool_alloc<int> gc_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> ec_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> gb_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> eb_alloc(pool, (size_t) nrows * blocks_per_row);
     indexer_topk_radix_state * states = states_alloc.get();
     int * histograms = histograms_alloc.get();
     int * g_cnt  = gc_alloc.get();
@@ -974,6 +1009,7 @@ static void indexer_topk_radix_cuda(
     int * e_base = eb_alloc.get();
 
     indexer_topk_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
+    (void) cudaMemsetAsync(g_cnt, 0, (size_t) nrows * blocks_per_row * sizeof(int), stream);
 
     const dim3 row_grid(blocks_per_row * nrows);
     for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
@@ -991,26 +1027,34 @@ static void indexer_topk_radix_cuda(
         indexer_topk_radix_select<BLOCK_SIZE, RADIX_BITS>
             <<<nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
         indexer_topk_hist_accum<RADIX_BITS>
+            <<<(size_t) nrows * blocks_per_row, NBINS, 0, stream>>>(
                 histograms, states, g_cnt, e_cnt, nrows, blocks_per_row, shift);
     }
 
+    // deterministic gather: ascending column order, no atomics (see kernels above)
     if (k <= 0 || nrows == 0) {
         return;
     }
     indexer_topk_base_scan<<<nrows, BLOCK_SIZE, 0, stream>>>(
             g_cnt, e_cnt, g_base, e_base, nrows, blocks_per_row);
     if (grouped) {
+        indexer_topk_write_blocks_grouped<4><<<(size_t) blocks_per_row * nrows, BLOCK_SIZE, 0, stream>>>(
                 score, cell_blk, extra, states, g_base, e_base, dst,
                 ncols, n_tps, n_blocks, n_kv, k, blocks_per_row, 0, nullptr, 0);
     } else {
+        indexer_topk_write_blocks<kv_t><<<(size_t) blocks_per_row * nrows, BLOCK_SIZE, 0, stream>>>(
                 score, cell_blk, additive, extra, states, g_base, e_base, dst,
                 ncols, n_tps, n_blocks, n_kv, k, blocks_per_row);
     }
 }
 
+// Exact per-range greater/equal counts for the block path's gather (issue #89).  The block-level radix
+// passes bin a block into the hist-block that owns its BLOCK range, but the gather partitions by CELL range;
 // the two agree only when block b's cells are [b*r, b*r+r).  A unified KV holding several sequences keys
 // blocks by (sequence, position bucket), so a block's cells can sit anywhere, and the histogram-derived
+// g_cnt/e_cnt then give the gather wrong bases (unwritten and overwritten output entries).  The per-row
 // radix totals do not depend on the partition and stay correct; this recounts the per-range counts over
+// exactly the cells the gather walks, with the same key logic.
 template<int VEC>
 static __global__ void indexer_topk_count_cells_grouped(
         const float * __restrict__ score,
@@ -1022,6 +1066,7 @@ static __global__ void indexer_topk_count_cells_grouped(
         int blocks_per_row, int chunk, const indexer_topk_reg * __restrict__ reg) {
     constexpr int BLOCK_SIZE = 256;
     if (reg != nullptr && reg->ok) {
+        return;   // block b's cells are [b*r, b*r+r), so the hist_accum counts already follow the gather ranges
     }
     const int row = blockIdx.x / blocks_per_row;
     const int b   = blockIdx.x % blocks_per_row;
@@ -1099,10 +1144,17 @@ static void indexer_topk_radix_cuda_blocks(
     // [QSA_SCORE_BOUNDS] a trimmed score holds only the visible prefix, so cells of trimmed blocks
     // (cell_blk[c] >= n_blocks) must not be read.  Under the bound's single-sequence precondition
     // the cache is contiguous, so those cells are exactly c >= n_blocks*r; clamping the cell range
+    // keeps pass1, the block passes and the gather inside the valid prefix.  When nothing is
     // trimmed n_blocks*r >= n_kv, so this is the identity.
     const int n_cells = std::min(n_kv, n_blocks*r);
 
     ggml_cuda_pool_alloc<indexer_topk_radix_state> states_alloc(pool, nrows);
+    ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) nrows * blocks_per_row * NBINS);
+    ggml_cuda_pool_alloc<int> wvis_alloc(pool, (size_t) nrows * n_blocks);
+    ggml_cuda_pool_alloc<int> gc_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> ec_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> gb_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> eb_alloc(pool, (size_t) nrows * blocks_per_row);
     indexer_topk_radix_state * states = states_alloc.get();
     int * histograms = histograms_alloc.get();
     int * wvis = wvis_alloc.get();
@@ -1111,6 +1163,7 @@ static void indexer_topk_radix_cuda_blocks(
     int * g_base = gb_alloc.get();
     int * e_base = eb_alloc.get();
 
+    // regular-layout fast path, one stream with derived visibility only (GGML_QSA_TOPK_REGULAR=0 off)
     static const bool reg_on = []() { const char * e = getenv("GGML_QSA_TOPK_REGULAR"); return e == nullptr || atoi(e) != 0; }();
     ggml_cuda_pool_alloc<indexer_topk_reg> reg_alloc(pool, 1);
     const indexer_topk_reg * reg = nullptr;
@@ -1126,7 +1179,10 @@ static void indexer_topk_radix_cuda_blocks(
     }
 
     indexer_topk_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
+    (void) cudaMemsetAsync(wvis,  0, (size_t) nrows * n_blocks * sizeof(int), stream);
+    (void) cudaMemsetAsync(g_cnt, 0, (size_t) nrows * blocks_per_row * sizeof(int), stream);
 
+    const dim3 row_grid((size_t) blocks_per_row * nrows);
     for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
         if (shift == 32 - RADIX_BITS) {
             indexer_topk_histogram_pass1<BLOCK_SIZE, RADIX_BITS, 4>
@@ -1142,16 +1198,20 @@ static void indexer_topk_radix_cuda_blocks(
         indexer_topk_radix_select<BLOCK_SIZE, RADIX_BITS>
             <<<nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
         indexer_topk_hist_accum<RADIX_BITS>
+            <<<(size_t) nrows * blocks_per_row, NBINS, 0, stream>>>(
                 histograms, states, g_cnt, e_cnt, nrows, blocks_per_row, shift);
     }
 
     if (k <= 0 || nrows == 0) {
         return;
     }
+    // the histogram-derived per-range counts follow block ranges; recount them over the gather's cell ranges
+    indexer_topk_count_cells_grouped<4><<<(size_t) blocks_per_row * nrows, BLOCK_SIZE, 0, stream>>>(
             score, cell_blk, extra, states, g_cnt, e_cnt,
             n_cells, n_tps, n_blocks, n_cells, blocks_per_row, bchunk * r, reg);
     indexer_topk_base_scan<<<nrows, BLOCK_SIZE, 0, stream>>>(
             g_cnt, e_cnt, g_base, e_base, nrows, blocks_per_row);
+    indexer_topk_write_blocks_grouped<4><<<(size_t) blocks_per_row * nrows, BLOCK_SIZE, 0, stream>>>(
             score, cell_blk, extra, states, g_base, e_base, dst,
             n_cells, n_tps, n_blocks, n_cells, k, blocks_per_row, bchunk * r, reg, r);
 }
@@ -1198,10 +1258,12 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     ggml_cuda_pool & pool = ctx.pool();
 
     if (additive == nullptr || additive->type == GGML_TYPE_F16) {
+        // the additive is null on the default derived path: the value is per-block, so the
         // grouped histogram can share the key across a block's cells (A/B: LLAMA_INDEXER_NOGROUP)
         static const bool nogroup = []() { return getenv("LLAMA_INDEXER_NOGROUP") != nullptr; }();
         static const bool noblock = []() { return getenv("LLAMA_INDEXER_NOBLOCK") != nullptr; }();
         const int r = blk_cells != nullptr ? (int) (blk_cells->ne[0] / n_blocks) : 0;
+        // TODO #125: the block key-shared path needs only a per-cell visibility (cell_pos) and the
         // block geometry.  blk_idx/blk_tail are the opt-in per-block BIAS derivation - when the
         // score already carries the bias (plain decode: the fused score op applies the uploaded
         // tensor) they are null and the block key is the score itself.

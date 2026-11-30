@@ -28,6 +28,7 @@ static __global__ void ple_concat_tail(const float * __restrict__ state, const f
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (int64_t) C * ncols) return;
     const int c = (int) (idx / ncols), j = tail_from + (int) (idx % ncols);
+    out[(size_t) c * row_stride + j] = (j < H) ? state[c * H + j] : x[(size_t) (j - H) * C + c];
 }
 
 template <int K, int DIL, int TT, typename W>
@@ -40,6 +41,7 @@ static __global__ void __launch_bounds__(256) ple_conv_kernel(const float * __re
 #pragma unroll
     for (int k = 0; k < K; ++k) wr[k] = ggml_cuda_cast<float>(w[c * K + k]);
     float win[WIN];
+    auto ld = [&](int jp) -> float { return (jp < H) ? state[c * H + jp] : ((jp - H) < T ? x[(size_t) (jp - H) * C + c] : 0.0f); };
 #pragma unroll
     for (int k = 0; k < WIN; ++k) win[k] = ld(t0 + k);
     const int tend = min(T, t0 + TT);
@@ -47,6 +49,7 @@ static __global__ void __launch_bounds__(256) ple_conv_kernel(const float * __re
         float s = ple_mul_rn(win[0], wr[0]);
 #pragma unroll
         for (int k = 1; k < K; ++k) s = ple_add_rn(s, ple_mul_rn(win[k * DIL], wr[k]));
+        y[(size_t) t * C + c] = ggml_cuda_op_silu_single(s);
 #pragma unroll
         for (int k = 0; k < WIN - 1; ++k) win[k] = win[k + 1];
         win[WIN - 1] = ld(t + WIN);
@@ -107,6 +110,7 @@ static bool ple_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv
             const ggml_tensor * wv = src->src[0]; if (!wv || wv->op != GGML_OP_VIEW || !wv->view_src) return false;
             const ggml_tensor * W = wv->view_src;
             if ((W->type != GGML_TYPE_F16 && W->type != GGML_TYPE_F32) || W->ne[0] != 4 || W->ne[1] != C || !ggml_is_contiguous(W)) return false;
+            if (wv->view_offs != (size_t) k * ggml_type_size(W->type) || wv->nb[1] != W->nb[1]) return false;
             if (wroot && wroot != W) return false; wroot = W;
             if (k == 0) chain = t; else { /* add comes next */ }
             tap_out[k] = t;
@@ -157,6 +161,7 @@ static bool ple_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv
              std::find(checkpoint_dsts.begin(), checkpoint_dsts.end(), cgraph->nodes[n]) != checkpoint_dsts.end())) ||
             std::find(casts.begin(), casts.end(), cgraph->nodes[n]) != casts.end()) outputs.push_back(n);
     }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, indices.data(), (int) indices.size(), ops.data(), outputs.data(), (int) outputs.size())) return false;
     m.concat_idx = i; m.first_tap_idx = first_tap; m.silu_idx = silu; m.x = x; m.state = st; m.concat = cc; m.w = wroot; m.out = cgraph->nodes[silu];
     m.C = C; m.T = T; m.H = H; m.K = 4; m.dil = 3; m.tail_from = tail_from;
     return true;

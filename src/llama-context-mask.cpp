@@ -5,6 +5,7 @@
 // `src/llama-context-seams.cpp`, where it sat next to block 09's second scheduler, so that block 05's patch
 // carries its own code.)  Moved VERBATIM -- no behaviour changed.
 //
+// Gate: `scripts/gate-prefill-logits.sh` (the mask path is prefill code) plus the same-seed text arms.
 
 #include "llama-context.h"
 
@@ -44,13 +45,17 @@ bool llama_context::kq_mask_packed_reachable() const {
     }
 
     // several sequences in one batch: on a single-stream cache they derive their mask too (each in its own position
+    // range, llama_kv_cache::kq_mask_derivable_seqs); a batch they cannot serve latches `kq_mask_multiseq_seen` in
     // decode() and re-reserves once.  Without the multi-sequence form (LLAMA_KQ_MASK_DERIVED_MULTISEQ=0, or a memory
     const bool multiseq_packed = cparams.n_seq_max > 1 &&
+            (kq_mask_multiseq_seen || !cparams.kq_mask_derived || kq_mask_kvs().empty() ||
+             !llama_kv_cache::kq_mask_derived_multiseq_enabled());
 
     if (model.hparams.n_pos_per_embd() > 1) {
         // 2-D (M-RoPE) positions.  Only a caller that can submit them (a multimodal projector) needs the
         // packed mask reserved up front; a 2-D batch that arrives on a context which did not declare it
         // latches `kq_mask_pos_2d_seen` and re-reserves once (see decode()).  A text-only context keeps
+        // the derived layout, which every M-RoPE text batch satisfies (kq_mask_derivable() accepts
         // degenerate positions, and qwen35/qwen3.8 are IMROPE even for text).
         if (cparams.kq_mask_packed_reserve == 0) {
             return false;

@@ -140,6 +140,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 }
 
 // GCN-only by construction (see the dispatch in fattn-tile.cuh): the sparse TILE arm is compiled out of
+// `GGML_CUDA_CC_IS_GCN(cc)` test below stays as the runtime gate for a multi-arch binary.
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -596,6 +597,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     const ggml_tensor * V = dst->src[2];
 
     // F32 is staged to F16 by the launcher, so it names the f16 instance.
+    const ggml_type type_K = K->type == GGML_TYPE_F32 ? GGML_TYPE_F16 : K->type;
+    const ggml_type type_V = V->type == GGML_TYPE_F32 ? GGML_TYPE_F16 : V->type;
+
 #define is_K_type_F16     (type_K == GGML_TYPE_F16)
 #define is_K_type_Q4_0    (type_K == GGML_TYPE_Q4_0)
 #define is_K_type_Q4_1    (type_K == GGML_TYPE_Q4_1)
@@ -626,6 +630,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     FATTN_MMA_CASE(IQ4_NL, IQ4_NL)
     FATTN_MMA_CASE(F8_E4M3, F8_E4M3)
 
+    // A mixed pair, when the configuration compiled it (GGML_CUDA_FA_QUANTS=all): each operand then
     // takes the arm its own type compiled.
     FATTN_MMA_PAIRS_ROW(F16)
     FATTN_MMA_PAIRS_ROW(Q4_0)
@@ -1084,6 +1089,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // (-5.6%) and hsk=576 (-7.4%) regress, so the default cap is 320 (covers Gemma4 240-head,
     // Mistral4 MLA 320; DeepSeek-MLA 576 keeps the tile kernel). End-to-end gemma-4-12b head 240
     // pp2048 +3.6%, pp4096 +6.7%, decode neutral. Set GGML_CUDA_FA_WMMA_256=0 to force
+    // the WMMA path off for heads > 128 (e.g. to compare against the tile kernel), or
     // GGML_CUDA_FA_WMMA_MAX_HEAD to override the cap.
     // read once as values: a cached getenv() pointer is unsafe on Windows (the CRT buffer is reused)
     static const bool wmma_256 = [] {
@@ -1139,6 +1145,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // Cost, measured 3x gfx1201, q8_0 KV: tg128 -0.5..-0.9%, pp512 -0.2% (within noise on the
     // 4B, -0.2% on the 27B); MTP acceptance is bit-identical (the verify widths did not move).
     // the DKQ = 576 tile dispatch takes ncols2 = 16 (ratio % 16) or ncols2 = 4 (ratio % 4) and has no
+    // other variant -- a ratio of 2, 3, 6, ... reaches GGML_ABORT("fatal error") at the end of
     // selection must report it unsupported instead of picking the tile kernel.
     return tile_kernel;
 }
@@ -1169,6 +1176,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             // into the neighbouring buffer).
             // which stages BOTH operands through the classic conversion -- so the scratch is
             // reserved for both then.  ggml_cuda_fattn_type_pair_compiled is the same set the
+            const ggml_type tile_type = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[device].cc,
             const bool      tile_ok   = ggml_cuda_fattn_type_pair_compiled(tile_type);
             need_f16_K = !tile_ok || K->type != tile_type;
             need_f16_V = !tile_ok || V->type != tile_type;
@@ -1176,8 +1184,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         case BEST_FATTN_KERNEL_MMA_F16: {
             // V4 / block 15: a q8_0 (dequantized) or bf16 (converted) K/V cache is read natively by
             // the kernel's typed arm, so the F16 staging copy (and the whole-cache conversion pass) is
+            // compiled, and the operand passes ggml_cuda_fattn_kv_native_type's predicates.  Every
+            // other combination is the f16-f16 fallback with the classic F16 conversion, which writes
             // into THIS scratch, so the scratch must exist for both operands then.  Getting that wrong
             // is a write past the node's allocation: the sentinel clobber the 7581-case
+            // FLASH_ATTN_EXT matrix found on a mixed f16-q8_0 pair at nb=35.
             const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
             const bool native_pair = K->type == V->type && ggml_cuda_fattn_type_pair_compiled(K->type);
             need_f16_K = !(native_pair && ggml_cuda_fattn_kv_native_type(K) != FATTN_KV_NATIVE_NONE);
@@ -1228,6 +1239,7 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     }
     // The derived kq mask is implemented by the MMA and the tile kernels.  The vec kernel has no
     // derived arm, but it is decode/verify-only (n_tps <= 2) while the derived form only exists for
+    // prefill-shaped batches (kq_mask_derivable() rejects n_tokens <= 8), so it is unreachable there;
     // the check stays as a guard for the day that stops being true.
     if (dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] != nullptr && kernel != BEST_FATTN_KERNEL_MMA_F16 && kernel != BEST_FATTN_KERNEL_TILE) {
         return false;
@@ -1261,6 +1273,8 @@ static bool fattn_kq_blocks_reuse_on() {
 }
 
 // 64 KiB: a 2048-token batch at a 256K context needs ~8K words; a larger bitmap is built per layer as before
+static constexpr size_t FATTN_KQ_BLOCKS_REUSE_WORDS = 16384;
+
 void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
     if (fattn_kq_blocks_reuse_on()) {
         ++ctx.fattn_kq.n_eval;
@@ -1268,6 +1282,7 @@ void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
 }
 
 uint32_t * ggml_cuda_fattn_kq_blocks_reuse(ggml_backend_cuda_context & ctx, const ggml_tensor * mask, const int64_t key[8],
+                                           const size_t n_words, cudaStream_t stream, bool & built) {
     built = true;
     auto & s = ctx.fattn_kq;
     // The call is counted in BOTH arms: with the switch off the census would otherwise read all zeros, i.e. an arm

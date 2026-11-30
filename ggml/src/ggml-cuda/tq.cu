@@ -574,6 +574,7 @@ static void ggml_cuda_mul_mat_tq_launch(
     cudaStream_t stream = ctx.stream();
 
     const int  cc  = ggml_cuda_info().devices[ctx.device].cc;
+    // elsewhere the small-batch kernel takes every batch; TQ1_0's MMA path converts the whole weight flat
     // (below), so a weight that is not contiguous keeps the small-batch kernel there instead of asserting.
     const bool mma = ne11 > TQ_SMALL_MAX && GGML_CUDA_CC_IS_RDNA4(cc) &&
         (type != GGML_TYPE_TQ1_0 || ggml_is_contiguous(src0));
@@ -609,6 +610,7 @@ bool ggml_cuda_mul_mat_tq_vec_ok(const ggml_tensor * mm) {
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
     return mm->op == GGML_OP_MUL_MAT && ggml_cuda_mul_mat_tq_supported(src0, src1, mm) && src1->ne[1] == 1 &&
+        (size_t) (src0->ne[0]/QK_K)*sizeof(block_q8_tq) <= TQ_VEC_SMEM;
 }
 
 template <ggml_type type, bool glu>

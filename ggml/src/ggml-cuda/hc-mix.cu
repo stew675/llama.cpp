@@ -9,6 +9,7 @@
 //   mixed  = (1/hc) * sum_c xn * gate          (collapse of the hc streams)
 // The xn -> Q8_1 quantization mirrors quantize_row_q8_1_cuda, and the per-row
 // dots replicate mul_mat_vec_q<Q8_0, 1> (block (32, 8), rpb = 1) so the sums
+// are bit-identical to the unfused mmvq path.
 //
 // Token dimension: the ops serve the whole decode/verify band, nt <=
 // HC_FUSED_MAX_TOKENS, by mapping the token index onto blockIdx.y (the graph
@@ -25,6 +26,7 @@
 #include "vecdotq.cuh"
 
 // Upper bound of the decode/verify band these fused ops serve (see the header
+// comment).  The graphs in src/models/qwen4exp.cpp gate the fused path on the
 // same bound; a verify batch is --spec-draft-n-max + 1 tokens and the
 // greedy-purity guarantee is defined over that band (GREEDY-PURITY.md).
 static constexpr int64_t HC_FUSED_MAX_TOKENS = 8;
@@ -265,6 +267,7 @@ static __global__ void hc_mix_combine_rms_gamma_q8(
 // 1 (one row per block, K fills the thread groups). The grid covers the lo
 // rows (w_down, K = hc_dim) and then the inject rows (w_inject, K = hc_dim);
 // the accumulation is the mul_mat_vec_q rpb=1 clone, bit-identical to the
+// unfused mmvq path.  `t` (blockIdx.y) is the token; the weights are shared, the
 // per-token q8_1 input and the output rows are offset by that token's scratch rows
 // (`lo` is packed at hc_lr, `inject` lives in the dst tail so it carries the dst row
 // stride).
@@ -801,6 +804,7 @@ static __global__ void hc_mix_up_silu_dot_band(
 // output element in (256)-thread blocks so the stream reads coalesce; the adds
 // follow the graph order (left-to-right ADD chain), then SCALE.
 // collapse + F32 inject merged into one dispatch: grid = collapse blocks
+// (n_embd/256) + hc inject blocks. Each path is unchanged from its separate
 // kernel (the collapse products are stored before summing - no FMA - and the
 // inject replicates the mmvf float2 accumulation), so the op runs one fewer
 // kernel per call.  `t` (blockIdx.y) is the token: `xn`/`gate_raw`/`dst` and the dst
@@ -1658,6 +1662,7 @@ static void ggml_cuda_op_hc_mix_bf16(ggml_backend_cuda_context & ctx, ggml_tenso
         {
             // GGML_HC_UP_V2=0: the original row-at-a-time kernel (v2 is bit-identical)
             static const bool up_v2 = [] { const char * e = getenv("GGML_HC_UP_V2"); return !e || atoi(e) != 0; }();
+            // at most 448 blocks of 4 warps (the gfx1201 grid-size stall, as mul_mat_vec_f_vb); v2: 256 blocks (flat from
             // 128 to 320 at n_embd 2560, slower above), at most HC_UP2_MAXR rows per block
             const int nblk = up_v2 ? (int) std::max<int64_t>(std::min<int64_t>(n_embd, 256), (n_embd + HC_UP2_MAXR - 1)/HC_UP2_MAXR)
                                    : (int) std::min<int64_t>(n_embd, 448);
@@ -1734,6 +1739,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
     GGML_ASSERT(dst->nb[1] == out_n*sizeof(float));
 
     // F32 inject: the mmvf float2 tail of the collapse launch; Q8_0 inject:
+    // extra rows on the down-dots grid (mmvq, bit-identical to the unfused path)
     const bool inject_f32  = w_inject == nullptr || w_inject->type == GGML_TYPE_F32;
     const int  n_inject_q8 = w_inject && !inject_f32 ? (int) hc : 0;
 
@@ -1765,6 +1771,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
     ggml_cuda_pool_alloc<block_q8_1> y_xn_alloc(pool, blocks_down*n_tokens);
     ggml_cuda_pool_alloc<float>      lo_alloc(pool, hc_lr*n_tokens);
     ggml_cuda_pool_alloc<block_q8_1> y_v_alloc(pool, blocks_up*n_tokens);
+    // gate_raw is only materialised for the two-launch path: hc_mix_up_collapse_q8 keeps the gates in its block
     ggml_cuda_pool_alloc<float>      gate_alloc(pool);
 
     float      * xn   = xn_alloc.get();
@@ -1775,6 +1782,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     // rows-per-block as the mmvq dispatch chooses: 1 when the K-blocks fill the
     // thread groups, or the short-K override (RDNA2+) that packs RPB rows per
+    // block so the item loop is bit-identical to the unfused path.
     constexpr int warp_size = 32;
     constexpr int qi  = QI8_0;
     constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
@@ -1922,6 +1930,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
     // gate_raw = w_up^T v: 10240 rows x 320 dots (short K -> rpb override)
     if (fuse) {
         const dim3 block_nums(n_embd / 32);
+        const size_t smem = (size_t) n_tokens*blocks_up*sizeof(block_q8_1);
 #define HC_UP_FUSE(NT) do { switch (up_fuse) { \
             case 1: ggml_cuda_kernel_launch(hc_mix_up_collapse_q8<NT, 4>, ggml_cuda_kernel_launch_params{block_nums, dim3(32, 32), smem, stream}, y_v, (const block_q8_0 *) w_up->data, xn, dst_d, (int) n_embd, (int) hc_dim, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t); break; \
             case 2: ggml_cuda_kernel_launch(hc_mix_up_collapse_q8<NT, 2>, ggml_cuda_kernel_launch_params{block_nums, dim3(32, 16), smem, stream}, y_v, (const block_q8_0 *) w_up->data, xn, dst_d, (int) n_embd, (int) hc_dim, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t); break; \
@@ -1968,6 +1977,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
     if (band) {
         const dim3 block_nums((hc_dim + rpb_up - 1) / rpb_up);
         const dim3 block_dims(32, 8);
+        const size_t smem = (size_t) n_tokens*blocks_up*sizeof(block_q8_1);
         const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, smem, stream};
 #define HC_UP_BAND(NT) (pre \
         ? ((up_preload && maxi_ok) \

@@ -199,6 +199,7 @@ static __global__ void rms_norm_f32(const T *     x,
             }
 
             // MMB BF16 streams (block 08): the norm may write a bf16 copy in place of / next to the
+            // f32 output (dst16 + store_f32).  Specialized via has_dst16 so the standard path
             // (dst16 == nullptr && store_f32) compiles with zero extra branch/VGPR overhead.
             [[maybe_unused]] uint16_t * dst16c = nullptr;
             if constexpr (has_dst16) {
@@ -1272,6 +1273,7 @@ bool ggml_cuda_op_add_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor
     const int ncols = dst->ne[0];
     const int64_t s01 = add_node->nb[1] / sizeof(float);
     const int64_t ne10_padded = GGML_PAD(ncols, MATRIX_ROW_PADDING);
+    const size_t q8_1_size = dst->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
     bool found = false;
     void * q8_1 = ctx.q8_1_cache_get(dst, ctx.curr_stream_no, q8_1_size,
                                       ncols, dst->ne[1], dst->ne[2], dst->ne[3],
@@ -1329,6 +1331,7 @@ void ggml_cuda_op_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * n
     // matmuls skip their own quantize kernel. The key must match the mmvq
     // launcher's (view root of src1, stream, ne, strides).
     const int64_t ne10_padded = GGML_PAD(ncols, MATRIX_ROW_PADDING);
+    const size_t q8_1_size = dst->ne[3]*dst->ne[2] * dst->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
     bool found = false;
     void * q8_1 = ctx.q8_1_cache_get(dst, ctx.curr_stream_no, q8_1_size,
                                       ncols, dst->ne[1], dst->ne[2], dst->ne[3],
@@ -1413,6 +1416,7 @@ void ggml_cuda_op_rms_norm_scale_pair_fused(ggml_backend_cuda_context & ctx, ggm
     float scale;
     memcpy(&scale, (const float *) scale0->op_params + 0, sizeof(float));
 
+    const size_t ts0 = ggml_type_size(x0->type);
     GGML_ASSERT(x0->nb[0] == ts0);
     const int64_t s01 = x0->nb[1] / ts0;
     const int64_t s02 = x0->nb[2] / ts0;
@@ -1464,8 +1468,11 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     bool store_f32 = true;
     if (ggml_cuda_mmb_is_bf16_only(mul_tensor)) {
         // every consumer reads the BF16 copy -> the F32 output is dead
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, mul_tensor, (size_t) ggml_nelements(mul_tensor));
         store_f32 = false;
     } else if (ggml_cuda_mmb_wants_bf16_copy(mul_tensor)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, mul_tensor, (size_t) ggml_nelements(mul_tensor));
+    }
 
     const int64_t ne00 = rms_norm_src->ne[0];
     const int64_t ne01 = rms_norm_src->ne[1];
@@ -1740,6 +1747,7 @@ int ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
 // qwen4exp under tensor split (prefill): DSV4_HC_POST (no comb, not gated) -> RMS_NORM -> MUL(gamma) in one kernel.
 // One block of `block_size` threads per (hc row, token).  Each thread computes the hc_post sum for col = tid,
 // tid + block_size, ... exactly as dsv4_hc_post_f32 does (same two statements, so the same contraction), stores it
+// (it is the next layer's residual), and accumulates the square sum in the order of rms_norm_f32's scalar path; the
 // reduction, scale and gamma product are rms_norm_f32's, so the output is bit-identical to the three-kernel chain.
 template <int block_size>
 static __global__ void dsv4_hc_post_rms_f32(
@@ -1823,8 +1831,11 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
     uint16_t * dst16 = nullptr;
     bool store_f32 = true;
     if (ggml_cuda_mmb_is_bf16_only(mul)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, mul, (size_t) ggml_nelements(mul));
         store_f32 = false;
     } else if (ggml_cuda_mmb_wants_bf16_copy(mul)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, mul, (size_t) ggml_nelements(mul));
+    }
     // no MMB copy: leave xn's BF16 copy for the cuBLAS BF16 hc_down GEMM that follows (same gates as its lookup)
     if (dst16 == nullptr && store_f32 && ggml_cuda_bf16_producer_mode() != 0 && ggml_cuda_bf16_src1_cache_on() &&
             mul->view_src == nullptr && ggml_nrows(mul) / hc >= 64) {

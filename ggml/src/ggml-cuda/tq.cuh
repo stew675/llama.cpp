@@ -2,6 +2,8 @@
 
 #include "common.cuh"
 
+// TQ1_0 / TQ2_0 (ternary) MUL_MAT.  The result is bit-identical to the CPU backend's x86 AVX2 path
+// (ggml_vec_dot_tq{1,2}_0_q8_K after quantize_row_q8_K_ref), for every batch size:
 //   - src1 is quantized to Q8_K exactly as quantize_row_q8_K_ref does (no contraction: mul, then add of the rounding constant);
 //   - per 256-value block, the integer dot is split into the CPU's eight 32-bit lanes (lane L takes the values whose index
 //     mod 32 is 4L..4L+3, minus the Q8_K bsums of values 32L..32L+31), each lane accumulated over the blocks with one

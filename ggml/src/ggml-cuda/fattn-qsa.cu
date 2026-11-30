@@ -9,6 +9,7 @@
 // dequantized to F16 while the tile is staged into shared memory); the mask is
 // the base kq_mask and is gathered at the idx positions.
 //
+// Layouts (after the same permutes the dense FA path applies):
 //   q    [n_embd_head_q, n_tps, n_head_q, n_stream]  F32
 //   k    [n_embd_head_k, n_kv,   n_head_kv, n_stream] F16/BF16
 //   v    [n_embd_head_v, n_kv,   n_head_v,  n_stream] F16/BF16
@@ -22,6 +23,7 @@
 // cells from L2.  All heads read the same idx list and the same K/V cells
 // (gqa: same kv-head), so the gathers hit the same L1 lines and the L2
 // fetch is shared - the dense tile FA reads each K/V cell once for all
+// heads, this kernel must too or the 12x re-gather saturates L2.
 // Each warp walks the column's top-k list in TILES of WARP_SIZE cells.
 // Within a tile the 32 cells are processed in 4 groups of 8 lanes
 // (NTHREADS_KQ per cell): the 4 cells of a group-step are in flight at
@@ -40,6 +42,7 @@ static constexpr __device__ int ggml_cuda_fattn_qsa_get_nthreads_device() {
     return QSA_MAX_HEADS*WARP_SIZE;
 }
 
+template<int D, ggml_type type_KV, bool use_logit_softcap> // D == head size
 __launch_bounds__(ggml_cuda_fattn_qsa_get_nthreads_device(), 1)
 static __global__ void flash_attn_qsa(
         const char * Q_ptr,
@@ -79,6 +82,7 @@ static __global__ void flash_attn_qsa(
     // wip/kv-residency (TODO #118) B-A: the K/V POSITION list.  When the attention KV lives in a compact
     // page pool the selected cells' K/V are at their pool slots, while the mask / visibility keys stay
     // indexed by the original cell number -- so the reader gathers K/V through `kvidx` and everything
+    // cell-indexed through `idx`.  nullptr (the shipped path) means both are `idx`.
     const int  * GGML_CUDA_RESTRICT kvidx = kvidx_ptr;
     const char * GGML_CUDA_RESTRICT mask = mask_ptr;
     float      * GGML_CUDA_RESTRICT dst   = dst_ptr;
@@ -154,6 +158,7 @@ static __global__ void flash_attn_qsa(
     float * KQ_warp = KQ_w[threadIdx.y];
 
     // K tile staged in shared memory. All heads read the same cells (gqa),
+    // so one cooperative gather per tile serves the whole block instead of
     // 12 redundant L2 gathers per warp. Rows are padded by one half2 so the
     // four cells in flight per score step land on disjoint LDS banks. V is
     // read directly from L2 in the VKQ pass (4 half2 per lane per cell,
@@ -202,6 +207,7 @@ static __global__ void flash_attn_qsa(
         for (int tile0 = k0; tile0 < k1; tile0 += WARP_SIZE) {
             const int tile_len = min(WARP_SIZE, n_top_k - tile0);
 
+            // Cooperative gather of the tile's K/V cells into shared memory.
             // All heads read the same cells (gqa), so one L2 fetch serves the
             // whole block instead of 12 redundant per-warp gathers.  8B loads
             // keep 4B alignment on the padded rows; loads issue back to back.
@@ -395,6 +401,8 @@ static __global__ void flash_attn_qsa(
         for (int tile0 = k0; tile0 < k1; tile0 += WARP_SIZE) {
             const int tile_len = min(WARP_SIZE, n_top_k - tile0);
 
+            // Cooperative gather of the tile's K/V cells into shared memory.
+            // V must be staged here too, like the F16/Q8_0 gather does: the
             // VKQ pass below would otherwise re-read every cell's V from L2
             // once per head-warp (gqa makes the cells shared), and the
             // redundant traffic grows with the cache spread.
@@ -410,6 +418,7 @@ static __global__ void flash_attn_qsa(
                 }
                 // the per-cell mask must be staged here too - the score pass
                 // reads M_smem for every K/V type, but only the F16/Q8_0
+                // gather wrote it (uninitialized smem otherwise)
                 if (flat < tile_len) {
                     M_smem[flat] = qsa_cell_mask(identity ? tile0 + flat : idx[tile0 + flat]);
                 }
@@ -555,6 +564,8 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     ggml_cuda_pool_alloc<float2> meta(pool);
     float * dst_data = (float *) dst->data;
     if (n_slices > 1) {
+        parts.alloc((size_t) n_slices * ggml_nelements(dst));
+        meta.alloc((size_t) n_slices * ggml_nrows(dst));
         dst_data = parts.ptr;
     }
 
@@ -564,6 +575,7 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     // head), and every head in a block must map to the SAME K/V head - the block
     // stages ONE K/V tile into shared memory and all its warps read that tile, so
     // a block spanning two K/V heads would mix their rows (each staging thread adds
+    // its own head's offset to K/V before the cooperative gather).  A block is
     // therefore at most min(QSA_MAX_HEADS, gqa_ratio) wide, which is a no-op for
     // gqa_ratio >= QSA_MAX_HEADS and the correct chunking below it (qwen4exp: 24
     // q-heads / 2 kv-heads = gqa 12, i.e. two blocks of 12 heads instead of 16 + 8).
@@ -645,6 +657,7 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     if (n_slices > 1) {
         const dim3 block_dim_combine(D, 1, 1);
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
+        const size_t nbytes_shared_combine = n_slices*sizeof(float2);
         const ggml_cuda_kernel_launch_params launch_params_combine(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         ggml_cuda_kernel_launch(flash_attn_combine_results<D>, launch_params_combine,
             parts.ptr, meta.ptr, (float *) dst->data, n_slices, (block_q8_1 *) nullptr, (float *) nullptr);

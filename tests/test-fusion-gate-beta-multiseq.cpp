@@ -134,6 +134,8 @@ struct result_t {
 };
 
 static result_t run_graph(graph_t & g, ggml_backend_t backend,
+                          const void * wa, size_t wa_bytes,
+                          const void * wb, size_t wb_bytes,
                           const std::vector<float> & y,
                           const std::vector<float> & dt,
                           const std::vector<float> & ssm_a) {
@@ -142,10 +144,15 @@ static result_t run_graph(graph_t & g, ggml_backend_t backend,
 
     ggml_backend_tensor_set(g.alpha_w, wa, 0, wa_bytes);
     ggml_backend_tensor_set(g.beta_w,  wb, 0, wb_bytes);
+    ggml_backend_tensor_set(g.y,       y.data(),  0, y.size()  * sizeof(float));
+    ggml_backend_tensor_set(g.ssm_a, ssm_a.data(), 0, ssm_a.size() * sizeof(float));
+    ggml_backend_tensor_set(g.dt, dt.data(), 0, dt.size() * sizeof(float));
 
     // NaN sentinel: the fused launch skips ADD/UNARY/MUL, so softplus stays untouched
     {
         std::vector<float> nan(ggml_nelements(g.softplus), NAN);
+        ggml_backend_tensor_set(g.bias,     nan.data(), 0, nan.size() * sizeof(float));
+        ggml_backend_tensor_set(g.softplus, nan.data(), 0, nan.size() * sizeof(float));
     }
 
     if (ggml_backend_graph_compute(backend, g.gf) != GGML_STATUS_SUCCESS) {
@@ -156,6 +163,8 @@ static result_t run_graph(graph_t & g, ggml_backend_t backend,
     result_t r;
     std::vector<float> sp(ggml_nelements(g.softplus));
     std::vector<float> bi(ggml_nelements(g.bias));
+    ggml_backend_tensor_get(g.softplus, sp.data(), 0, sp.size() * sizeof(float));
+    ggml_backend_tensor_get(g.bias,     bi.data(), 0, bi.size() * sizeof(float));
     r.fused = true;
     for (float v : sp) {
         if (!std::isnan(v)) { r.fused = false; break; }
@@ -163,6 +172,8 @@ static result_t run_graph(graph_t & g, ggml_backend_t backend,
 
     r.gate.resize(ggml_nelements(g.gate));
     r.beta.resize(ggml_nelements(g.beta));
+    ggml_backend_tensor_get(g.gate, r.gate.data(), 0, r.gate.size() * sizeof(float));
+    ggml_backend_tensor_get(g.beta, r.beta.data(), 0, r.beta.size() * sizeof(float));
 
     ggml_backend_buffer_free(buf);
     return r;
@@ -174,6 +185,7 @@ int main(int argc, char ** argv) {
     ggml_backend_load_all();
 
     ggml_backend_dev_t dev = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t d = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
         if (!is_cuda_family(ggml_backend_dev_name(d))) { continue; }
@@ -233,12 +245,15 @@ int main(int argc, char ** argv) {
         }
         // the weight blob the backend is given: BF16 rows, raw F32 rows, or the quantized block layout
         std::vector<char> wa_buf(ggml_row_size(w.type, k) * nr);
+        std::vector<char> wb_buf(wa_buf.size());
         if (w.type == GGML_TYPE_BF16) {
             for (int64_t i = 0; i < nr * k; ++i) {
                 ((ggml_bf16_t *) wa_buf.data())[i] = ggml_fp32_to_bf16(wa_f32[i]);
                 ((ggml_bf16_t *) wb_buf.data())[i] = ggml_fp32_to_bf16(wb_f32[i]);
             }
         } else if (w.type == GGML_TYPE_F32) {
+            memcpy(wa_buf.data(), wa_f32.data(), wa_f32.size() * sizeof(float));
+            memcpy(wb_buf.data(), wb_f32.data(), wb_f32.size() * sizeof(float));
         } else {
             ggml_quantize_chunk(w.type, wa_f32.data(), wa_buf.data(), 0, nr, k, nullptr);
             ggml_quantize_chunk(w.type, wb_f32.data(), wb_buf.data(), 0, nr, k, nullptr);
@@ -253,9 +268,13 @@ int main(int argc, char ** argv) {
             graph_t ga = build_graph(nr, k, c.T, c.S, /*unfused =*/ false, w.type);
             graph_t gb = build_graph(nr, k, c.T, c.S, /*unfused =*/ true,  w.type);
 
+            const result_t a = run_graph(ga, backend, wa_buf.data(), wa_buf.size(), wb_buf.data(), wb_buf.size(), y, dt, ssm_a);
+            const result_t b = run_graph(gb, backend, wa_buf.data(), wa_buf.size(), wb_buf.data(), wb_buf.size(), y, dt, ssm_a);
 
             double max_diff = 0.0;
+            size_t n_bad = 0;
             auto compare = [&](const std::vector<float> & x, const std::vector<float> & z) {
+                for (size_t i = 0; i < x.size(); ++i) {
                     if (memcmp(&x[i], &z[i], sizeof(float)) != 0) {
                         ++n_bad;
                         max_diff = std::max(max_diff, (double) fabsf(x[i] - z[i]));

@@ -8,12 +8,14 @@
 //   maps `free VRAM - reserve` and every token of context is taken out of the MoE expert arena 1:1
 //   (measured: +3840 MiB of `-c` = -3.75 GiB of arena on 35B-A3B).  A region that RESERVES its VA once and
 //   maps physical only for the cells the run actually reaches keeps the arithmetic exact at any context
+//   length, and it makes the KV's size and address known before the graph is built.
 //
 // THE DRIVER FACTS THIS IS BUILT ON (measured, `wip/kv-residency/VMM-PROBE.md`)
 //   * VA can be reserved without mapping, and a chunk can be mapped into it later  -> the whole point.
 //   * ONE mapping may host several independent handles, and `hipMemUnmap` works on a chunk's own mapping
 //     (neighbours stay intact) -- but a SUB-range of a mapping is refused (`hipErrorInvalidValue`).
 //     Hence: map in whole `unit` chunks, and grow MONOTONICALLY.  Nothing here ever unmaps part of a chunk.
+//   * create+map and unmap cost ~3-4 us regardless of the chunk size (it is lazy bookkeeping), so a grow
 //     between two decode steps is free.
 //   * a fresh mapping can contain STALE bytes and the first write to it runs at VRAM speed (490 GB/s), so
 //     `grow()` memsets what it maps.  Never rely on the driver zeroing a mapping.
@@ -31,6 +33,7 @@
 //   the contiguous-waiter convenience form (`grow_span(r, 0, used)`).
 //
 // All entry points fail soft: a driver refusal returns false/nullptr and leaves nothing half-created, so a
+// caller can fall back to the plain allocation path.  No `GGML_ASSERT` ends the process.
 //
 // DEVICE DISCIPLINE (issue #275)
 //   Every entry point below that can reach the driver BINDS the region's device first, so the VA reservation
@@ -40,12 +43,15 @@
 //   Windows/HCC that cross-context VMM traffic is what killed the first kernel launch (access violation in
 //   `hipHccModuleLaunchKernel`, both device orders, 2 GPUs, no window requested).  And only the probe may run
 //   at BUFFER-TYPE CONSTRUCTION time: a constructor asks `_capable` (latched flags, no driver traffic), which
+//   is why the plain `-sm tensor` path now performs no VMM driver call at all.
 
 #include <stddef.h>
 #include <stdint.h>
 
 struct ggml_cuda_vmm_region;
 
+// Reserve `bytes` of VA on `device` with nothing mapped.  `unit` is the map/unmap granularity (0 = 64 MiB,
+// rounded up to the driver's recommended granularity).  Returns nullptr when VMM is unavailable or the
 // driver refuses; `err` receives a one-line reason (may be nullptr).
 ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, size_t unit, char * err, size_t errsz);
 
@@ -58,11 +64,13 @@ bool ggml_cuda_vmm_region_grow(ggml_cuda_vmm_region * r, size_t used_bytes);
 // wip/kv-residency (TODO #118) A2: map [off, off + bytes) from PINNED SYSTEM RAM instead of VRAM.
 //
 // This is what makes a *windowed* KV possible without touching a kernel: one VA reservation, the resident
+// cells backed by device memory and the tail by host pages, so every existing cell-walking path (the
 // set_rows writers, the in-place rope shift behind defrag/seq_add, state save/restore, clear) keeps
 // addressing one contiguous range.  Measured on gfx1201 / ROCm 10.1.0 (`wip/kv-residency/mixed-backing-probe.cc`):
 // the device reads a host-backed chunk at 28.4 GB/s (the link), WRITES it, the copy engine copies both
 // directions across the boundary, and 3264 x 2 MiB host chunks map without a failure.
 //
+// Granularity: a host mapping must be a multiple of the driver's MINIMUM granularity (4 KiB here, not the
 // 2 MiB recommended one), so this rounds [off, off + bytes) OUTWARD to `gran` and maps it in <=`unit` pieces.
 // Ranges never overlap: a byte already mapped is skipped (re-mapping it would be refused by the driver).
 // Same fail-soft contract as the rest of this file (false = the driver refused, nothing half-created).
@@ -70,12 +78,14 @@ bool ggml_cuda_vmm_region_map_span(ggml_cuda_vmm_region * r, size_t off, size_t 
 
 // Like `map_span`, but also flips a piece whose backing KIND is wrong: it stages the bytes out, unmaps, maps
 // the other kind and stages them back (a remap loses the physical contents -- measured).  This is the sliding
+// window's primitive; the caller keeps the VA, so captured graphs and every existing data path stay valid.
 // One blocking round trip per flipped mapping, so a caller should call it with DELTAS, not the whole range.
 bool ggml_cuda_vmm_region_ensure_span(ggml_cuda_vmm_region * r, size_t off, size_t bytes, bool host);
 
 // Bytes of the mapped extent that are host-backed (the spill), for reporting.
 size_t ggml_cuda_vmm_region_mapped_host(const ggml_cuda_vmm_region * r);
 
+// The driver's MINIMUM map granularity in bytes (4 KiB here); 0 when VMM is unavailable.  A mixed-backing
 // caller aligns its segment boundary to this.
 size_t ggml_cuda_vmm_region_granularity(int device);
 
@@ -92,6 +102,7 @@ bool ggml_cuda_vmm_region_is_mapped(const ggml_cuda_vmm_region * r, size_t off, 
 // memset every mapped byte (a buffer type's `clear` must not touch unmapped VA).
 void ggml_cuda_vmm_region_clear(ggml_cuda_vmm_region * r, uint8_t value);
 
+// Total bytes mapped (not a watermark -- see `is_mapped`) and the reservation size.
 size_t ggml_cuda_vmm_region_mapped(const ggml_cuda_vmm_region * r);
 size_t ggml_cuda_vmm_region_size  (const ggml_cuda_vmm_region * r);
 size_t ggml_cuda_vmm_region_unit  (const ggml_cuda_vmm_region * r);
@@ -100,8 +111,10 @@ void * ggml_cuda_vmm_region_base  (const ggml_cuda_vmm_region * r);
 // Unmap what is mapped, free the VA, destroy the object.
 void   ggml_cuda_vmm_region_free  (ggml_cuda_vmm_region * r);
 
+// DIAGNOSTIC (block §3.7.6): write every MAPPED byte of the region to `path` at its own file offset, read
 // back through a device kernel (the access a host-location mapping is known to serve), so two arms' dumps are
 // byte-comparable and can separate "the bytes in the spill are wrong" from "the reader is wrong".  Triggered
+// at teardown by `LLAMA_KV_REGION_DUMP=<path>`.
 bool   ggml_cuda_vmm_region_dump  (ggml_cuda_vmm_region * r, const char * path);
 
 // DIAGNOSTIC (block §3.7.6): re-fingerprint every HOST mapping and report (stderr) any that no longer holds
@@ -114,6 +127,7 @@ void   ggml_cuda_vmm_region_verify_host(ggml_cuda_vmm_region * r, const char * w
 bool   ggml_cuda_vmm_region_available(int device);
 
 // Can this device host a region, answered WITHOUT driver traffic: the two facts the backend already latched
+// at init (`devices[].vmm` and its RECOMMENDED granularity).  This is the question a buffer type may ask
 // while it is being CONSTRUCTED -- e.g. `llama_kv_cache` init probing every child of a Meta (tensor-split)
 // device -- because a constructor runs on whatever driver context the calling thread happens to be on, and a
 // VMM round trip there is cross-context traffic (issue #275: an access violation at the first kernel launch

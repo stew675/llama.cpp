@@ -8,11 +8,13 @@
 // This is the ONLY allocator here: an earlier per-allocation VMM pool (reserve/alloc/map/unmap with
 // physical handed back on demand) was retired -- ROCm rejects a sub-range `hipMemUnmap`, so a table's
 // tail could not be given back, and the pool could never satisfy a `cudaMalloc` outside itself.  The
+// slab's boundary move replaces all of it, and the plain `cudaMalloc` path remains for any device where
 // the slab declines.
 
 // --- OPEN 2: the movable-boundary slab -----------------------------------------------------------------
 //
 // ONE slab per device holds BOTH the work pool (the compute buffer, the LOW region `[0, boundary)`) and
+// the MoE expert-cache arena (the HIGH region `[boundary, size)`).  The slab is reserved and mapped
 // EXACTLY ONCE; growing the work pool is a boundary move inside the already-mapped slab (the lowest arena
 // chunks are reassigned and the arena tables there are evicted), so HIP is touched only at slab creation
 // and at shutdown.  The work region's base VA never moves, so a growing layout keeps its addresses.
@@ -22,6 +24,7 @@ bool   ggml_cuda_slab_enabled   ();
 // Used to warn when the MoE expert cache is enabled but the slab never armed (issue #136, item B).
 bool   ggml_cuda_slab_configured();
 // Is the slab live on THIS device?  (The gate can be on while a device failed to create one.)  Used to
+// keep the generic OOM path from churning the arena, which cannot help under the slab.
 bool   ggml_cuda_slab_active    (int device);
 // May `[dst, dst+nbytes)` be the destination of a raw cross-device peer copy?  A peer copy into a slab range
 // the driver's grants do not cover FAULTS the GPU instead of returning an error (the grant is best effort:
@@ -45,8 +48,10 @@ size_t ggml_cuda_slab_min_arena_mib();
 // to it, so a table's storage is a whole number of chunks.
 size_t ggml_cuda_slab_chunk_size(int device);
 void * ggml_cuda_slab_work_base (int device);
+// The work region's current size (the boundary): what a compute buffer should report, so growth inside it
 // does not look like a realloc to the graph allocator.
 size_t ggml_cuda_slab_work_size (int device);
+// The arena region's total size on this device (the cache sizes itself against this, not the free VRAM).
 size_t ggml_cuda_slab_arena_total (int device);
 // Grow every slab into the VA it reserved but left unmapped, down to `GGML_CUDA_SLAB_HEADROOM_MIB` of free
 // VRAM -- the reserve the fitting probe made the slab hold back is a guess, and this is the measured
@@ -67,7 +72,9 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need);
 // back to the arena.
 void   ggml_cuda_slab_work_release(int device, size_t off, size_t need);
 // wip/moe-verify-fusions (narrow-2): pin (idempotently) the MTP draft's COMPUTE region at the top of the
+// slab's reserved VA from a known narrow size.  No-op when the slab is not live.
 void   ggml_cuda_slab_narrow2_floor(int device, size_t bytes);
+// Chunk-aligned arena allocation from `[boundary, size)`; nullptr when the arena region is full.
 void * ggml_cuda_slab_arena_alloc(int device, size_t size);
 // Serve a large TRANSIENT from the slab's reserved, NON-EVICTABLE transport region (a fixed region at the top of
 // the mapped slab).  Bump-allocates within the region; returns nullptr when the slab has no region carved, when it
@@ -77,6 +84,7 @@ void * ggml_cuda_slab_arena_alloc_transient(int device, size_t size);
 // Per-buffer capacity of the slab's transport region (0 when there is none).  A pipeline buffer is allocated at
 // full capacity so it gets a stable VA and never reallocs.
 size_t ggml_cuda_slab_stage_slot_capacity(int device);
+// The transport region's reserved size (0 when the slab has none carved): `llama_context` uses it to skip the
 // narrow -> wide compute-buffer drop when there is no region to arm.  wip/slab-ring-region (issue #164).
 size_t ggml_cuda_slab_stage_region(int device);
 // wip/flash-next-prefill: the region the slab was last ASKED for (`g_slab_stage_region_bytes`), i.e.

@@ -15,6 +15,7 @@
 //   * with `iommu=off` the host VA **is** the device VA, which is what lets ONE pointer be both the fill
 //     destination and the kernel's source.  That property is ASSERTED at creation and the GTT store declines
 //     when it does not hold (no fault-and-retry exists on this part: an unregistered page is not in the
+//     GPU's page tables at all, so a second address would be a fatal fault, not a slow path).
 //
 // The region machinery lives here; the buffer type that carves tensors out of it (the delivery's KV-region
 // pattern: a device-carrying buft with the plain device type's vtable contract) lives in `ggml-cuda.cu`,
@@ -22,6 +23,7 @@
 //
 // Windows: `mmap`/`MADV_HUGEPAGE`-shaped residency is POSIX-only here and the single-address premise does
 // not hold on WDDM, so the GTT store DECLINES there and the run keeps today's behaviour.  Nothing in this tier
+// is reachable on a discrete device (`prop.integrated` gates it), and it changes no shared code path.
 #pragma once
 
 #include "ggml.h"
@@ -58,8 +60,10 @@ size_t ggml_cuda_gtt_store_lockable();
 // the platform cannot give it the one address the design needs.
 bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * source, char * err, size_t errn);
 
+// Carve `size` bytes out of the GTT store (first fit; page-aligned; never released).  NULL when the GTT store is
 // not open or the request does not fit -- the caller then declines the tensor rather than over-committing.
 //
+// `reserve`/`release` are the ARENA arm (P3): the expert cache allocates a table's slot storage here at sizing
 // time and gives it back when the table stands down or its arena is evicted, so the region is a real allocator
 // and not a bump pointer.  Both arms share the one region, so a mode switch never needs a second reservation.
 void * ggml_cuda_gtt_store_carve(int device, size_t size);
@@ -74,7 +78,9 @@ size_t ggml_cuda_gtt_store_largest_free(int device);
 size_t ggml_cuda_gtt_store_free_bytes(int device);
 
 // The one `-lv 4` census line: extent requested vs realised, the budget source, the registration mode, the
+// huge-page granularity, the slots and the bytes the loader read from the GGUF into the GTT store.
 void ggml_cuda_gtt_store_report(int device, size_t filled_bytes, int n_tables, int64_t n_slots);
 
+// Unregister and release every GTT store (idempotent; also runs at process exit).  The region is `mmap`ed so the
 // kernel reclaims it anyway, but the registration is a HOLD (probe 09) and must be dropped explicitly.
 void ggml_cuda_gtt_store_free();

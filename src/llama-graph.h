@@ -50,6 +50,8 @@ enum llm_graph_type {
 enum llm_fused_op {
     LLM_FUSED_OP_FLASH_ATTN,
     LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+    LLM_FUSED_OP_FLASH_ATTN_DERIVED, // V3: flash attention fed by the derived kq mask (no packed mask)
+    LLM_FUSED_OP_LIGHTNING_INDEXER,
     LLM_FUSED_OP_DSV4_HC_PRE,
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
@@ -100,6 +102,7 @@ struct llama_cross {
 };
 
 struct llm_graph_params;
+struct llama_mtp_draft_vocab;
 
 //
 // llm_graph_input
@@ -108,6 +111,12 @@ struct llm_graph_params;
 class llm_graph_input_i {
 public:
     llm_graph_input_i() {
+        // read once: a graph input object is constructed on every decode; getenv() is expensive on Windows
+        static const int input_debug = [] {
+            const char * env = getenv("LLAMA_GRAPH_INPUT_DEBUG");
+            return env != nullptr ? atoi(env) : 0;
+        }();
+        debug = input_debug;
     }
 
     virtual ~llm_graph_input_i() = default;
@@ -322,6 +331,16 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    // rollback snapshots: the rows of planes 1..n_rs_seq of the source cells of the extra states, plane-major, so
+    // a moved extra state keeps its snapshots (nullptr without snapshots or extra states)
+    ggml_tensor * s_copy_extra = nullptr; // I32 [n_rs_seq * (n_rs - n_seqs)]
+
+    // fill s_copy_extra
+    void set_extra_input(const llama_memory_recurrent_context * mctx_r);
+
+    // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op).
+    // Upstream's engine, off by default in this delivery (D102 option 1, TODO #401), so `has_rep` is false
+    // unless LLAMA_RS_REPLAY=1 and the arch takes it; the snapshot members above are then simply unused.
     bool          has_rep  = false;
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq
@@ -454,6 +473,39 @@ public:
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
 
     llm_attn_mask self_attn_mask;
+
+    const llama_hparams hparams;
+    const llama_cparams cparams;
+
+    const llama_kv_cache_context * mctx;
+};
+
+// V3 derived kq mask: the compact per-cell state that can replace the packed
+// [n_kv, n_tps, 1, n_stream] kq mask.  flash attention derives each cell's visibility from
+// cell_pos[j] vs [tok_lo[i], tok_hi[i]] instead of loading the mask from memory.
+//
+// the packed mask tensor is still created by the graph builder (so every consumer keeps working
+// unchanged) - it simply ends up without consumers when the derived form is used, and the gallocr
+// then leaves it unallocated (no VRAM, no host copy, no per-ubatch fill).
+class llm_graph_input_kq_derived : public llm_graph_input_i {
+public:
+    llm_graph_input_kq_derived(
+            const llama_hparams & hparams,
+            const llama_cparams & cparams,
+            const llama_kv_cache_context * mctx) :
+        hparams(hparams),
+        cparams(cparams),
+        mctx(mctx) {
+    }
+    ~llm_graph_input_kq_derived() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * cell_pos = nullptr; // I32 [n_kv, n_stream]
+    ggml_tensor * tok_lo   = nullptr; // I32 [n_tps, n_stream]
+    ggml_tensor * tok_hi   = nullptr; // I32 [n_tps, n_stream]
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -885,6 +937,8 @@ struct llm_graph_params {
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
+    const llama_mtp_draft_vocab * mtp_draft; // MTP draft vocabulary subset of the context (nullptr = full vocabulary)
+
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
           const std::map<llama_seq_id, llama_sampler *> & rhs) {
@@ -980,6 +1034,9 @@ struct llm_graph_params {
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
             model == other.model &&
+            cparams.mtp_draft_vocab         == other.cparams.mtp_draft_vocab         &&
+            mtp_draft == other.mtp_draft &&
+            // (`arch` is not compared any more: the model pointer above already implies it, #31733)
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
@@ -1103,6 +1160,18 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+struct llm_graph_moe_cache_slots {
+    ggml_tensor * slots;   // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, or nullptr
+    ggml_tensor * cpu_ids; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+};
+
+// V3: the compact inputs that replace a packed kq mask in the flash attention op
+struct llm_graph_kq_derived {
+    ggml_tensor * cell_pos = nullptr;
+    ggml_tensor * tok_lo   = nullptr;
+    ggml_tensor * tok_hi   = nullptr;
+};
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1146,6 +1215,15 @@ struct llm_graph_context {
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
 
+    // build_conv_state_store: the rollback slot order is a graph constant, so it is built once per
+    // (graph, device) instead of once per conv layer.  `share_slot_rev` is the kill switch
+    // (LLAMA_SHARE_SLOT_REV=0 restores the per-layer chain, for an A/B or a bisect).
+    const bool share_slot_rev = [] {
+        const char * e = getenv("LLAMA_SHARE_SLOT_REV");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    mutable std::map<ggml_backend_buffer_type_t, ggml_tensor *> s_slot_rev_cache;
+
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
@@ -1162,9 +1240,17 @@ struct llm_graph_context {
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
+    const llama_mtp_draft_vocab * mtp_draft; // nullptr = full vocabulary
+
     const llm_graph_cb & cb_func;
 
     llm_graph_result * res;
+
+    // V3 derived kq mask: the masks that may be replaced by their derived form, keyed by the mask
+    // tensor. build_attn_mha() consumes the entry (if any) when it builds the flash attention node,
+    // so any other consumer of the mask keeps working and simply forces the packed mask to be
+    // materialized by the allocator (it has a consumer, hence it is allocated and filled).
+    mutable std::map<const ggml_tensor *, llm_graph_kq_derived> kq_derived;
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
@@ -1212,6 +1298,7 @@ struct llm_graph_context {
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
+              ggml_tensor * slots  = nullptr,
                      bool   cached = true) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
@@ -1374,6 +1461,27 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+
+    std::unique_ptr<llm_graph_input_attn_kv>  build_attn_inp_kv_impl     (const llama_kv_cache_context *     mctx) const;
+    std::unique_ptr<llm_graph_input_attn_k>   build_attn_inp_k_impl      (const llama_kv_cache_context *     mctx) const;
+    std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(const llama_kv_cache_dsa_context * mctx) const;
+
+    // V3: build the kq mask for the given cache context. when the derived form is possible
+    // (allow_derived and every runtime gate passes) a compact state input is added to the graph and
+    // registered in kq_derived, keyed by the returned mask tensor
+    ggml_tensor * build_attn_inp_kq_mask(
+            const llama_kv_cache_context * mctx,
+            const llama_ubatch & ubatch,
+            const llama_cparams & cparams,
+            bool allow_derived,
+            bool force_f16 = false) const;
+
+    // the packed mask (or the kv_rows-indexed form when fused_kv_rows is on) for a cache context
+    llm_attn_mask build_attn_inp_attn_mask(
+            const llama_kv_cache_context * mctx,
+            const llama_ubatch & ubatch,
+            const llama_cparams & cparams,
+            bool allow_derived = true) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
