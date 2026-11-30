@@ -2200,6 +2200,23 @@ We also offer additional options that are exclusive to presets (these aren't tre
 - `load-on-startup` (boolean): Controls whether the model loads automatically when the server starts. Only applies at startup: if the model list is reloaded later (for example after editing the preset file), a newly added model is listed but not loaded
 - `stop-timeout` (int, seconds): After requested unload, wait for this many seconds before forcing termination (default: 10)
 - `dedup-cache-models` (boolean): When the preset uses `hf-repo` pointing to a model that is already downloaded, hide the corresponding cached model entry from `GET /models` (the preset entry remains visible). Set it in the `[*]` section to apply to all presets.
+- `env` (may be repeated): an environment variable for the child process that serves this model. `env = NAME=VALUE` sets it, `env = NAME=` sets it to the empty string, and `env = !NAME` removes a variable inherited from the router. Entries accumulate instead of overriding each other, and the `[*]` section's entries are merged per variable with the model's own (a model section wins). The variables are applied before the child starts, so a model can run with a different set of `GGML_*` settings, and they reach the child the router spawns to measure a model's memory as well as the instance itself.
+
+  ```ini
+  [*]
+  env = GGML_CUDA_ALLREDUCE=hybrid
+
+  [Qwen3.8-27B]
+  hf = some/repo:Q4_K_XL
+  env = GGML_CUDA_ALLREDUCE=q8ce   ; override the global value for this model only
+  ctk = q8_0
+  ctv = q8_0
+
+  [Qwen3.6-35B-A3B]
+  env = !GGML_CUDA_ALLREDUCE      ; inherit nothing, i.e. the built-in default
+  ```
+
+  `env` is preset-only: it is not a command-line argument, and a single-model server cannot apply it to itself (a warning is logged if it appears in a config file that is read by anything other than the router). The router's own `LLAMA_SERVER_ROUTER_PORT`/`LLAMA_SERVER_ROLE` variables are reserved and are refused. A `preset.ini` downloaded from a Hugging Face repo (the `--models-preset` form of `-hf repo`) may not carry `env` at all: a remote preset could otherwise set `LD_PRELOAD` in every child. Note that the entries are part of the preset, so they are visible in the `GET /models` output; do not put secrets in them.
 
 ### Routing requests
 

@@ -8,6 +8,7 @@
 #include <sstream>
 #include <filesystem>
 #include <regex>
+#include <algorithm>
 
 static std::string rm_leading_dashes(const std::string & str) {
     size_t pos = 0;
@@ -32,6 +33,56 @@ static std::string canonical_tag(const std::string & tag) {
         c = (char) std::toupper((unsigned char) c);
     }
     return upper;
+}
+
+static bool is_env_opt(const common_arg & opt) {
+    return opt.env && strcmp(opt.env, COMMON_ARG_PRESET_ENV) == 0;
+}
+
+static std::vector<std::string> split_env_entries(const std::string & value) {
+    std::vector<std::string> out;
+    for (const auto & e : string_split<std::string>(value, '\n')) {
+        if (!e.empty()) {
+            out.push_back(e);
+        }
+    }
+    return out;
+}
+
+// name of an env entry: "NAME=VALUE" sets NAME, "!NAME" removes it; throws if malformed
+static std::string env_entry_name(const std::string & entry) {
+    const bool   remove = !entry.empty() && entry[0] == '!';
+    const size_t eq     = entry.find('=');
+    std::string  name   = remove ? entry.substr(1) : entry.substr(0, eq);
+    bool ok = !name.empty() && (remove ? eq == std::string::npos : eq != std::string::npos);
+    for (size_t i = 0; ok && i < name.size(); i++) {
+        const char c = name[i];
+        ok = c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (i > 0 && c >= '0' && c <= '9');
+    }
+    if (!ok) {
+        throw std::runtime_error(string_format("invalid env entry '%s', expected NAME=VALUE or !NAME", entry.c_str()));
+    }
+    return name;
+}
+
+// merge two newline-separated env lists; an entry in `added` replaces the one with the same name in `base`
+static std::string merge_env_entries(const std::string & base, const std::string & added) {
+    std::vector<std::string> out = split_env_entries(base);
+    for (const auto & e : split_env_entries(added)) {
+        const std::string name = env_entry_name(e);
+        auto it = std::find_if(out.begin(), out.end(), [&](const std::string & o) { return env_entry_name(o) == name; });
+        if (it != out.end()) {
+            *it = e;
+        } else {
+            out.push_back(e);
+        }
+    }
+    return string_join(out, "\n");
+}
+
+std::vector<std::string> common_preset::get_env_entries() const {
+    std::string value;
+    return get_option(COMMON_ARG_PRESET_ENV, value) ? split_env_entries(value) : std::vector<std::string>();
 }
 
 std::vector<std::string> common_preset::to_args(const std::string & bin_path) const {
@@ -83,6 +134,12 @@ std::string common_preset::to_ini() const {
 
     ss << "[" << name << "]\n";
     for (const auto & [opt, value] : options) {
+        if (is_env_opt(opt)) {
+            for (const auto & e : split_env_entries(value)) {
+                ss << rm_leading_dashes(opt.args.back()) << " = " << e << "\n";
+            }
+            continue;
+        }
         auto espaced_value = value;
         string_replace_all(espaced_value, "\n", "\\\n");
         ss << rm_leading_dashes(opt.args.back()) << " = ";
@@ -135,7 +192,12 @@ bool common_preset::get_option(const std::string & env, std::string & value) con
 
 void common_preset::merge(const common_preset & other) {
     for (const auto & [opt, val] : other.options) {
-        options[opt] = val; // overwrite existing options
+        auto it = options.find(opt);
+        if (is_env_opt(opt) && it != options.end()) {
+            it->second = merge_env_entries(it->second, val); // per variable, not the whole list
+        } else {
+            options[opt] = val; // overwrite existing options
+        }
     }
 }
 
@@ -145,6 +207,13 @@ void common_preset::apply_to_params(common_params & params, const std::set<std::
             if (!opt.env || handled_keys.find(opt.env) == handled_keys.end()) {
                 continue;
             }
+        }
+        if (is_env_opt(opt)) {
+            // `env` is applied by the router to a child's ENVIRONMENT, never to params.  A program that applies a
+            // preset to its own params (single-model mode, the system config.ini) cannot change its environment
+            // after it started, so say so instead of accepting the line and silently doing nothing.
+            LOG_WRN("preset option 'env' is only applied to a router's child processes, ignoring it here\n");
+            continue;
         }
         // apply each option to params
         if (opt.handler_string) {
@@ -167,8 +236,10 @@ void common_preset::apply_to_params(common_params & params, const std::set<std::
     }
 }
 
-static std::map<std::string, std::map<std::string, std::string>> parse_ini_from_file(const std::filesystem::path & path) {
-    std::map<std::string, std::map<std::string, std::string>> parsed;
+// keys of a section in file order; repeated keys are kept so load_from_ini
+// can admit them for "env" and refuse them for every other option
+static std::map<std::string, std::vector<std::pair<std::string, std::string>>> parse_ini_from_file(const std::filesystem::path & path) {
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> parsed;
 
     if (!std::filesystem::exists(path)) {
         throw std::runtime_error("preset file does not exist: " + path.string());
@@ -240,7 +311,7 @@ static std::map<std::string, std::map<std::string, std::string>> parse_ini_from_
             const std::string key = std::string(node.text);
             current_key = key;
         } else if (node.tag == "value" && !current_key.empty() && !current_section.empty()) {
-            parsed[current_section][current_key] = std::string(node.text);
+            parsed[current_section].emplace_back(current_key, std::string(node.text));
             current_key.clear();
         }
     });
@@ -316,10 +387,24 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
             }
             if (key_to_opt.find(key) != key_to_opt.end()) {
                 const auto & opt = key_to_opt.at(key);
-                if (is_bool_arg(opt)) {
-                    preset.options[opt] = parse_bool_arg(opt, key, value);
+                if (is_env_opt(opt)) {
+                    try {
+                        preset.options[opt] = merge_env_entries(preset.options[opt], value);
+                    } catch (const std::exception & e) {
+                        throw std::runtime_error(string_format("%s in preset '%s'", e.what(), preset.name.c_str()));
+                    }
                 } else {
-                    preset.options[opt] = value;
+                    if (preset.options.count(opt)) {
+                        // "env" is the only option that may be defined repeatedly in one section
+                        throw std::runtime_error(string_format(
+                            "option '%s' is defined multiple times in preset '%s'",
+                            key.c_str(), preset.name.c_str()));
+                    }
+                    if (is_bool_arg(opt)) {
+                        preset.options[opt] = parse_bool_arg(opt, key, value);
+                    } else {
+                        preset.options[opt] = value;
+                    }
                 }
                 LOG_DBG("accepted option: %s = %s\n", key.c_str(), preset.options[opt].c_str());
             } else if (ignore_unknown_keys) {
