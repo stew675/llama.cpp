@@ -17,18 +17,33 @@
 // that mul_mat_vec_f itself runs: the router + topk-moe fold (topk-moe.cu) calls the same two, so its logits are the
 // same instructions on the same values (FMA contraction and order cannot drift apart).  Thread tid of a block_size-wide
 // row; sumf starts at 0.
-template <typename T, int ncols_dst, int block_size>
-static __device__ __forceinline__ void ggml_cuda_mmvf_dot(const T * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y,
+template <typename T, int ncols_dst, int block_size, typename T_y = float>
+static __device__ __forceinline__ void ggml_cuda_mmvf_dot(const T * GGML_CUDA_RESTRICT x, const T_y * GGML_CUDA_RESTRICT y,
         const int ncols2, const int stride_col_y2, const int tid, float (&sumf)[ncols_dst]) {
-    const float2 * y2 = (const float2 *) y;
-    if constexpr (std::is_same_v<T, float>) {
+    static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
+        (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)), "mmvf_dot: F32/BF16 weights with F32/BF16 src1");
+    using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>;
+    const T_y2 * y2 = (const T_y2 *) y;
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<T_y, nv_bfloat16>) {
         const float2 * x2 = (const float2 *) x;
 #pragma unroll 4
         for (int col2 = tid; col2 < ncols2; col2 += block_size) {
             const float2 tmpx = x2[col2];
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
-                const float2 tmpy = y2[j*stride_col_y2 + col2];
+                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
+                ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
+            }
+        }
+    } else if constexpr (std::is_same_v<T, float>) {
+        const float2 * x2 = (const float2 *) x;
+#pragma unroll 4
+        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+            const float2 tmpx = x2[col2];
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
                 ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
                 ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
             }
@@ -142,5 +157,6 @@ void ggml_cuda_op_mul_mat_vec_f(
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
-bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, ggml_type type_dst, int cc, int warp_size, int64_t ne11,
-    bool mul_mat_id, int64_t nchannels_y = 1);
+bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, int cc, int warp_size, int64_t ne11, bool mul_mat_id, int64_t nchannels_y = 1);
+// mul_mat_vec_f's block size for a row of ncols values (the launch's own picker)
+int64_t ggml_cuda_mmvf_block_size(int64_t ncols, int cc, int warp_size);

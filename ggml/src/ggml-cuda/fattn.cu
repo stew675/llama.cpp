@@ -191,6 +191,9 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = v;
 
         NO_DEVICE_CODE; // the launcher only picks <D, true> for D % 64 == 0 on 32-wide warps
+        {
+            // fwht_cuda<64, float, true> on the rows [64*w, 64*w + 64) of this output row: same in-warp FWHT (from shared
+            // memory instead of global), same stores, same Q8_1 reduction and rounding
             constexpr int warp_size = 32;
             __shared__ float s_v[D];
             s_v[tid] = v;
@@ -202,7 +205,9 @@ static __global__ void flash_attn_combine_results(
                 float reg[64/warp_size];
                 ggml_cuda_fwht_warp<64, warp_size>(s_v + 64*w, 1 / sqrtf(64), reg, lane);
 #pragma unroll
+                for (int e = 0; e < 64/warp_size; ++e) {
                     had_dst[r*64 + e*warp_size + lane] = reg[e];
+                }
 #pragma unroll
                 for (int e = 0; e < 64/warp_size; ++e) {
                     const int64_t i_cont = r*64 + e*warp_size + lane;
@@ -223,6 +228,7 @@ static __global__ void flash_attn_combine_results(
                 }
             }
             return;
+        }
 
     if (q8 != nullptr) {
         // The following MUL_MAT's Q8_1 input, made exactly as quantize_q8_1 makes it from dst: a row of the [D*heads, tokens]
@@ -1228,6 +1234,16 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     if (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
         static bool warned = false;
         if (!warned) {
+            if (type_K == GGML_TYPE_Q4_1 || type_V == GGML_TYPE_Q4_1 ||
+                type_K == GGML_TYPE_Q5_0 || type_V == GGML_TYPE_Q5_0) {
+                GGML_LOG_WARN("%s: no FlashAttention MMA kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
+                    "K/V types q4_1 and q5_0 are retired; use iq4_nl instead of q4_1 and q5_1 instead of q5_0.\n",
+                    __func__, ggml_type_name(type_K), ggml_type_name(type_V));
+            } else {
+                GGML_LOG_WARN("%s: no FlashAttention MMA kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
+                    "Add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
+                    __func__, ggml_type_name(type_K), ggml_type_name(type_V), ggml_type_name(type_K), ggml_type_name(type_V));
+            }
             warned = true;
         }
     }
