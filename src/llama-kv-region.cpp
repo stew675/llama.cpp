@@ -1,3 +1,26 @@
+#include <stdexcept>  // std::runtime_error (MSVC's STL does not pull it in; issue #406)
+
+//
+// wip/kv-residency (TODO #117): provider P1 for the KV cache -- a growable VMM region instead of one
+// `cudaMalloc` of the whole context.
+//
+// The KV buffer is allocated BEFORE the movable-boundary slab exists, so `SLAB_INIT` maps `free VRAM -
+// reserve` and every token of context comes out of the MoE expert arena 1:1.  A region reserves the KV's VA
+// up front and maps physical only for the cells a run reaches, which keeps that arithmetic exact at any
+// context length without touching a kernel: the region's base never moves, so a captured graph's baked
+// pointers stay valid, and the graph's existing "view is [0, n_kv) cells" contract is exactly the mapped
+// extent.
+//
+// Gated OFF (`LLAMA_KV_REGION=1` enables).  When the backend cannot provide a region -- no VMM, a driver
+// refusal, or no such hook at all -- the plain device buffer type is used and the numbers are the old ones.
+//
+
+// `n_cells` = the PADDED extent the graph's views use (what must be MAPPED); `n_used` = the cells that
+// actually exist (the windowed KV's spill boundary follows THIS -- issue #314 F7).
+
+// Is the region PROVIDER usable at all?  Default yes: the buffer type is only ever taken when a window is
+// actually asked for (`--kv-window`, or its `LLAMA_KV_RESIDENT_CELLS` alias), so the default path is the plain device buffer and this
+// switch exists for A/B testing and bisection.  `LLAMA_KV_REGION=0` disables the provider outright.
 typedef ggml_backend_buffer_type_t (*llama_kv_region_buft_fn)(ggml_backend_dev_t dev);
 
 typedef ggml_backend_buffer_type_t (*llama_kv_pool_mirror_buft_fn)(ggml_backend_dev_t dev);

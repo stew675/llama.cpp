@@ -6,6 +6,7 @@
 #include "quantize-types.cuh"
 #include "mmvq-vecdot.cuh"
 #include "mmvq.cuh"
+#include "moe-expert-cache.h"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -430,11 +431,13 @@ void mul_mat_vec_q_moe_launch(
     int64_t n_res_cold = 0;
     void *  cold_gate_base     = nullptr;
     int64_t cold_gate_n_res    = 0;
+    if (moe_cache_enabled()) {
         (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
         if (fusion.gate != nullptr) {
             (void) moe_cache_get_cold(fusion.gate, &cold_gate_base, &cold_gate_n_res,
                                       &cold_gate_channel_bytes, &cold_gate_row_bytes);
         }
+    }
     GGML_ASSERT(fusion.gate == nullptr || fusion.gate_ids != nullptr);
     // The kernel indexes in type-block units; the cold geometry is reported in bytes.
     const uint32_t cold_channel_stride      = cold_channel_bytes      > 0 ? (uint32_t) (cold_channel_bytes      / ts) : 0;
