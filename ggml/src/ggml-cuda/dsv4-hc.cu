@@ -3,8 +3,11 @@
 #include <initializer_list>
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-rdna-host.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+}
+}
 
 
 static constexpr int DSV4_HC = 4;
@@ -127,6 +130,7 @@ static __global__ void dsv4_hc_pre(
         const float * w_base,
         float w_scale_out,
         float w_bias_out) {
+        bool    store_f32 = true) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -479,28 +483,6 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     GGML_ASSERT(!(gated && affine));
-
-    {
-        constexpr int V = hc_vec<T>::n;
-        const int64_t sx0 = nbx0 / sizeof(T), sx1 = nbx1 / sizeof(T), sx2 = nbx2 / sizeof(T);
-        const int64_t sw0 = nbw0 / sizeof(T), sw1 = nbw1 / sizeof(T), sw2 = nbw2 / sizeof(T);
-        const int64_t sd0 = nbd0 / sizeof(T), sd1 = nbd1 / sizeof(T);
-        const bool w_ok = gated ? (sw0 == 1 && sw1 % V == 0 && sw2 % V == 0 && (uintptr_t) weights->data % 16 == 0) : true;
-        // small token counts are latency bound: the scalar kernel spreads them over more blocks
-        if (n_tokens >= 32 && sx0 == 1 && sd0 == 1 && w_ok && n_embd <= INT_MAX && hc <= INT_MAX && n_tokens <= INT_MAX &&
-                hc_vec_ok(n_embd, { x->data, dst->data }, { sx1, sx2, sd1 }, V)) {
-            const int nv = (int) (n_embd / V);
-            const int bs = std::min(nv, 256);
-            const dim3 grid_v((unsigned) n_tokens, (nv + bs - 1) / bs, 1);
-            const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_v, dim3(bs, 1, 1), 0, ctx.stream());
-            auto kv = gated ? dsv4_hc_pre_vec<true, false, T> : (affine ? dsv4_hc_pre_vec<false, true, T> : dsv4_hc_pre_vec<false, false, T>);
-            ggml_cuda_kernel_launch(kv, lp, (const T *) x->data, (const T *) weights->data, (T *) dst->data,
-                    (int) n_embd, (int) hc, sx1, sx2, sw0, sw1, sw2, sd1, scale,
-                    affine ? (const float *) mul->src[1]->data : nullptr, affine ? (const float *) add->src[1]->data : nullptr,
-                    affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f);
-            return;
-        }
-    }
 
     auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
     ggml_cuda_kernel_launch(kernel, launch_params,

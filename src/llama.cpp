@@ -177,7 +177,6 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 true, ggml_backend_meta_device(
                 params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
             });
-        } else {
             for (ggml_backend_dev_t * dev = params.devices; *dev; ++dev) {
                 model->devices.push_back({false, *dev});
             }
@@ -487,6 +486,8 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
     std::string path_model;
     std::vector<std::string> splits = {};
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, file, params);
+}
+
 }
 
 void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {

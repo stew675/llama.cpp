@@ -18,6 +18,7 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                               ggml_cuda_gated_delta_net_fused_cache cache);
 
+
 // the inputs that the kernel computes itself: q and k as rms_norm + scale of the raw rows, beta as the sigmoid of
 // the logits, the gate as softplus(alpha + dt)*a. alpha has the strides of beta
 struct ggml_cuda_gated_delta_net_prologue {

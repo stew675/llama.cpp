@@ -185,6 +185,8 @@ struct llama_context {
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+        size_t        size;                        // bytes
+        size_t size;        // bytes per row
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
     bool state_load_file(
@@ -219,6 +221,7 @@ struct llama_context {
     void perf_reset();
 
     llama_memory_breakdown memory_breakdown() const;
+
 
     llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
     llama_test_moe_cache_host_info   moe_cache_host_info() const;
@@ -300,22 +303,21 @@ public:
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
+        bool packed_kq_mask = false, bool reserve_injection = false, int lane = 0);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
-    struct gf_res_arena;
-
-    // the arena of the graphs with the topology of params, see gf_res_arena
-    gf_res_arena & get_gf_res_prev(const llm_graph_params & params);
+    llm_graph_result * get_gf_res_prev();
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
-                    ggml_backend_sched_t   sched) const;
+                      int          lane = 0,
+            ggml_backend_sched_t   sched = nullptr) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -354,7 +356,8 @@ private:
     bool resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
     // build the graph of a dummy ubatch of the specified size, without passing it to the scheduler
-    ggml_cgraph * graph_build_reserve(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx);
+    ggml_cgraph * graph_build_reserve(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        bool packed_kq_mask = false, bool reserve_injection = false, int lane = 0);
 
     // use the requested activation type (BF16) if the model, its devices and every op of the reserve graphs support it, else F32
     void resolve_act_type(const llama_memory_context_i * mctx, uint32_t n_seqs);
@@ -391,6 +394,7 @@ private:
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
     buffer_view<float> embd = {nullptr, 0};
 
+
     // hidden state required by the nextn layers (2-dimensional array: [n_outputs][n_embd])
     // populated only when cparams.embeddings_nextn is enabled and the model graph
     // sets llm_graph_result::t_h_nextn
@@ -404,6 +408,7 @@ private:
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
+
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
@@ -512,6 +517,7 @@ private:
     struct gf_res_arena {
         llm_graph_result_ptr   res;
         ggml_backend_sched_ptr sched;             // created on first use, kept when the arena takes a new topology
+        ggml_backend_sched_t   sched_owner = nullptr; // the scheduler the graph was allocated in
         bool                   on_main   = false; // the last graph of res was allocated in the main scheduler
         bool                   allocated = false; // res is allocated in that scheduler
         uint64_t               last_used = 0;
@@ -599,6 +605,7 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
