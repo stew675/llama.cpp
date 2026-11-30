@@ -36,4 +36,34 @@ static inline bool ggml_cuda_sigmoid_mul_add_fusable(const ggml_tensor * sig, co
         sig->ne[1] == mul->ne[1] && mul->ne[0] <= INT_MAX &&
         // each thread reads x[i], y[i] and then writes dst[i]: dst may be x or y exactly (the allocator's in-place ADD),
         // but must not overlap the gate (read by every thread of a row) or partially overlap x / y
+        ggml_cuda_sigmoid_mul_add_disjoint(add, g) &&
+        (add->data == x->data ? add->nb[1] == x->nb[1] : ggml_cuda_sigmoid_mul_add_disjoint(add, x)) &&
+        (add->data == y->data ? add->nb[1] == y->nb[1] : ggml_cuda_sigmoid_mul_add_disjoint(add, y));
+}
+
+// The same chain under --act-type bf16 on the qwen4exp shared-expert gate: the gate/sigmoid are F32
+// (an F32 weight projection), while the shared-expert output, the MUL and the residual ADD are BF16.
+// The kernel replays the chain's BF16 boundary roundings (MUL result rounded to BF16, then the ADD
+// rounded to BF16), so only the node fusion is new.
+static inline bool ggml_cuda_sigmoid_mul_add_fusable_bf16(const ggml_tensor * sig, const ggml_tensor * mul, const ggml_tensor * add) {
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) {
+        return false;
+    }
+    const ggml_tensor * g = sig->src[0];
+    const ggml_tensor * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    const ggml_tensor * y = add->src[0] == mul ? add->src[1] : add->src[0];
+    const auto rows_f32 = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->ne[2] == 1 && t->ne[3] == 1;
+    };
+    const auto rows_bf16 = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_BF16 && t->nb[0] == sizeof(ggml_bf16_t) && t->ne[2] == 1 && t->ne[3] == 1;
+    };
+    return (mul->src[0] == sig || mul->src[1] == sig) && x != sig && (add->src[0] == mul || add->src[1] == mul) && y != mul &&
+        rows_f32(g) && rows_f32(sig) && rows_bf16(x) && rows_bf16(mul) && rows_bf16(y) && rows_bf16(add) &&
+        g->ne[0] == 1 && sig->ne[0] == 1 && ggml_is_contiguous(sig) && ggml_are_same_shape(g, sig) &&
+        ggml_are_same_shape(x, mul) && ggml_are_same_shape(y, mul) && ggml_are_same_shape(add, mul) &&
+        sig->ne[1] == mul->ne[1] && mul->ne[0] <= INT_MAX &&
+        ggml_cuda_sigmoid_mul_add_disjoint(add, g) &&
+        (add->data == x->data ? add->nb[1] == x->nb[1] : ggml_cuda_sigmoid_mul_add_disjoint(add, x)) &&
+        (add->data == y->data ? add->nb[1] == y->nb[1] : ggml_cuda_sigmoid_mul_add_disjoint(add, y));
 }
