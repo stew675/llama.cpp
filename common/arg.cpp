@@ -3308,6 +3308,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.split_mode = LLAMA_SPLIT_MODE_ROW;
             } else if (value == "tensor") {
                 params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+            } else if (value == "relaxed-tensor") {
+                params.split_mode = LLAMA_SPLIT_MODE_RELAXED_TENSOR;
             } else {
                 throw std::invalid_argument("invalid value");
             }
