@@ -37,6 +37,7 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
     max_val = warp_reduce_max<warp_size>(max_val);
 
     if (experts_per_thread == 1) {
+        // the generic kernel uses a single warp for ncols <= WARP_SIZE: one warp reduction
         const bool  active  = !use_limit || (lane < limit);
         vals[0]             = active ? expf(vals[0] - max_val) : 0.f;
         const float sum     = warp_reduce_sum(vals[0]);
@@ -46,6 +47,7 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
             vals[0] *= inv_sum;
         }
         return;
+    }
 
     // phase 1: per "virtual warp" (the generic kernel's consecutive 32-column group)
     float partial = 0.f;
@@ -166,6 +168,7 @@ static __device__ __forceinline__ void topk_moe_sort_keys(uint64_t (&key)[E]) {
         for (int j = k >> 1; j > 0; j >>= 1) {
             for (int i = 0; i < E; ++i) {
                 if (l > i) {
+                    // descending within (i & k) == 0 blocks, ascending in the others: a descending sort overall
 
 /*
     This kernel does the following:
@@ -377,6 +380,12 @@ __global__ void topk_moe_cuda(const float *         logits,
 
         for (int i = 0; i < experts_per_thread; i++) {
             output_weights[i] *= inv_sum;
+            // The generic sum_rows takes reduce_rows_f32_short at this width: a SEQUENTIAL accumulation,
+            // `sum = 0; for i < ncols: sum += x[i]`.  A warp butterfly is a different association order and
+            // differs by ULPs -- and the top-k turns a ULP into a different expert at a near-tie, which is
+            // what made this fold change the model output (TODO #464).  Lane j holds the weight of selection j
+            // in output_weights[0] (every k < WARP_SIZE writes index 0), so reading the lanes in selection
+            // order reproduces the chain's accumulation order exactly.
             for (int j = 0; j < n_expert_used; j++) {
         }
     }
@@ -526,3 +535,4 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+                                  const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)

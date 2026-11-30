@@ -700,6 +700,7 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
 // NOTE (r328 R12): upstream's Q2_0 AVX2 helper trio (q2_0_unpack_32_avx2 / q2_0_dot_32_avx2 /
 // q2_0_acc_block_avx2) is NOT carried.  The merged ggml_vec_dot_q2_0_q8_0 below is the delivery's (block 12's
+// 4x4-transpose form, whose float combination is spelled out through q2_0_mul_add so it stays bit-identical to
 // ggml_vec_dot_q2_0_q8_0_generic), and upstream's trio is referenced by nothing else in this file.  If upstream's
 static inline float q2_0_mul_add(const float acc, const float a, const float b) {
     return _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(acc), _mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b))));
@@ -708,7 +709,6 @@ static inline float q2_0_mul_add(const float acc, const float a, const float b) 
 
 void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
 #if defined(__AVX2__)
-    assert(n % QK2_0 == 0);
     const int qk = QK2_0;
     const int nb = n / qk;
 
@@ -721,18 +721,7 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     const block_q2_0 * GGML_RESTRICT x = vx;
     const block_q8_0 * GGML_RESTRICT y = vy;
-    const int nb = n / QK2_0;
 
-    // two Q2_0 blocks per step, each into its own accumulator (two FMA chains)
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    int i = 0;
-    for (; i + 1 < nb; i += 2) {
-        acc0 = q2_0_acc_block_avx2(x + i + 0, y + 2*i + 0, acc0);
-        acc1 = q2_0_acc_block_avx2(x + i + 1, y + 2*i + 2, acc1);
-    }
-    if (i < nb) {
-        acc0 = q2_0_acc_block_avx2(x + i, y + 2*i, acc0);
     // Each Q2_0 half block (8 bytes, 32 two-bit weights) meets one Q8_0 block. Lane l takes bytes 4l..4l+3: the
     // 32-bit element e holds them shifted right by 2e, so after & 3 byte b of element e is field e of byte 4l+b,
     // i.e. weight 4(4l+b)+e; the Q8_0 bytes get the same 4x4 transpose per lane. The integer sums are exact, and
@@ -746,7 +735,17 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const __m256i ones8  = _mm256_set1_epi8(1);
     const __m256i ones16 = _mm256_set1_epi16(1);
 
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+
+        float sumi = 0.0f;
+
+        for (int k = 0; k < 2; k++) {
             const block_q8_0 * GGML_RESTRICT yb = &y[i * 2 + k];
+            const float d1 = GGML_CPU_FP16_TO_FP32(yb->d);
+
             int64_t q8;
             memcpy(&q8, &x[i].qs[k * 8], sizeof(q8));
             const __m256i qv = _mm256_and_si256(_mm256_srlv_epi32(_mm256_shuffle_epi8(_mm256_set1_epi64x(q8), rep), shifts), m3);
@@ -756,10 +755,12 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
             const __m256i p16 = _mm256_sub_epi16(_mm256_maddubs_epi16(qv, yv), _mm256_maddubs_epi16(ones8, yv));
             const int sumi_block = hsum_i32_8(_mm256_madd_epi16(p16, ones16));
 
+            sumi = q2_0_mul_add(sumi, d1, (float) sumi_block);
+        }
+
         sumf = q2_0_mul_add(sumf, d0, sumi);
     }
 
-    *s = hsum_float_8(_mm256_add_ps(acc0, acc1));
     *s = sumf;
 #else
     ggml_vec_dot_q2_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
