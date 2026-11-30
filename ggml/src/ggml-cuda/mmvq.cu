@@ -3,6 +3,7 @@
 #include "graph.cuh"            // ggml_cuda_stream_context is defined there (the concurrent-region guard)
 #include "gdn-conv.cuh"        // the ksplit body's GDN epilogue chain (block 10)
 #include "mmq-few.cuh"          // ggml_cuda_should_use_mmq_few (upstream #32065's early-out)
+#include "moe-expert-cache.h"   // Phase 1b: moe_cache_enabled/moe_cache_get_cold (the UVA cold seam)
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -937,6 +938,7 @@ static __global__ void mul_mat_vec_q(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
+                // upstream ec3dac264: row 0's sum is consumed by lane 0 only, rows > 0 by their own lane
                 tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
                 if constexpr (has_fusion) {
                     if (use_gate) {
@@ -2889,6 +2891,7 @@ void ggml_cuda_mul_mat_id_weighted_rdna3_5(
 int ggml_cuda_mul_mat_id_weighted_down_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const bool disable_weighted_down = [] { const char * e = getenv("GGML_CUDA_DISABLE_WEIGHTED_DOWN"); return e != nullptr && std::atoi(e); }();
     ggml_tensor * node = cgraph->nodes[i];
+    if (disable_weighted_down || moe_cache_enabled() || node->op != GGML_OP_MUL_MAT_ID ||
             i + 20 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL) {
         return 0;
     }
@@ -3310,6 +3313,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
             const moe_cache_serve_status serve = moe_cache_fusion_serve(mm_node, mm_node->src[0], nullptr,
                                                                        mm_ids, ctx.device, ctx.stream(),
                                                                        &src0_c, &ids_c, &gate_c);
+            moe_cache_fusion_launched(serve, 5);
             if (serve == MOE_CACHE_SERVE_IN_PLACE) {
                 ggml_cuda_mul_mat_vec_q(ctx, &src0_c, mm_node->src[1], &ids_c, mul_node, &fusion_data);
             } else {
@@ -3471,6 +3475,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool 
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     // D105 / T-33: the delivery's fused MMVQ arms (the MUL / gate / GLU / shared-expert epilogues and
+    // the verify band's pre-filled Q8_1) are F32-src1 only, so a BF16 src1 declines the FUSION and takes
     // the plain MMVQ launch, which upstream 09c141064 taught to quantize a BF16 src1.
     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
                              src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
@@ -3578,7 +3583,9 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
     // (MIXED) means the scheduler filled only one copy: stand the fusion down.
     ggml_tensor src0_c, ids_c, gate_c;
     const ggml_tensor * up_ids = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+    const moe_cache_serve_status serve = moe_cache_fusion_serve(routed, up->src[0], fusion.gate, up_ids,
                                                                ctx.device, ctx.stream(), &src0_c, &ids_c, &gate_c);
+    moe_cache_fusion_launched(serve, 5);
     if (serve == MOE_CACHE_SERVE_MIXED) {
         return 0;
     }

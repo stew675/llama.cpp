@@ -734,6 +734,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     } else if (m == "tensor") {
                         mode = LLAMA_SPLIT_MODE_TENSOR;
                     } else if (m == "relaxed-tensor") {
+                        mode = LLAMA_SPLIT_MODE_RELAXED_TENSOR;
                     } else {
                         invalid_param = true;
                         break;

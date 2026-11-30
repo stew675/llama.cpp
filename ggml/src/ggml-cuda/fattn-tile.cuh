@@ -414,6 +414,7 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
     return (ggml_cuda_fattn_tile_get_config(DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
 }
 
+// each 16-byte (GGML_CUDA_FA_Q8_CHUNK element) tile chunk is dequantized from the raw q8_0/q4_0 source
 // instead of copied (see ggml_cuda_fattn_dequantize_q8_0_chunk / _q4_0_chunk).  `el_off` is the
 // element offset of the tile's first column within its row; `stride_KV` is the row stride in bytes and
 // `KV` points at row 0 of the tile's column slice (i.e. a byte-addressed equivalent of the half2 call
@@ -560,6 +561,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         const int k_VKQ_sup,
         const int k_KQ_0,
         float * KQ_acc,
+        const fattn_kv_native_t kv_q8, const int32_t * const __restrict__ rows) {
+    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
     constexpr int ncols = ncols1*ncols2;
@@ -571,6 +574,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     // the q4_1/q5_0/q5_1/iq4_nl instantiations took the F16 branch and read a staging buffer that
     // need_f16_K == false had left unwritten (NaN in the KQ dot product).
     // The native arm is chosen by the instance's compile-time K/V type, which is also what derives
+    // used for the sparse one.  The launcher pairs this with a forced F16 staging (need_f16_K), because
     if constexpr (!use_sparse && ggml_cuda_fattn_native_type_from_kernel<type_K>() != FATTN_KV_NATIVE_NONE) {
         // V4: read and dequantize the raw quantized cache rows instead of an F16 staging copy.
         flash_attn_tile_load_tile_native<type_K, warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
@@ -580,6 +584,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         // clamp live in flash_attn_load_tile_impl (fattn-common.cuh) now; the pointer is the tile's
         constexpr int stride_tile_K = std::is_same_v<T_tile, float> ? nbatch_K + cpy_ne : nbatch_K/2 + cpy_ne;
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, use_kv_rows || use_sparse, false, T_K, T_tile>
+            (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+    }
     __syncthreads();
 
 #ifdef FAST_FP16_AVAILABLE
@@ -747,10 +753,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
         flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>(
+            Qg_base, q_row, Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, kv_q8, rows);
     }
     if (nbatch_K_last > 0) {
         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
         flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>(
+            Qg_base, q_row, Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, kv_q8, rows);
     }
 
     // Apply logit softcap + mask, update KQ_max:
@@ -811,6 +819,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 
                 if (!oob_check || i_KQ < k_VKQ_sup) {
                     if (bias_indexed || ncols2 > 1 || mask) {
+                        const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
                         const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
                         KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope*(bias_indexed ? bias.add(m, j, k) : m);
                     }
@@ -902,6 +911,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             // Same spine as the K tile, with no padding on the V tile (J_padding == 0).
             constexpr int stride_tile_V = std::is_same_v<T_tile, float> ? DV : DV/2;
             flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_tile>
+                (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
+        }
         __syncthreads();
 
         if constexpr (use_bf16) {
@@ -1141,6 +1152,8 @@ static __global__ void flash_attn_tile(
     const float2 * Q_f2 = Q + s03*sequence + s02* head0;
     // The strides arrive divided by the instance's own element size (upstream's typed contract), so
     // the typed pointers index in T_K / T_V elements and the byte-addressed native operands multiply
+    const T_V * V_h2 = (const T_V *) (V + off_V); // K and V have same shape
+
     constexpr int kv_native_self_K = ggml_cuda_fattn_native_type_from_kernel<type_K>();
     constexpr int kv_native_self_V = ggml_cuda_fattn_native_type_from_kernel<type_V>();
     constexpr bool kv_is_native_K  = kv_native_self_K != FATTN_KV_NATIVE_NONE;
@@ -1154,6 +1167,7 @@ static __global__ void flash_attn_tile(
 
     const half * maskh = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
 
+    // dequantized arm addresses rows by byte, and a q4_0/q5_0 row is not a whole number of half2 (head
     // is always a whole number of half2, so the division there is exact.
     const int stride_K2   = s11 / int(sizeof(T_K));
     const int stride_V2   = s21 / int(sizeof(T_V));
@@ -1326,12 +1340,14 @@ static __global__ void flash_attn_tile(
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
                 (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0_cur, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
         }
         if (k_VKQ_0 < k_VKQ_max &&
                 !(kq_blocks != nullptr && fattn_kq_group_masked(kq_blocks_tile, k_VKQ_0/nbatch_fa, nbatch_fa))) {
             constexpr bool oob_check = true;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
                 (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
         }
     } else {
         // Branch without out-of-bounds checks.  The last tile may extend past k_VKQ_max, where the
@@ -1350,12 +1366,14 @@ static __global__ void flash_attn_tile(
                 constexpr bool oob_check_tail = true;
                 flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check_tail, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
                     (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                    stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
                 continue;
             }
 #endif // defined(RDNA2)
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
                 (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
         }
     }
 
@@ -1559,6 +1577,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     const bool need_f16_V = V->type != type_V;
 
     // The instance's own native read type, per operand.  FATTN_KV_NATIVE_NONE = the launcher stages.
+    // but the launcher must still be told not to stage it.
     // kv_native_kernel override for the whole launch: a diagonal instance (the only pair the host
     constexpr int kv_native_cap_K =
         type_K == GGML_TYPE_BF16 ? FATTN_KV_NATIVE_BF16 : ggml_cuda_fattn_native_type_from_kernel<type_K>();

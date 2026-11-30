@@ -899,6 +899,7 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
+        // upstream relaxation (#33133): `sel` may be a scheduler copy with no source to read the shape from.  When
         // it IS the RESHAPE build_lookup made, cross-check the per-layer record against it, so a stale `n_used`
         if (sel->op == GGML_OP_RESHAPE && sel->src[0] != nullptr) {
             GGML_ASSERT(sel->src[0]->ne[0] == n_used && sel->src[0]->ne[1] == n_tokens);

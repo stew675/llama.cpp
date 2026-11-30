@@ -23,6 +23,7 @@ static __device__ __forceinline__ float mmvf_op_sigmoid(float x) {
 }
 
 // T_y is upstream's src1 type (F32 or BF16, 09c141064).  It is APPENDED after the delivery's fusion
+// flags so those keep their argument positions; the delivery's fused arms (gate_beta, sig_mul_add) and
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
           bool gate_beta = false, bool sig_mul_add = false, typename T_y = float>
 static __global__ void mul_mat_vec_f(

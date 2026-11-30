@@ -3174,6 +3174,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
 
         // the mask: the two cannot both apply, and ggml_flash_attn_ext_set_bias asserts that the
+        // mask exists.  With a bias table the dense mask stays and this fusion declines -- the node is
+        // then registered as a plain FLASH_ATTN below, which is what it is.  (Before the indexed-bias
         // port the bias was folded into a fresh mask node in build_attn(), so the derived form could
         // never be keyed to it; keeping the lookup unguarded would make it reach a mask-less node.)
         const auto it = bias == nullptr ? kq_derived.find(kq_mask) : kq_derived.end();

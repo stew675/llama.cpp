@@ -1,7 +1,9 @@
 #pragma once
 
 #include "common.cuh"
+#include "common.cuh"
 #include "mmid.cuh"
+#include "moe-expert-cache.h"
 #include "unary.cuh"
 
 #include <climits>

@@ -649,6 +649,7 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
     memcpy(&beta_slow,   (int32_t *) dst->op_params + 10, sizeof(float));
     memcpy(&sections.v,  (int32_t *) dst->op_params + 11, sizeof(int)*4);
 
+    const bool is_neox = mode & GGML_ROPE_TYPE_NEOX;
     const bool is_mrope = mode & GGML_ROPE_TYPE_MROPE;
     const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
     const bool is_vision = mode == GGML_ROPE_TYPE_VISION;

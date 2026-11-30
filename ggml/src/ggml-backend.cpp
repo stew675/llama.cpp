@@ -275,8 +275,11 @@ ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft)
 }
 
 bool ggml_backend_dev_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes) {
+    if (dev == nullptr || dev->iface.moe_cache_preflight == nullptr) {
         return false;   // backend has no MoE expert cache
     }
+    return dev->iface.moe_cache_preflight(dev, host_expert_bytes, aux_reserve_bytes, max_host_table_bytes);
+}
 
 void ggml_backend_dev_moe_cache_set_reserve(ggml_backend_dev_t dev, size_t bytes) {
     // WIP r42 (TODO #42): see ggml_backend_dev_moe_cache_preflight.
@@ -297,6 +300,11 @@ void ggml_backend_dev_moe_cache_forget(ggml_backend_dev_t dev) {
 // wip/host-expert-tier: the persisted per-expert heat prior, for the loader's pinned-master placement.
 // A backend that does not answer leaves `moe_heat_score` at -1, and the caller keeps its own tensor order.
 void ggml_backend_dev_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes, bool explicit_abs) {
+    if (dev == nullptr || dev->iface.moe_cache_set_host_pool_budget == nullptr) {
+        return;
+    }
+    dev->iface.moe_cache_set_host_pool_budget(dev, bytes, explicit_abs);
+}
 
 void ggml_backend_dev_moe_heat_open(ggml_backend_dev_t dev, const char * model_path) {
     if (dev == nullptr || dev->iface.moe_heat_open == nullptr) {
@@ -313,6 +321,11 @@ int64_t ggml_backend_dev_moe_heat_score(ggml_backend_dev_t dev, int layer, const
 }
 
 void ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct) {
+    if (dev == nullptr || dev->iface.moe_cache_set_host_fill_mode == nullptr) {
+        return;
+    }
+    dev->iface.moe_cache_set_host_fill_mode(dev, direct);
+}
 
 // wip/apu-expert-gtt P2: the GTT expert store (see ggml-backend-impl.h for the contract).
 ggml_backend_buffer_type_t ggml_backend_dev_gtt_store_open(ggml_backend_dev_t dev, size_t extent_bytes, const char * source) {
@@ -373,8 +386,18 @@ int ggml_backend_dev_moe_cache_band(ggml_backend_dev_t dev) {
 
 bool ggml_backend_dev_moe_cache_rearm(ggml_backend_dev_t dev) {
     // OPEN 2 (TODO #42): re-arm the expert-cache arena after a compute-buffer drop returned the VRAM.
+    if (dev == nullptr || dev->iface.moe_cache_rearm == nullptr) {
+        return false;
+    }
+    return dev->iface.moe_cache_rearm(dev);
+}
 
 void ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_t dev, bool on) {
+    if (dev == nullptr || dev->iface.moe_cache_set_host_pool == nullptr) {
+        return;
+    }
+    dev->iface.moe_cache_set_host_pool(dev, on);
+}
 
 void ggml_backend_dev_moe_cache_set_host_source(ggml_backend_dev_t dev, const void * tensor_data, const char * path, size_t offs, int n_experts, size_t host_bytes, size_t total_bytes) {
     if (dev == nullptr || dev->iface.moe_cache_set_host_source == nullptr) {
@@ -3009,8 +3032,11 @@ static int sched_pipe_split_set(ggml_backend_sched_t sched, struct ggml_backend_
 static int64_t sched_gather_read(ggml_backend_sched_t sched) {
     int64_t total = -1;
     for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->backends[b]->iface.moe_cache_residency == nullptr) {
+            continue;
         }
         int64_t c = 0, h = 0, r = 0;
+        sched->backends[b]->iface.moe_cache_residency(sched->backends[b], &c, &h, &r);
         total = (total < 0 ? 0 : total) + r;
     }
     return total;
@@ -3162,6 +3188,7 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
         const double v = e != nullptr ? atof(e) : 0.0;
         return v > 0.0 ? v : 38.0;
     }();
+    if (!on || backend->iface.moe_cache_residency == nullptr) {
     // Mark this graph WIDE before anything can decline it (issue #388).  The width gate's own answer counts as
     // wide, and so does an explicit "stage every batch" (`GGML_SCHED_STAGE_MIN_TOKENS=0`, gate <= 0) above the
     // is not what the knob says.  This used to run AFTER the "is a region carved?" test below, so a run with NO
@@ -3219,6 +3246,7 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
         return false;
     }
     int64_t covered = 0, host_bytes = 0, gather_read = -1;
+    backend->iface.moe_cache_residency(backend, &covered, &host_bytes, &gather_read);
     GGML_UNUSED(gather_read);
     const int64_t tok = tok_g;
     if (tok <= 0 || host_bytes <= covered) {
@@ -3531,9 +3559,12 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         // expert resident) is served from the arena with the raw ids at ANY width, and the staged copy
         // was the whole per-ubatch defect: on three RDNA4 GPUs with a 100 %-resident arena it re-copied
         // 61 GiB out of VRAM for a 3049-token prompt (once per table per ubatch, serialised against the
+        // compute) and left 3-GPU prefill SLOWER than 1-GPU.  `moe_cache_take_over` is identity-only by
         if (node != nullptr && node_n_consumers == 1 &&
             ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
             ggml_backend_buffer_is_host(input->buffer) &&
+            split_backend->iface.moe_cache_take_over != NULL) {
+            if (split_backend->iface.moe_cache_take_over(split_backend, input, input_cpy, node->ne[2])) {
                 return false;
             }
         }
@@ -3855,6 +3886,8 @@ static void sched_moe_register_tables(ggml_backend_sched_t sched, struct ggml_ba
     bool pending = false;
     for (int b = 0; b < sched->n_backends && !pending; b++) {
         ggml_backend_t backend = sched->backends[b];
+        pending = backend->iface.moe_cache_pending != NULL && backend->iface.moe_cache_pending(backend);
+    }
     if (!pending) {
         return;
     }

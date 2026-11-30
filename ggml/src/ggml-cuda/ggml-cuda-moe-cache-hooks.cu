@@ -5,6 +5,7 @@
 #include "common.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda-vmm.h"
+#include "moe-expert-cache.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -69,6 +70,7 @@ void * ggml_backend_cuda_stage_buffer(ggml_backend_t backend, int slot, size_t s
 // `GGML_MOE_CACHE_STAGE=0`.  The deferred (in-place) read of the r36 design is not used: `defer` is
 // ignored and the destination is always filled.
     GGML_UNUSED(defer);
+    if (!moe_cache_enabled()) {
         return false;
     }
     static cudaEvent_t order_ev[GGML_CUDA_MAX_DEVICES] = {};
@@ -353,6 +355,7 @@ bool ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tenso
 // the used-expert pruning and the copy, because the consumer reads the compact arena with the raw ids.
 bool ggml_backend_cuda_moe_cache_take_over(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, int64_t n_tok) {
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    return moe_cache_take_over(weight, weight_cpy, n_tok, ctx->device);
 }
 
 // TODO #133: the side-effect-free pre-staging query (see the iface comment).  Answers for the host master
@@ -382,10 +385,12 @@ bool ggml_backend_cuda_moe_cache_register(ggml_backend_t backend, const struct g
 
 bool ggml_backend_cuda_moe_cache_pending(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    return moe_cache_pending(cuda_ctx->device);
 }
 
 int64_t ggml_backend_cuda_moe_cache_band(ggml_backend_t backend) {
     const ggml_backend_cuda_context * cuda_ctx = (const ggml_backend_cuda_context *) backend->context;
+    return moe_cache_max_tok_dev(cuda_ctx->device);
 }
 
 bool ggml_backend_cuda_moe_cache_gather(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const ggml_tensor * ids, size_t slice_off, int split_axis) {

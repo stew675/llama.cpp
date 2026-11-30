@@ -705,6 +705,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     const int n_expert_used = weights->ne[1];
 
     float clamp_val = -INFINITY;
+    const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
@@ -816,6 +817,8 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
     const int n_expert_used = weights->ne[1];
     const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
     float clamp_val = -INFINITY;
+    const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
+
     // the last slot of the MoE reduction counters: the down + reduction fold uses at most GGML_CUDA_MOE_RED_CNT - 1
     int * cnt = ctx.moe_red_counters() + GGML_CUDA_MOE_RED_CNT - 1;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(

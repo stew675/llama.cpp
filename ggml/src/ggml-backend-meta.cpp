@@ -370,8 +370,10 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .event_new            = */ ggml_backend_meta_device_event_new,
     /* .event_free           = */ ggml_backend_meta_device_event_free,
     /* .event_synchronize    = */ ggml_backend_meta_device_event_synchronize,
+    /* .moe_cache_preflight  = */ nullptr,
     /* .moe_cache_set_reserve = */ nullptr,
     /* .moe_cache_stats      = */ nullptr,
+    /* .moe_cache_rearm      = */ nullptr,
     /* .slab_work_size       = */ nullptr,
     /* .slab_headroom_bytes  = */ nullptr,
     /* .slab_stage_set        = */ ggml_backend_meta_device_slab_stage_set,
@@ -379,6 +381,7 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .slab_reserve_wide    = */ nullptr,
     /* .slab_narrow2_floor   = */ ggml_backend_meta_device_slab_narrow2_floor,
     /* .slab_compute_narrow2 = */ ggml_backend_meta_device_slab_compute_narrow2,
+    /* .moe_cache_set_host_pool   = */ nullptr,
     /* .moe_cache_set_host_source = */ nullptr,
     /* .slab_compute_plain   = */ ggml_backend_meta_device_slab_compute_plain,
     /* .slab_stage_region     = */ ggml_backend_meta_device_slab_stage_region,
@@ -395,8 +398,10 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .moe_host_master_buft           = */ nullptr,
     /* .moe_cache_band                 = */ nullptr,
     /* .moe_cache_forget               = */ nullptr,
+    /* .moe_cache_set_host_pool_budget = */ nullptr,
     /* .moe_heat_open                  = */ nullptr,
     /* .moe_heat_score                 = */ nullptr,
+    /* .moe_cache_set_host_fill_mode   = */ nullptr,
     /* .gtt_store_open                 = */ nullptr,
     /* .gtt_store_report               = */ nullptr,
     /* .gtt_store_lockable             = */ nullptr,
@@ -1668,6 +1673,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             GGML_ASSERT(src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
         }
 
+        // upstream dc8e7ebf5: a source may be a WHOLE tensor on one device (a TP assignment).  Then every
+        // The exception is this tree's sentinel: a source that is NOT in a meta buffer has always come back
         // #170).  That is "not split", not "all on device j", so it is skipped here and the op switch below
         // device and every accessor would copy nothing.
         auto names_device = [&](const ggml_backend_meta_split_state & s) {
@@ -2205,7 +2212,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     }
 
     const auto & entry = it->second;
+    // upstream dc8e7ebf5 removed the SPLIT_AXIS_NONE assertion here: NONE is now a real placement (a whole
     // tensor on one device), so a cached NONE is a valid answer.  The no-device sentinel that this tree's
+    // non-meta sources produce is filtered out of the inference above, never returned as a placement.
+#ifndef NDEBUG
     if (entry.axis >= 0 && entry.axis < GGML_MAX_DIMS) {
         int64_t ne_ret = 0;
             for (size_t j = 0; j < n_bufs; j++) {
@@ -2258,7 +2268,9 @@ static GGML_META_COLD struct ggml_backend_meta_split_state ggml_backend_meta_get
     //       ref: https://github.com/ggml-org/llama.cpp/pull/30217
     GGML_ASSERT(tensor->buffer == nullptr || ggml_backend_meta_is_host_view(tensor));
 
+    // the view is not allocated in the meta buffer: it is not split across the sub-devices.  This tree keeps
     // the SPLIT_AXIS_NONE-with-no-device SENTINEL here (upstream dc8e7ebf5 returns SPLIT_AXIS_UNKNOWN for the
+    // same case): NONE is a placement only when its ne[] names a device, and this return names none, so every
     // consumer that gained a NONE arm treats it as "not split" rather than as an assignment.
     return { GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1 };
 }
@@ -4220,6 +4232,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 /* .add_alloc_dep     = */ [](void *, ggml_tensor *, ggml_tensor *) {},
                 // No scratch reservation in the MARKING pass: allocation has already happened, so a marks-only
                 // asks anyway fails its own NULL check instead of silently reserving memory.  (The
+                // alloc-deps pass forwards the scheduler's real params, `add_scratch` included.)
                 /* .add_scratch       = */ nullptr,
                 /* .user_data         = */ nullptr,
                 /* .has_eval_callback = */ backend_ctx->opt_has_eval_callback,
@@ -4815,6 +4828,8 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
 static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
+        if (simple_backend != nullptr && simple_backend->iface.moe_cache_pending != nullptr &&
+            simple_backend->iface.moe_cache_pending(simple_backend)) {
             return true;
         }
     }
@@ -4841,6 +4856,11 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const 
     bool all = true;
         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
         ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(weight_cpy, j);
+        if (simple_tensor == nullptr || simple_backend->iface.moe_cache_take_over == nullptr) {
+            return false;
+        }
+        all = all && simple_backend->iface.moe_cache_take_over(simple_backend, weight, simple_tensor, n_tok);
+    }
     return all;
 }
 // whole split input from the host master, so the scheduler asks this BEFORE it lets the meta backend stage:
@@ -4919,8 +4939,11 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
     if (gather_read != nullptr) { *gather_read = 0; }
     int64_t cov = 0, all = 0, rd = 0;
         ggml_backend_t simple = ggml_backend_meta_simple_backend(backend, j);
+        if (simple == nullptr || simple->iface.moe_cache_residency == nullptr) {
+            continue;
         }
         int64_t c = 0, h = 0, r = 0;
+        simple->iface.moe_cache_residency(simple, &c, &h, &r);
         cov += c;
         all += h;
         rd  += r;
@@ -5059,17 +5082,20 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .stage_input             = */ ggml_backend_meta_stage_input,
     /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
     /* .moe_cache_update        = */ ggml_backend_meta_moe_cache_update,
+    /* .moe_cache_take_over     = */ ggml_backend_meta_moe_cache_take_over,
     /* .moe_cache_band          = */ ggml_backend_meta_moe_cache_band,
     /* .moe_cache_gather        = */ ggml_backend_meta_moe_cache_gather,
     /* .moe_cache_remap         = */ ggml_backend_meta_moe_cache_remap,
     /* .moe_cache_pool_backed   = */ ggml_backend_meta_moe_cache_pool_backed,
     /* .cpy_tensor_async_nowait = */ nullptr,
+    /* .moe_cache_pending      = */ ggml_backend_meta_moe_cache_pending,
     /* .moe_cache_register     = */ ggml_backend_meta_moe_cache_register,
     /* .moe_cache_in_place     = */ ggml_backend_meta_moe_cache_in_place,
     /* .moe_cache_prefill_stream = */ nullptr,
     // stages per device through `stage_input`, so it has none (which is also why the pipeline declines on a Meta
     // split instead of calling it).
     /* .stage_release           = */ nullptr,
+    /* .moe_cache_residency     = */ ggml_backend_meta_moe_cache_residency,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

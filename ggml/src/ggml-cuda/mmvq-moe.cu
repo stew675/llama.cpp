@@ -1,6 +1,7 @@
 #include "mmvq-moe.cuh"
 #include "mmvq-vecdot.cuh"
 #include "mmvq.cuh"
+#include "moe-expert-cache.h"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -208,6 +209,7 @@ static __global__ void mul_mat_vec_q_moe(
     // Warp-level reduction only - no shared memory needed
 #pragma unroll
     for (int i = 0; i < c_rows_per_block; ++i) {
+        // upstream ec3dac264: row 0's sum is consumed by lane 0 only, rows > 0 by their own lane
         tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
         if constexpr (has_fusion) {
             if (use_gate) {
@@ -397,6 +399,7 @@ void mul_mat_vec_q_moe_launch(
     int64_t n_res_cold = 0;
     void *  cold_gate_base     = nullptr;
     int64_t cold_gate_n_res    = 0;
+    if (moe_cache_enabled()) {
         (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
         if (cold_base != nullptr && fusion.gate != nullptr) {
             (void) moe_cache_get_cold(fusion.gate, &cold_gate_base, &cold_gate_n_res,

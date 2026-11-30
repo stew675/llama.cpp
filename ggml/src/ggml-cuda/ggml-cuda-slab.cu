@@ -25,7 +25,9 @@
 // gave for a device with no cache-managed tables: nothing to evict (0 bytes released), nothing resident (0),
 // no table covered by an arena (false).
 //
+// The eviction MUST NOT be called with `g_slab_mutex` held: `moe_cache_evict_slab_range` re-enters the slab
 // through `ggml_cuda_slab_arena_free`.  The wrappers add no locking of their own -- the call sites' existing
+// lock discipline is what keeps that ordering (`moe_cache_resident_bytes` is lock-free by construction: it
 // reads an atomic mirror, precisely because this direction may hold `g_slab_mutex`).
 static size_t slab_engine_evict_tables(int device, void * lo, void * hi) {
     const struct ggml_cuda_moe_cache_ops * ops = ggml_cuda_moe_cache_ops();
@@ -664,6 +666,7 @@ static size_t ggml_cuda_slab_min_arena_bytes() {
 // measured value.
 //
 // `-sm layer` with a partially host-resident MoE on more than one device raises this further
+// (`ggml_cuda_slab_headroom_at_least_mib(6144)` from `alloc_all_locked`, the r36 255k needle floor) -- that
 // floor only ever RAISES the value and only when the env is unset, so a lower default cannot weaken it.  A
 // FULLY RESIDENT model (no `-ncmoe`) has no slab and no arena at all, so nothing is sized there.
 //
@@ -860,6 +863,7 @@ size_t ggml_cuda_slab_arena_total(int device) {
     // wip/moe-verify-fusions: the arena is [boundary, arena_top) -- never past a pinned narrow-2 region.
     // wip/slab-ring-region: the cache's real allocations are bounded by `arena_free`, so this is the CAP
     // it sizes its budget against and it must reflect what is allocatable NOW (an inflated cap here makes
+    // `alloc_table_locked` fail and self-disable).
     return total;
 }
 
@@ -1698,6 +1702,7 @@ static void ggml_cuda_slab_log_stats_locked(int device, const char * tag) {
                   (double) aux / 1048576.0, (double) narrow2 / 1048576.0,
                   (double) arena / 1048576.0,
                   // arena_resident: the EXPERT bytes resident -- the same figure the MoE census calls
+                  // `resident=`.  Lock-free by construction (`slab_engine_resident_bytes` -> `moe_cache_resident_bytes`
                   // reads an atomic mirror), because the cache's own mutex is held ABOVE the slab's in the other direction.
                   (double) slab_engine_resident_bytes(device) / 1048576.0,
                   (double) ggml_cuda_pool_mapped_bytes(device) / 1048576.0,

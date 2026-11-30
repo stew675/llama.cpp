@@ -688,6 +688,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_impl(
         if constexpr (ggml_cuda_fattn_native_type_from_kernel<type_KV>() != FATTN_KV_NATIVE_NONE) {
             flash_attn_ext_f16_load_tile_native<type_KV, stride_tile, swz, nwarps, nbatch_fa, oob_check, use_sparse, use_indices>
         } else if constexpr (type_KV == GGML_TYPE_BF16) {
+            // Block 15: convert the bf16 source while staging instead of reading the F16 staging copy.
             flash_attn_ext_f16_load_tile_bf16<stride_tile, swz, nwarps, nbatch_fa, oob_check, use_sparse, use_indices>
     }
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -2666,6 +2667,7 @@ static __global__ void flash_attn_ext_f16(
 
     // The strides arrive divided by the instance's element size (upstream's typed contract).  An mma
     // instance stages half2 tiles for EVERY K/V type (its native arms convert while staging), so the
+    // half2 (head 96 is 54 bytes), so the native arm addresses rows by byte and the staged tile
     const int stride_K    = s11 / int(sizeof(half2));
     const int stride_V = V_is_K_view ? stride_K : s21 / int(sizeof(half2));
 

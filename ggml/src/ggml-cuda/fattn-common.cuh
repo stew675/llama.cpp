@@ -1211,11 +1211,13 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                         // the softmax, so the duplicated values never reach the result while every
                         // read stays inside the KV cache (the unchecked read past k_VKQ_max faults at
                         // a full 131k context).  The single global pointer also avoids the
+                        // flat-scratch hazard a pointer-select between global data and a local zero
                         // kv=113), and the per-row branch plus zero array is what pushed the
                         // scratch through global memory in the D=256 4x8/16x2 prefill kernels.
                         // i_sup - 1 is deliberately allowed to be -1: a V chunk that lies wholly past
                         // with i_sup == 0, so row -1 is the last VALID row, not a wrap. Do not "fix"
                         // this to max(i_sup - 1, 0): row 0 of that chunk is k_VKQ_max, one row past the
+                        // cache.  Every weight in such a chunk is zero, so the values loaded here are
                         src = KV + int64_t(k_VKQ_0 + i_sup - 1)*stride_KV + k*cpy_ne;
 #else
                         src = zero;
@@ -1330,6 +1332,10 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
             }
         };
         ggml_cuda_unroll<7>{}(load_step);
+    }
+};
+
+// BF16 source rows with F16-math tiles: the conversion is done per 16-byte chunk, in registers, so
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, nv_bfloat162, half2> {
     static __device__ __forceinline__ void load(
         constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
@@ -2109,6 +2115,7 @@ void launch_fattn(
     // ggml_cuda_flash_attn_ext_get_alloc_size, which sizes the node's scratch, so the two cannot
     // disagree on whether the scratch exists.
     // F16 conversion -- so the node's scratch (ggml_cuda_flash_attn_ext_get_alloc_size, which asks the
+    // same question through ggml_cuda_fattn_type_pair_compiled) is always reserved when it is used.
     // FATTN_KV_NATIVE_PER_OPERAND keeps the untyped caller's meaning: the operand decides.
     auto kv_native_of = [](const ggml_tensor * t, const int kv_native_cap) {
         const int asked = ggml_cuda_fattn_kv_native_type(t);
