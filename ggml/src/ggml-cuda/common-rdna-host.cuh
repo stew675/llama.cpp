@@ -123,6 +123,51 @@ static inline int ggml_cuda_rdna3_wave_stall_pad(const dim3 & grid, const dim3 &
 #endif
 }
 
+// RDNA matmul occupancy: launch the few-row WMMA kernel (9..16 columns, RDNA3/3.5/4) and the Q4_K MMVQ
+// kernel (1..8 columns, RDNA3_0) compiled for fewer waves per SIMD and more VGPRs.  Codegen only: the
+// arithmetic and every row's accumulation are unchanged.  GGML_CUDA_RDNA_FEW_WAVES=0 restores the
+// default-occupancy kernels; GGML_CUDA_RDNA_FEW_WAVES_LOG=1 (presence-only) prints one line per process
+// per selected kernel, because a value-neutral kernel variant that stopped being selected reads the same
+// text and can only be observed this way.
+static inline bool ggml_cuda_rdna_few_waves_env() {
+#if defined(GGML_USE_HIP)
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA_FEW_WAVES"); return e == nullptr || atoi(e) != 0; }();
+    return on;
+#else
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
+static inline bool ggml_cuda_rdna_few_waves() {
+#if defined(GGML_USE_HIP)
+    if (!ggml_cuda_rdna_few_waves_env()) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    return GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+#else
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
+// The Q4_K MMVQ wide kernel is RDNA3_0 only (the 4-row verify rule it pairs with is RDNA3_0's).
+static inline bool ggml_cuda_rdna3_0_few_waves() {
+#if defined(GGML_USE_HIP)
+    if (!ggml_cuda_rdna_few_waves_env()) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    return GGML_CUDA_CC_IS_RDNA3_0(cc);
+#else
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
+static inline bool ggml_cuda_rdna_few_waves_log() {
+    static const bool on = getenv("GGML_CUDA_RDNA_FEW_WAVES_LOG") != nullptr;
+    return on;
+}
+
 // BF16 src1 cache (GGML_CUDA_BF16_SRC1_CACHE=0: off), shared by the MMB / HC producers.
 static inline bool ggml_cuda_bf16_src1_cache_on() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_BF16_SRC1_CACHE"); return e == nullptr || atoi(e) != 0; }();
@@ -180,48 +225,20 @@ static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
 //     not instantiated here) -- those pairs keep the class decline.
 // src[3+i] (the INPUT scale) is not part of this: no backend applies it (the CPU reference applies src[2+i]
 // only), so both the fused and the plain chain ignore it.
-
-// RDNA matmul occupancy: launch the few-row WMMA kernel (9..16 columns, RDNA3/3.5/4) and the Q4_K MMVQ
-// kernel (1..8 columns, RDNA3_0) compiled for fewer waves per SIMD and more VGPRs.  Codegen only: the
-// arithmetic and every row's accumulation are unchanged.  GGML_CUDA_RDNA_FEW_WAVES=0 restores the
-// default-occupancy kernels; GGML_CUDA_RDNA_FEW_WAVES_LOG=1 (presence-only) prints one line per process
-// per selected kernel, because a value-neutral kernel variant that stopped being selected reads the same
-// text and can only be observed this way.
-static inline bool ggml_cuda_rdna_few_waves_env() {
-#if defined(GGML_USE_HIP)
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA_FEW_WAVES"); return e == nullptr || atoi(e) != 0; }();
-    return on;
-#else
-    return false;
-#endif // defined(GGML_USE_HIP)
-}
-
-static inline bool ggml_cuda_rdna_few_waves() {
-#if defined(GGML_USE_HIP)
-    if (!ggml_cuda_rdna_few_waves_env()) {
+static inline bool ggml_cuda_mm_scale_foldable(const struct ggml_tensor * t) {
+    const struct ggml_tensor * s = ggml_get_src_scale(t, 0);
+    if (s == nullptr) {
+        return true;
+    }
+    if (s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s)) {
         return false;
     }
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    return GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
-#else
-    return false;
-#endif // defined(GGML_USE_HIP)
-}
-
-// The Q4_K MMVQ wide kernel is RDNA3_0 only (the 4-row verify rule it pairs with is RDNA3_0's).
-static inline bool ggml_cuda_rdna3_0_few_waves() {
-#if defined(GGML_USE_HIP)
-    if (!ggml_cuda_rdna_few_waves_env()) {
+    if (t->src[0]->type != GGML_TYPE_NVFP4) {
         return false;
     }
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    return GGML_CUDA_CC_IS_RDNA3_0(cc);
-#else
-    return false;
-#endif // defined(GGML_USE_HIP)
-}
-
-static inline bool ggml_cuda_rdna_few_waves_log() {
-    static const bool on = getenv("GGML_CUDA_RDNA_FEW_WAVES_LOG") != nullptr;
-    return on;
+    if (ggml_is_scalar(s)) {
+        return t->op != GGML_OP_MUL_MAT_ID;
+    }
+    return t->op == GGML_OP_MUL_MAT_ID && s->ne[0] == t->src[0]->ne[2] &&
+           s->ne[1] == 1 && s->ne[2] == 1 && s->ne[3] == 1;
 }

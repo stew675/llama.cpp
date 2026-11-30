@@ -352,10 +352,38 @@ bool ggml_cuda_fusion_disabled();
 
 // The per-graph READER COUNTS (TODO #379, defined in ggml-cuda-try-fuse.cuh): one pass over a graph that fills
 // every tensor's reader count, so a fusion matcher's whole-graph count is a lookup.
+struct ggml_cuda_use_counts;
+// The number of node sources that read `t` in `cgraph` -- directly, or through a view (`src->view_src`).  `uc` is
+// the node loop's per-graph index; when it is null (a caller outside the loop) the count walks the graph.
+// GGML_CUDA_USE_COUNT_INDEX=0 selects the walk, =2 runs both and aborts on a different answer (the oracle).
+int ggml_cuda_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t, const ggml_cuda_use_counts * uc);
+
 #define GGML_CUDA_HC_Q8_CNT 1024
 #define GGML_CUDA_HC_DOWN_DONE 1024   // >= n_tokens * (hc_lr/32) of the Q8_0 hc_mix band
 #define GGML_CUDA_MOE_GLU_Q8_CNT 4096
 #define GGML_CUDA_MOE_RED_CNT 4096
+#define GGML_CUDA_GDN_NG_CNT 1024     // >= n_seqs * H of the GDN norm fold (ggml_cuda_gdn_ng_*)
+
+// The GDN output gated norm the next GATED_DELTA_NET launch may produce (ggml_cuda_gdn_ng_arm, try-fuse at the GDN node;
+// taken by the decode kernel launch in gated_delta_net.cu)
+struct ggml_cuda_gdn_ng_request {
+    const ggml_tensor * gdn  = nullptr;   // the GATED_DELTA_NET node
+    const ggml_tensor * rn   = nullptr;   // RMS_NORM(attn view): skipped with its MUL when taken
+    const ggml_tensor * z    = nullptr;   // the gate operand
+    const ggml_tensor * w    = nullptr;   // the norm weight
+    const ggml_tensor * mm   = nullptr;   // the ssm_out matmul, whose Q8_1 input the launch writes
+    float               eps  = 0.0f;
+    int                 gate_at   = -1;   // the gate UNARY: skipped with its MUL (and the MUL's reshape) when taken
+    int                 gate_skip = 0;
+};
+
+// r496 (issue #485): the two residency knobs a cuBLAS handle obeys.  Read from the environment when the
+// handle is first created in a context, so per-process (both the mtmd clip context and the text context see
+// the same value).  Definitions and the measurements behind the defaults are in ggml-cuda.cu:
+//   ggml_cuda_cublas_ws_mib()      -- llama.cpp's own `cublasSetWorkspace` buffer, GGML_CUDA_CUBLAS_WS_MIB
+//                                     (default 8; 0 = hand rocBLAS no workspace at all)
+//   ggml_cuda_rocblas_devmem_mib() -- what ROCBLAS_DEVICE_MEMORY_SIZE was exported as,
+//                                     GGML_CUDA_ROCBLAS_DEVMEM_MIB (default 8; 0 = rocBLAS left alone)
 int  ggml_cuda_cublas_ws_mib();
 long ggml_cuda_rocblas_devmem_mib();
 
@@ -415,6 +443,8 @@ struct ggml_backend_cuda_context {
     int    gdn_gather_mode_cur  = -1;
     // the graph loop's per-graph reader counts (ggml_cuda_use_counts *), so that a fusion matcher's reader
     // count is a lookup instead of a whole-graph walk; null outside the node loop
+    const void * use_counts_cur = nullptr;
+
 
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
@@ -436,16 +466,14 @@ struct ggml_backend_cuda_context {
     }
 
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // Map from (first_node_ptr, token count) to cuda_graph - allows multiple graphs per context
+    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe), and a separate
+    // graph per decode/verify width.
     std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>, ggml_cuda_graph_key_hash> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
-    // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
     // Keyed by (first node, token width, weight identity, structural signature); see ggml_cuda_graph_key.
     // Defined in ggml-cuda.cu, which includes graph.cuh: the body needs the complete ggml_cuda_graph.
     ggml_cuda_graph * cuda_graph(const ggml_cuda_graph_key & key, int64_t time_now = ggml_time_us());
@@ -576,6 +604,8 @@ struct ggml_backend_cuda_context {
     int                 qk_pend_i     = -1;
     int                 qk_pend_j     = -1;
     // gemma4's plain V norm between the two chains, folded into the pair's V row write (ggml_cuda_qk_pair_vnorm_ok)
+    const ggml_tensor * qk_pend_vnorm = nullptr;
+    // (expert slot, 32-row group) counters of the fused MoE gate/up -> Q8_1 publish (mul_mat_vec_q_moe); self-resetting
     int * moe_red_counters() {
         if (moe_red_cnt == nullptr) {
             CUDA_CHECK(ggml_cuda_device_malloc((void **) &moe_red_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_MOE_RED_CNT*sizeof(int), device));
@@ -602,6 +632,15 @@ struct ggml_backend_cuda_context {
 
     // ggml_cuda_gdn_ng_*: per (sequence, head) counters, one slice per stream, zeroed once for every slice by a synchronous
     // memset (as hc_down_done); the finisher resets each counter it completes
+    int * gdn_ng_counters() {
+        if (gdn_ng_cnt == nullptr) {
+            CUDA_CHECK(ggml_cuda_device_malloc((void **) &gdn_ng_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_GDN_NG_CNT*sizeof(int), device));
+            CUDA_CHECK(cudaMemset(gdn_ng_cnt, 0, GGML_CUDA_MAX_STREAMS*GGML_CUDA_GDN_NG_CNT*sizeof(int)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        return gdn_ng_cnt + curr_stream_no*GGML_CUDA_GDN_NG_CNT;
+    }
+
     unsigned int * hc_down_done_counters() {
         if (hc_down_done == nullptr) {
             CUDA_CHECK(ggml_cuda_device_malloc((void **) &hc_down_done, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_DOWN_DONE*sizeof(unsigned int), device));
@@ -620,6 +659,15 @@ struct ggml_backend_cuda_context {
     int                 gdn_norm_gate_at = -1;   // the gate node that computes it
     // GDN output gated norm produced by the GDN launch (ggml_cuda_gdn_ng_*): the armed request, and once a launch took
     // it, the norm node and the gate node the try-fuse skips
+    ggml_cuda_gdn_ng_request gdn_ng_req;
+    const ggml_tensor *      gdn_ng_rn        = nullptr;
+    int                      gdn_ng_gate_at   = -1;
+    int                      gdn_ng_gate_skip = 0;
+    int *                    gdn_ng_cnt       = nullptr;
+    // census (GGML_CUDA_FUSE_GDN_NORM_GATE_CENSUS=1, logged when the context is freed): [0] SIGMOID and [1] SILU gates
+    // the gate -> Q8_1 kernel took with the norm, and [2] SILU gates it would have taken but
+    // GGML_CUDA_FUSE_GDN_NORM_GATE_SILU=0 declined.  All three are counted AT THE GATE NODE, i.e. where the host walks
+    // the graph, so a replayed graph adds nothing.
     uint64_t            gdn_norm_gate_census[3] = {};
     // census (GGML_CUDA_TQ_CENSUS=1, logged when the context is freed): TQ1_0 / TQ2_0 weights, [0] MUL_MAT through the
     // small-batch kernel, [1] MUL_MAT through the MMA kernel, [2] GET_ROWS, [3] decode launches of the vec kernel, [4] the
@@ -1346,15 +1394,12 @@ struct ggml_backend_cuda_context {
 #if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
             if (cublas_workspace_sizes[device] == 0) {
 #if defined(GGML_USE_HIP)
-                cublas_workspace_sizes[device] = 32 * 1024 * 1024;
                 cublas_workspace_sizes[device] = (size_t) ggml_cuda_cublas_ws_mib() << 20;
 #else
                 const int cc = ggml_cuda_info().devices[device].cc;
                 cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
 #endif
             }
-            CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
-            CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
             if (cublas_workspace_sizes[device] != 0) {
                 CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
                 CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
@@ -1557,9 +1602,19 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
 // Upstream gate+up+GLU / shared-expert matcher predicate (defined in ggml-cuda.cu).
 // thread_scale: the caller's fused arm threads the pair's weight scales into its kernel, so a scaled pair may be
 // fused.  The caller that cannot (the shared-expert fusion, one launch over four lanes) leaves it false.
+bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                    const ggml_tensor * ffn_gate,
                                    const ggml_tensor * glu,
                                    const ggml_tensor * ffn_up_bias = nullptr,
+                                   const ggml_tensor * ffn_gate_bias = nullptr,
+                                   const bool          thread_scale = false);
+
+
+// wip/slab-transient-absorption: a WIDE-PHASE scratch allocation.  Prefill-only kernels (chunked GDN, QSA3,
+// ...) allocate their workspace through the pool, which retains the high-water mark outside the slab for the
+// whole run.  When the wide band is armed, serve the block from it instead (LIFO; released at the
+// prefill -> decode transition), so the bytes come out of the headroom budget and go back to the arena.
+// Falls back to the pool while the band is not armed (decode/verify, so a width-pure graph is unchanged).
 template<typename T>
 struct ggml_cuda_wide_scratch {
     ggml_cuda_pool_alloc<T> pool;
