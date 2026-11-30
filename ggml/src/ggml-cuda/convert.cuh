@@ -106,3 +106,12 @@ template <ggml_type type> struct ggml_cuda_float_type;
 template <> struct ggml_cuda_float_type<GGML_TYPE_F32>  { typedef float       type; };
 template <> struct ggml_cuda_float_type<GGML_TYPE_BF16> { typedef nv_bfloat16 type; };
 template <ggml_type type> using ggml_cuda_float_type_t = typename ggml_cuda_float_type<type>::type;
+
+// Load one element of a tensor whose values are F32 or BF16 into a float.
+static __device__ __forceinline__ float ggml_cuda_load_f32(const void * p, const ggml_type type, const int64_t idx) {
+    switch (type) {
+        case GGML_TYPE_F32:  return ((const float *) p)[idx];
+        case GGML_TYPE_BF16: return ggml_cuda_cast<float>(((const nv_bfloat16 *) p)[idx]);
+        default: return 0.0f;
+    }
+}

@@ -41,6 +41,8 @@
 #include "ggml-cuda/cpy-batch.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
+#include "ggml-cuda/mmvq-wmma.cuh"
+#include "ggml-cuda/mmf32.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -5659,8 +5661,11 @@ static int g_transport_zero_carve = -1;
 // A mixed carve/no-carve outcome therefore cannot arise, and the region request stays one process-wide value
 // (the minimum across the devices that kept, which a decline pins to zero).
 static float slab_transport_fill_floor_gbps(void) {
+    static const float v = [] {
         const char * e = getenv("GGML_SCHED_STAGE_FILL_GBPS");
         const double d = e != nullptr ? atof(e) : 0.0;
+        return (float) (d > 0.0 ? d : 10.0);
+    }();
     return v;
 }
 
@@ -5674,9 +5679,12 @@ static float slab_transport_fill_floor_gbps(void) {
     if (off != nullptr && off[0] != '\0' && atoi(off) == 0) {
         return true;
     }
+    const float  fill  = ggml_cuda_device_h2d_fill_gbps(device, piece);
     if (fill <= 0.0f) {
         return true;
     }
+    const float floor_gbps = slab_transport_fill_floor_gbps();
+    const float link       = ggml_cuda_device_h2d_gbps(device);   // 0.0 when the scheduler has not calibrated yet
     if (link > 0.0f) {
         GGML_LOG_INFO("%s: device %d: the 512 MiB link ceiling is %.1f GB/s against the fill's %.1f GB/s at "
                       "%.1f MiB per copy\n", __func__, device, (double) link, (double) fill,
