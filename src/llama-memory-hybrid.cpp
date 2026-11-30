@@ -290,6 +290,11 @@ llama_memory_status llama_memory_hybrid_context::get_status() const {
     return status;
 }
 
+bool llama_memory_hybrid_context::kv_stage_active() const {
+    const llama_kv_cache_context * attn = get_attn();
+    return attn != nullptr && attn->kv_stage_active();
+}
+
 const llama_ubatch & llama_memory_hybrid_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
     return ubatches[i_next];

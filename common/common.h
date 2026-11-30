@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <cstdlib>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -174,7 +175,21 @@ enum common_params_sampling_config : uint64_t {
 };
 
 enum common_speculative_type {
+    COMMON_SPECULATIVE_TYPE_NONE,                   // no speculative decoding
+    COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,            // standalone draft model speculative decoding
+    COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,            // Eagle3 speculative decoding
+    COMMON_SPECULATIVE_TYPE_DRAFT_MTP,               // Multi-token prediction
+    COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE,      // MTP with adaptive draft depth (delivery block 02)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,            // DFlash speculative decoding
+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,            // DSpark speculative decoding (DFlash + Markov head)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,           // DFlash2 speculative decoding (DFlash + selector)
+    COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR,          // LiliCorr speculative decoding (DFlash + scorer)
+    COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,            // simple self-speculative decoding based on n-grams
+    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,             // self-speculative decoding with n-gram keys only
+    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,           // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
+    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,             // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_COUNT                    // number of types, unknown type
 };
 
 // Grammar type enumeration
@@ -350,14 +365,28 @@ struct common_params_speculative_draft {
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
 
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
+    // `--spec-draft-n-cpu-moe N`: see `common_params::n_cpu_moe`
+    int n_cpu_moe = 0;
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+
+    // set by -ctkd / -ctvd (or their env vars).  Unset means the draft context FOLLOWS the main
+    // -ctk / -ctv, so dropping the main KV type for VRAM takes the draft with it (issue #216: the
+    // f16 default was invisible and cost 368 MiB of draft KV at -c 131072 on a 27B MTP run).
     bool cache_type_k_set = false;
     bool cache_type_v_set = false;
 
+    // MTP only: draft over token ids < N plus control tokens (0 = full vocabulary)
     int32_t mtp_vocab = 0;
 
+    // MTP only (`--spec-draft-kv-window`): the draft context's KV window in CELLS per sequence.
+    // -1 = `auto` (the cap or nothing), 0 = a full `-c` draft cache, N = N cells.  The delivery's own option
+    // (formerly the LLAMA_SPEC_DRAFT_WINDOW env var, which r246 removed).
+    // DEFAULT 0 since r247: a window below the depth the request reaches costs decode (measured -9.7 % of
+    // MTP decode on a tensor split at 105k tokens), and the default path must not carry a placement
+    // decision.  `auto` and `N` are a conscious opt-in; see benchmarks/mtp-draft-window-depth.md.
+    int32_t kv_window = 0;
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -405,11 +434,67 @@ struct common_params_speculative {
         return !draft.mparams.empty();
     }
 
+    // An enabled speculative type that drafts with a MODEL (as opposed to the model-free n-gram types and
+    // `none`).  `has_dft()` only says that `-md` was given: a draft model whose context is created but never
+    // used wastes its weights and a context, and an arch whose graph always needs the target's hidden state
+    // (gemma4-assistant asserts on `ubatch->embd_state`) then ABORTS the process in its warm-up decode.
+    // true when an auxiliary (draft) context is actually going to be created: an enabled type that drafts
+    // with a model, and either `-md <model>` or an embedded MTP head.  `has_dft()` alone is NOT this: it
+    // only says that `-md` was given, which with `--spec-type none` creates a draft context nothing uses.
+    bool has_aux() const {
+        return uses_dft() && (has_dft() || has_mtp());
+    }
+
+    // KEEP THIS LIST COMPLETE.  Every type that drafts with a model must be named here or `-md` is ignored
+    // silently (only a WRN is printed) -- which is exactly what happened to `draft-dflash2`/`draft-lilicorr`:
+    // upstream #32016 added both types after this predicate was written, `need_n_rs_seq()` below was extended at
+    // the re-base and this list was not, so `--spec-type draft-dflash2 -md <head>` loaded no drafter at all
+    // (`wip/state-stage-per-device`, found 2026-11-28).  The set is "every enum value whose impl drafts with a
+    // model", i.e. everything above the n-gram block except NONE: the n-gram types and NONE are model-free by
+    // construction, and a new model-drafting type must be added HERE and to `need_n_rs_seq()` in one change.
+    bool uses_dft() const {
+        return std::any_of(types.begin(), types.end(), [](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+        });
+    }
+
+    bool has_mtp() const {
+        return std::any_of(types.begin(), types.end(), [](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+        });
+    }
+
     bool has_synth() const {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // The rollback-snapshot depth the TARGET context must carry.  `n_rs_seq > 0` is not free and it is not
+    // neutral: it floors the recurrent (chunked-GDN) kernel threshold at `n_rs_seq + 1`, so every decode batch
+    // runs the SEQUENTIAL GDN kernel and writes/restores one snapshot per token (src/llama-context.cpp,
+    // `[TAG_N_RS_SEQ_UBATCH]`), which is a different arithmetic and a decode cost on any hybrid/recurrent
+    // target.  It is only ever needed by a VERIFY batch, so an enabled TYPE is not enough: with nothing that can
+    // actually draft (`--spec-type draft-dflash2` and no `-md`, or a `-md` the enabled types cannot use) no
+    // verify batch exists and the target must keep its plain decode path.  Measured on gfx1201 (27B
+    // UD-Q4_K_M, qwen35, `prompts/prose-rdna-boosts.txt`, 256 greedy tokens, two runs each): specless reads
+    // 33.2 / 33.1 t/s, the same argv plus `--spec-type draft-dflash2` (no `-md`, so nothing loads) reads
+    // 31.9 / 31.9 -- 3.8 % for a drafter that does not exist.  That is the r378 "a dead `-md` costs decode"
+    // finding of issue #400: at r378 `--spec-type draft-dflash2 -md X` had `uses_dft()` false, so the drafter
+    // was never attached, but this predicate still answered n_max from the TYPE alone.  Gate on `has_aux()`
+    // (a draft context is going to be created).
     uint32_t need_n_rs_seq() const {
+        if (!has_aux()) {
+            return 0;
+        }
+
+        bool needs_rs_seq = has_mtp() || std::any_of(types.begin(), types.end(), [](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
@@ -505,6 +590,21 @@ struct common_params {
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
 
+    // how host-resident expert weights (`-ncmoe`/`-cmoe`) are backed when the model is mmap'd
+    enum llama_host_experts_mode host_experts_mode = LLAMA_HOST_EXPERTS_MODE_AUTO;
+    // --limit-host-experts: the ONE knob that sizes the non-swappable host-expert tier.
+    //   -1 (default) + mode PINNED -> the whole host expert set (the historical `--host-experts pinned`)
+    //   -1 (default) + mode AUTO   -> "auto": pin the whole set when it fits MOE_HOST_LIMIT_FRAC % of the
+    //                                 available memory, else no pinned master (the mapping + bounded pool)
+    //    0                         -> "auto" (explicit spelling)
+    //   N (>0)                     -> N GiB, spent on whole tensors in descending hotness order
+    int64_t host_experts_limit_gib = -1;   // -1 = unset, 0 = auto, >0 = GiB of pinned host masters
+
+    // `-ncmoe N` count, kept so `common_model_params_to_llama` can set
+    // `llama_model_params.n_cpu_moe_from_end` and the loader can host the LAST N trunk layers
+    // (`LLAMA_HOST_EXPERTS_FROM_END=0` restores the historical first-N placement).
+    int n_cpu_moe = 0;
+
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
 
@@ -592,6 +692,14 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
 
+    // release the wide-prefill compute layout at the prefill->decode transition so the MoE expert-cache
+    // arena can be sized large.  ON by default everywhere: under the movable-boundary slab a later wide
+    // prefill reclaims the wide layout by MOVING THE SLAB BOUNDARY (evicting only the arena tables that
+    // live in the chunks the work pool takes), so the drop no longer makes a server unsafe -- verified
+    // with wide1 -> short -> wide2 at -ub 8192: 0 aborts, coherent, arena restored to 35254.8 MiB.  Before
+    // the slab this was cli-only, because the server could not reclaim the wide layout (the whole arena
+    // freed still did not yield one contiguous ~12.4-12.9 GiB block).  LLAMA_DROP_COMPUTE_BUFFERS=0 is the
+    // kill switch; it is only needed where the compute layout CANNOT be reclaimed (a non-slab backend).
     bool drop_compute_buffers = true;
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
@@ -610,8 +718,30 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    // `--kv-attendance-pool` (the `--kv-region-pool` spelling is kept as an alias): the ATTENDANCE POOL --
+    // the attention KV as an AUTHORITATIVE pinned host MIRROR plus a compact device pool of indexer pages
+    // that the sparse QSA decode arm resolves through.  0 = off, non-zero = on.  Only a qwen4exp trunk cache
+    // decode band of the indexer working set, `indexer_top_k x QSA_DECODE_BAND`), so a legacy numeric value
+    // is accepted for compatibility and ignored -- the size is not a user knob (TODO #313, closed r247).
+    int32_t kv_region_pool = 0;
+
+    // `--kv-window`: the RESIDENT WINDOW (block 15 Goal A) -- how much of the attention KV stays in VRAM, in
+    // CELLS.  -1 = `auto` (`--fit` sizes it; without `--fit` the cache declines and says so), 0 = off (fully
+    // resident), N = the newest N cells.  Model-agnostic and LOSSLESS: the older cells live in pinned system
+    // RAM inside the same VA reservation, and every read of one goes over the PCIe link.  Not the same thing
+    // as the pool (which keeps a device CACHE of a host-authoritative copy) and not the draft window (which
+    // TRUNCATES the drafter's cache).  The legacy env var `LLAMA_KV_RESIDENT_CELLS` is still honoured as the
+    // option's deprecated alias.
+    int32_t kv_resident_cells = 0;
+
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+
+    // block 07 (r290): the verify band's WMMA iu8 floor in columns -- the first verify width that takes the
+    // tensor-core family instead of the K-split mmvq kernel (0 = off, the default; -1 = `auto`, the measured
+    // PER-TYPE crossing resolved in ggml: 5 columns for Q4_K/Q5_K, 8 for Q6_K/IQ4_XS/Q8_0).  Below its own
+    // crossing the family is SLOWER (see ENVIRONMENT.md §7.6 and GREEDY-PURITY.md §91).
+    int32_t wmma_verify = 0;
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -657,6 +787,16 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+
+    // `-ib` / `--interactive-batch-size`: the prompt tokens admitted per step WHILE a decoder is waiting (some
+    // slot owes a decode token) -- the interactive bound on a decoding slot's inter-token latency and on a
+    // newcomer's wait for admission.  A step with NOTHING decoding always takes the whole `-b` window, because
+    // with no decoder waiting there is nothing to bound (and a chunk below `n_ubatch` re-pays the step's fixed
+    // cost for nothing), so this is an interactivity knob, not a throughput one.  -1 = one `n_ubatch` (the
+    // default), 0 = no bound, N = explicit.  The legacy env var `LLAMA_SERVER_PREFILL_CHUNK` is the option's
+    // deprecated alias and is still read, with one WARN.
+    int32_t interactive_batch_size     = -1;
+    bool    interactive_batch_size_set = false; // set by -ib/--interactive-batch-size (flag or env form)
 
     // llama-connect params
     bool        server_connect      = false;
@@ -938,6 +1078,33 @@ std::string common_get_env(const std::string & name);
 void        common_set_env(const std::string & name, const std::string & value);
 
 //
+// OPT-IN delivery features (`-of <tag>[,<tag>...]` / `--optional-features`)
+//
+// A tag is the DISCOVERABLE name of a feature the delivery ships OFF by default and that has no first-class
+// option yet; the row is the bridge from that name to the switch the feature already reads (an environment
+// variable, so the library, the CUDA backend and the model loader need no new plumbing).  The table is the
+// SINGLE place a tag exists: `-of` validates against it, `--help` lists it, and giving a feature a real option
+// later means deleting its row.
+//
+// A tag ENABLES only -- every feature here is off by default, so there is nothing to disable.  If a tag and its
+// switch are both given, the tag wins: it is the more explicit of the two.
+struct common_optional_feature {
+    const char * tag;   // the name the user types
+    const char * env;   // the switch the tag drives
+    const char * value; // the value that turns it on
+    const char * doc;   // one paragraph, printed by --help, by `-of list` and by an unknown-tag error
+};
+
+const std::vector<common_optional_feature> & common_optional_features();
+
+// the tag list formatted for --help (one indented entry per tag), empty if there are none
+std::string common_optional_features_help();
+
+// Applies a comma-separated tag list.  On an unknown tag, returns false and names it in `err` (the caller adds
+// the list).  An empty list, and empty entries (a trailing comma), are no-ops.
+bool common_apply_optional_features(const std::string & tags_csv, std::string & err);
+
+//
 // Filesystem utils
 //
 
@@ -1014,10 +1181,19 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
+    // footprint instead of predicting it).  Only a caller that goes on to create the speculative context
+    // should set it -- otherwise the draft would be loaded and never used.
+    common_init_result(common_params & params, bool model_only = false, bool preload_draft = false);
     ~common_init_result();
 
     llama_model * model();
     llama_context * context();
+
+    // wip/slab-transient-absorption (step 4): the draft model is loaded BEFORE the target context (see the
+    // ctor), so the slab measures its resident footprint instead of predicting it.  `take_` transfers the
+    // ownership to the speculative init result; both return nullptr when there is no separate draft model.
+    llama_model * draft_model();
+    llama_model * take_draft_model();
 
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();
@@ -1097,8 +1273,12 @@ struct common_memory {
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
     void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
+
+    // llama_memory_seq_park() on the target context (synchronized first).  The draft context is left as it is: the draft
+    // does not decide the output, and a draft with a sliding window (DFlash2) has a small cache that reuses its cells
     bool seq_park(llama_seq_id seq_id, bool park) const;
 
+    // llama_memory_can_park() of the target context
     bool can_park() const;
 };
 
@@ -1301,6 +1481,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
 inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
     // keep strings alive and avoid leaking memory by storing them in a static list
     static std::list<std::string> buft_override_strings;
+    // The forward `blk.0..n-1` patterns.  When `llama_model_params.n_cpu_moe_from_end` is set (the
+    // default for `-ncmoe`), the model loader ignores these and hosts the LAST n trunk layers instead.
     for (int i = 0; i < n; ++i) {
         buft_override_strings.push_back(llm_ffn_block_regex(i, ffn_regex));
         overrides.push_back({buft_override_strings.back().c_str(), ggml_backend_cpu_buffer_type()});

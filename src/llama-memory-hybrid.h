@@ -130,6 +130,11 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the attention cache of a hybrid model is the one that can
+    // be windowed, so the stage question is ITS question.  Without this forward the graph's declare hook is
+    // unreachable on every hybrid model (Qwen3.5/3.6/3.8, the delivery's main shapes).
+    bool kv_stage_active() const override;
+
     //
     // llama_memory_hybrid_context
     //

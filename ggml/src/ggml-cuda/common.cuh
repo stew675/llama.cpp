@@ -610,6 +610,7 @@ struct ggml_cuda_unroll<1> {
 //     offsets 1-2, `row_half_mirror` for 4, `row_ror:8` for 8, `ds_swizzle` swap16 for 16 on wave32 and
 //     `row_bcast`+`wave_ror:1` on wave64.  The same butterfly with the offsets applied in the OPPOSITE
 //     order (1,2,4,8,16), so its result differs from the delivery's in the last bits.  OFF by default
+//     (`DECISIONS.md` D107): promoted only on a measured win, measured per device count;
 //   * the plain `__shfl_xor` loop: every non-HIP backend, and what `-DGGML_HIP_NO_DPP_XOR` selects.  That
 //     macro means "restore __shfl_xor" and therefore wins over the arm above.
 //
@@ -1585,6 +1586,32 @@ bool ggml_cuda_pool_debug_enabled();
 // the H2D staging transport).  Graphs captured under an older generation are recaptured before their next replay.
 uint64_t ggml_cuda_graph_mem_gen(int device);
 void     ggml_cuda_graph_mem_freed(int device);
+
+// wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.2/§2.5): the overlapped KV stage.
+//
+// The windowed KV's spilled leading cells are read IN PLACE over PCIe by the attention kernel, fully exposed
+// (28.2 -> 15.3 t/s at 63 k on a 27B).  The stage prefetches a KV layer's spilled prefix into a small device
+// ring with the copy engine, one layer ahead, from the pinned `thp` mirror; the attention then reads a
+// PREFIX of each operand from the ring and the rest from the region.  The bytes are identical, so the claim
+// is exactness (KLD 0.000000) rather than bit-identical-by-luck text.
+//
+// The three entries below are the whole interface `launch_fattn` needs (defined in ggml-cuda.cu):
+//
+//   begin()  -- resolve the launch to its layer + ring slot, wait for that slot's fill and hand the kernel
+//               the stage bases.  Returns false, with the out-params empty, whenever the stage does not
+//               apply -- which is EVERY launch of every default run (no registry entry, no ring, no spill),
+//               and always a silent today's-path, never an abort.
+//   end()    -- call AFTER the kernel is enqueued: mark the slot consumed and issue the fill for the next
+//               KV layer (the §2.2 protocol).
+//   capture_close() -- see the definition: ROCm refuses a capture whose forked copy stream was never
+//               RE-JOINED, and the last fill's reader is the next step.
+struct ggml_backend_cuda_context;
+bool ggml_cuda_kv_stage_begin(ggml_backend_cuda_context & cuda_ctx, const void * k_data, const void * v_data,
+        int64_t n_kv_rows, const char ** k_stage, const char ** v_stage, int * n_stage);
+void ggml_cuda_kv_stage_end(ggml_backend_cuda_context & cuda_ctx);
+bool ggml_cuda_kv_stage_graphs_declined();
+void ggml_cuda_kv_stage_capture_begin(ggml_backend_cuda_context * cuda_ctx);
+void ggml_cuda_kv_stage_capture_close(ggml_backend_cuda_context * cuda_ctx);
 
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;

@@ -102,6 +102,12 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): is this cache WINDOWED, i.e. may its
+    // spilled leading cells be prefetched into a device staging ring (`--kv-window`)?  The graph asks this once
+    // per attention layer, so the declare hook below is unreachable on a cache that has no spill: false on every
+    // default run, and false for the recurrent caches (their "KV" is a state, not a cell grid).
+    virtual bool kv_stage_active() const { return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

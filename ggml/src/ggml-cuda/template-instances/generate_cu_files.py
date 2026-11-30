@@ -153,6 +153,7 @@ for type_k in TYPES_KV:
 
                 # One TU per (pair, ncols1, ncols2) carrying EVERY head size inside it: upstream
                 # 94a1e4b72's grouping (21 files per pair), and the form D104-PORT.md's build-cost
+                # table measured (9 pairs x 21 ncols = 189 TUs, ~+50 % of the delivery's mma compile
                 # volume -- the priority accepts it).  The delivery grouped per head as well, because
                 # its UNTYPED TU duplicated the whole kernel chain once per K/V type (8-case files
                 # ~200 s each); a typed TU instantiates one pair, so the heads can share it again.

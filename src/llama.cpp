@@ -472,6 +472,7 @@ static struct llama_model * llama_model_load_from_file_impl(
     }
 
     // Preflight the MoE expert cache / movable-boundary slab HERE so every consumer arms it.  This used
+    // to run only from `common_init_from_params`, which `llama-bench` (and tests, and API users) bypass,
     // so llama-bench never armed the slab for ANY host-layer placement.  The draft/MTP aux estimate is
     // only known from `common`, which calls the preflight again with the real value (the floor re-runs
     // when the aux grows); the embedded MTP head is known here via `params.load_mtp`.

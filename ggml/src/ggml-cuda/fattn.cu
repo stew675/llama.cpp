@@ -280,6 +280,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 
 // FA ncols2, so nothing that reads the decision can drift from the kernel the dispatch launches.
 // Its body is the union -- upstream's rule (the GQA optimisation's group split, capped by head size)
+// plus the delivery's own measured refinements, which are the arms inside it: the split-aware RDNA
 // The RDNA band-WMMA cases are NOT a ncols2 value -- they choose a per-(head, geometry) instantiation
 static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * KQV     = dst;
@@ -354,6 +355,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const bool tensor_parallel = ggml_get_fa_tensor_parallel() && !GGML_CUDA_CC_IS_RDNA3_0(cc) &&
         !(rdna4_gqa_stock && GGML_CUDA_CC_IS_RDNA4(cc));
 
+    // The group split.  On Volta and on RDNA (except the split-aware cases above, where
     // `tensor_parallel` is true) it is preferable to minimize wasted compute vs. duplicate I/O for the
     // mask, so ncols2 is the largest power of two that DIVIDES the group; everywhere else it is the
     // tests computed.  Both are capped by head size (upstream 786da8594).
@@ -1031,6 +1033,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     // "consistent selection").  They differ for GQA 5/6/7/12/20 -- ncols2 is the box (8 for GQA 5)
+    // where gqa_ratio_eff is the largest power of two dividing the ratio (1) -- and substituting
+    // upstream's ncols2 in the four mma-vs-tile thresholds below measured NEUTRAL (median 1.000,
+    // 122/134 FA shapes within +-2 %).  Nothing measured argues for the deviation, so the delivery's
     // form stays (TRAPS.md T-31); the shared function decides ncols2 itself, not this threshold.
     int gqa_ratio_eff = 1;
     while (max_bias == 0.0f && (!mask || mask->ne[2] == 1) && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
@@ -1147,6 +1152,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // 4B, -0.2% on the 27B); MTP acceptance is bit-identical (the verify widths did not move).
     // the DKQ = 576 tile dispatch takes ncols2 = 16 (ratio % 16) or ncols2 = 4 (ratio % 4) and has no
     // other variant -- a ratio of 2, 3, 6, ... reaches GGML_ABORT("fatal error") at the end of
+    // launch_fattn_tile_switch_ncols2 (upstream e38ea719b's bug, measured on the ROCm CI), so the
     // selection must report it unsupported instead of picking the tile kernel.
     return tile_kernel;
 }
@@ -1216,9 +1222,52 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 thread_local ggml_cuda_fa_had_req ggml_cuda_fa_had;
 
+// wip/adaptive-kv-stream-comparison S3 (a DIAGNOSTIC, default off): why did the overlapped KV stage NOT engage
+// on this op?  `GGML_CUDA_FA_STAGE_PROBE=1` prints one line per FLASH_ATTN_EXT launch (capped) naming the chosen
+// kernel family and every operand that decides whether the launcher can read the cache natively -- which is the
+// precondition for the stage.  It measures and reports; it changes no decision.
+static const char * ggml_cuda_fa_probe_kernel_name(best_fattn_kernel k) {
+    switch (k) {
+        case BEST_FATTN_KERNEL_NONE:   return "NONE";
+        case BEST_FATTN_KERNEL_TILE:   return "TILE";
+        case BEST_FATTN_KERNEL_VEC:    return "VEC";
+        case BEST_FATTN_KERNEL_MMA_F16:return "MMA_F16";
+    }
+    return "?";
+}
+
+static void ggml_cuda_fa_stage_probe(const ggml_tensor * dst, best_fattn_kernel kernel) {
+    static const bool on = getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr;
+    if (!on) {
+        return;
+    }
+    static int64_t n = 0;
+    if (n++ >= 160) {
+        return;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    GGML_LOG_INFO("%s: fa-probe dispatch #%lld kernel=%s Qne=[%lld,%lld,%lld,%lld] Kne=[%lld,%lld,%lld,%lld] "
+                  "dstne=[%lld,%lld] dkq=%lld dv=%lld n_head=%lld n_head_kv=%lld "
+                  "gqa=%lld tK=%s tV=%s mask=%d derived=%d kv_rows=%d natK=%d natV=%d\n", __func__, (long long) n,
+                  ggml_cuda_fa_probe_kernel_name(kernel),
+                  (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3],
+                  (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], (long long) K->ne[3],
+                  (long long) dst->ne[0], (long long) dst->ne[1],
+                  (long long) Q->ne[0], (long long) V->ne[0], (long long) Q->ne[2], (long long) K->ne[2],
+                  K->ne[2] != 0 ? (long long) (Q->ne[2] / K->ne[2]) : 0,
+                  ggml_type_name(K->type), ggml_type_name(V->type),
+                  (int) (dst->src[3] != nullptr), (int) (dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] != nullptr),
+                  (int) (dst->src[5] != nullptr),
+                  ggml_cuda_fattn_kv_native_type(K), ggml_cuda_fattn_kv_native_type(V));
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+    const best_fattn_kernel probe_kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+    ggml_cuda_fa_stage_probe(dst, probe_kernel);
+    switch (probe_kernel) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:

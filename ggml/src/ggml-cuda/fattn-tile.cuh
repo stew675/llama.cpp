@@ -422,6 +422,7 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
 // unchanged.
 // It stays a function of its own BESIDE the loader matrix (fattn-common.cuh) rather than becoming a
 // typed instances stage every non-F16 pair through the F16 conversion), and this loader is addressed
+// by (element offset, byte stride) where the matrix is addressed by (chunk count, row window).
 // Forcing it into the matrix would distort both, and the mechanism is the point (T-32/M2, block 15).
 template<ggml_type type_KV, int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
 static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
@@ -1113,6 +1114,8 @@ static __global__ void flash_attn_tile(
                             // per-cell visibility state, read instead of the packed mask when present.
                             const int * cell_pos_ptr, const int * tok_lo_ptr, const int * tok_hi_ptr,
                             const int, const int,
+                            // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.
+                            const fattn_kv_stage_t,
                             // wip/fa-stage-chunking (TODO #114): the per-row partial contract is
                             // MMA-prefill only; the tile kernel keeps its single whole-prefix launch.
         const fattn_bias_indexed bias) {
@@ -1494,6 +1497,7 @@ static __global__ void flash_attn_tile(
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             const int jc = jc0 + (threadIdx.y/np)*cpw;
+            const float sink = ((const float *) sinks)[head0 + jc % ncols2];
 
             float KQ_max_new_j = fmaxf(KQ_max[jc0], sink);
             const float KQ_max_scale = expf(KQ_max[jc0] - KQ_max_new_j);
@@ -1914,6 +1918,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
 //
 // Every pair the dispatch in fattn-tile.cu can select has to be DECLARED here rather than instantiated
 // dispatch TU instantiates the whole tile family once per pair itself -- that was 509 s of the build's
+// 538 s wall time on a 16-core machine (measured 2026-09-15, gfx1201, the delivery's runtime-typed
 // themselves are byte-identical either way.  A pair the configuration does not compile is a
 // `if constexpr (GGML_CUDA_FA_<type_K>_<type_V>)`.
 #define DECL_FATTN_TILE_CASE(DKQ, DV, type_K, type_V)                               \

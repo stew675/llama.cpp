@@ -181,12 +181,15 @@ static bool llama_memory_attn_caches(llama_memory_t mem, std::vector<llama_kv_ca
 bool llama_memory_can_park(llama_memory_t mem) {
     // a hybrid whose second cache mirrors the attention cells parks both or not at all
     if (auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
+        return hyb_idx->can_park();
+    }
 
     std::vector<llama_kv_cache *> kvs;
     if (!llama_memory_attn_caches(mem, kvs)) {
         return false;
     }
     for (auto * kv : kvs) {
+        if (kv != nullptr && !kv->can_park()) {
             return false;
         }
     }
@@ -196,6 +199,8 @@ bool llama_memory_can_park(llama_memory_t mem) {
 bool llama_memory_seq_park(llama_memory_t mem, llama_seq_id seq_id, bool park) {
     // a hybrid whose second cache mirrors the attention cells (qwen4exp/glm5-next's indexer) moves both together
     if (auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
+        return hyb_idx->seq_park(seq_id, park);
+    }
 
     std::vector<llama_kv_cache *> kvs;
     if (!llama_memory_attn_caches(mem, kvs)) {
@@ -209,8 +214,10 @@ bool llama_memory_seq_park(llama_memory_t mem, llama_seq_id seq_id, bool park) {
             continue;
         }
         const bool was = kvs[i]->seq_parked(seq_id);
+        if (!(park ? kvs[i]->seq_park(seq_id) : kvs[i]->seq_unpark(seq_id))) {
             for (size_t j = 0; j < i; ++j) {
                 if (moved[j]) {
+                    park ? kvs[j]->seq_unpark(seq_id) : kvs[j]->seq_park(seq_id);
                 }
             }
             return false;

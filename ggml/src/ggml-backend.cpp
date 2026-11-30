@@ -4495,6 +4495,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
         // defaulted ON at r26: with a single graph copy the full synchronize ran thousands of times per
         // offloaded prefill pass (5.2 s at `-ub 8192`, 861 -> 1072 t/s once the events are created).
         //
+        // created only where the scheduler has more than one graph copy -- upstream's own condition, and
+        // on the configurations where it was LIVE (`n_copies == 1`): 35B-A3B Q8_0 `-ncmoe 48` on 1 device
         // `-ncmoe 24 -sm tensor` on 2 devices read 4740.92 +- 131.05 / 4754.13 +- 175.14 / 4706.10 +-
         // interval.  On the `-sm layer` + host-expert shape the original 861 -> 1072 came from,
         // `n_copies > 1` creates the events regardless, so the switch was inert there.  Losing the events

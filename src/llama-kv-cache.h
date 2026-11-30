@@ -212,6 +212,11 @@ public:
     // sparse QSA decode, a resident one the dense arm; wip/kv-residency/B1-STRATA-PLAN.md §3.2).
     bool is_streaming(uint32_t n_kv) const;
 
+    // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): this cache is WINDOWED, so a spilled
+    // prefix can be prefetched into a device staging ring.  False for every cache that is not windowed (and for
+    // an active attendance pool), so the graph's declare hook is unreachable on a default run.
+    bool kv_stage_active() const;
+
     // wip/kv-residency (TODO #118) B-A: the ATTENDANCE POOL.
     //
     // The attention KV is kept twice: the MIRROR (`layers[].k`/`v`, pinned host memory, authoritative and
@@ -505,6 +510,8 @@ private:
     void kv_pool_layer_tables(ggml_context * ctx, uint32_t il, ggml_type type_k, ggml_type type_v,
             uint32_t n_embd_k_gqa, uint32_t n_embd_v_gqa, ggml_backend_dev_t dev_layer, bool has_v,
             const char * name_tag);
+    void kv_pool_init_tables(bool no_alloc, const char * func);
+
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
@@ -523,6 +530,8 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+
+    // parked sequences (stream 0 of a unified cache): [first cell, last cell + 1), see seq_park()
     std::map<llama_seq_id, std::pair<uint32_t, uint32_t>> parked;
 
     // the lowest parked cell, or the cache size
@@ -628,6 +637,9 @@ public:
 
     // wip/kv-residency (TODO #118) B2: see llama_kv_cache::is_streaming
     bool is_streaming(uint32_t n_kv_asked) const;
+
+    // wip/adaptive-kv-stream-comparison: this cache is windowed, so its spill can be staged (§2.5)
+    bool kv_stage_active() const override;
 
     // wip/kv-residency (TODO #118) B-A: see llama_kv_cache::has_kv_pool
     bool has_kv_pool() const;
