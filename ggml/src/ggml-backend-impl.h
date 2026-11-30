@@ -221,6 +221,18 @@ extern "C" {
         // wait for an event on on a different stream
         void (*event_wait)  (ggml_backend_t backend, ggml_backend_event_t event);
 
+        float  (*stage_h2d_gbps)(ggml_backend_t backend);
+
+        // (optional) op-offload H2D staging owned by the split's backend.  The four hooks above
+        // assume one destination and a device event on the split backend's device; under `-sm tensor`
+        // neither exists -- one logical upload is spliced across N devices, and the split's consumers
+        // read per-device "simple" tensors rather than the split tensor's `data`, so a redirect of
+        // that pointer can never reach the op.  Such a backend stages the input itself instead: it is
+        // called with the source `input` (a host weight) and the split input `input_cpy`, lands each
+        // device's chunk in that device's own ring, and returns true; the scheduler then skips its own
+        // copy path for this input.  Only consulted when the staging gate is open (the backend must
+        // implement `stage_h2d_gbps` so the gate is calibrated, and must advertise this hook so the
+        // scheduler does not report staging as unsupported).
         bool   (*stage_input)(ggml_backend_t backend, struct ggml_tensor * input, struct ggml_tensor * input_cpy);
 
         // (optional) sort/optimize the nodes in the graph

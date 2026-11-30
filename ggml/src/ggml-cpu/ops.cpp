@@ -9824,13 +9824,18 @@ static void ggml_compute_forward_flash_attn_qsa_f32(
     GGML_ASSERT(nem0 == n_kv);
     GGML_ASSERT(idx->type == GGML_TYPE_I32);
 
+    float scale = 1.0f;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+
     const int64_t gqa = n_head / n_head_kv;
     const int64_t n_items = n_tps * n_head * n_strm;
 
     constexpr int64_t D_MAX = 1024; // head sizes are 64/128/256
 
+    auto read_kv = [&](const ggml_tensor * t, const char * row, const int64_t d) -> float {
         switch (t->type) {
             case GGML_TYPE_F32:
+                return *(const float *) (row + d*4);
             case GGML_TYPE_F16:
                 return ggml_fp16_to_fp32(*(const ggml_fp16_t *) (row + d*2));
             case GGML_TYPE_BF16:
@@ -9872,6 +9877,7 @@ static void ggml_compute_forward_flash_attn_qsa_f32(
             default:
                 GGML_ABORT("unsupported K/V type for flash_attn_qsa");
         }
+    };
 
     for (int64_t ii = ith; ii < n_items; ii += nth) {
         const int64_t col    = ii % n_tps;
@@ -9885,11 +9891,18 @@ static void ggml_compute_forward_flash_attn_qsa_f32(
         const char * idx_row = (const char *) idx->data + nbi3*strm + nbi1*col;
         const char * mask_row = (const char *) mask->data + nbm3*(strm % nem3) + nbm1*col;
 
+        float * dst_col = (float *) dst->data + ((strm*n_tps + col)*n_head + head)*D;
+
+        // pass 1: max score over the top-k cells (mask gathered at idx)
+        float max_s = -INFINITY;
         for (int64_t c = 0; c < n_top_k; c++) {
             const int32_t cell = ((const int32_t *) idx_row)[c];
             GGML_ASSERT(cell >= 0 && cell < n_kv);
             const char * k_row = k_base + cell*nbk1;
+            const float mv = ggml_fp16_to_fp32(*(const ggml_fp16_t *) (mask_row + cell*nbm0));
+            float s = mv;
             for (int64_t d = 0; d < D; d++) {
+                const float qv = *(const float *) (q_row + d*nbq0);
                 s += scale*qv*read_kv(k, k_row, d);
             }
             max_s = fmaxf(max_s, s);
@@ -9897,6 +9910,7 @@ static void ggml_compute_forward_flash_attn_qsa_f32(
 
         // pass 2: softmax weights and the weighted V sum
         float sum = 0.0f;
+        float out[D_MAX];
         GGML_ASSERT(D <= D_MAX);
         for (int64_t d = 0; d < D; d++) {
             out[d] = 0.0f;
@@ -9904,15 +9918,20 @@ static void ggml_compute_forward_flash_attn_qsa_f32(
         for (int64_t c = 0; c < n_top_k; c++) {
             const int32_t cell = ((const int32_t *) idx_row)[c];
             const char * k_row = k_base + cell*nbk1;
+            const float mv = ggml_fp16_to_fp32(*(const ggml_fp16_t *) (mask_row + cell*nbm0));
+            float s = mv;
             for (int64_t d = 0; d < D; d++) {
+                const float qv = *(const float *) (q_row + d*nbq0);
                 s += scale*qv*read_kv(k, k_row, d);
             }
+            const float w = expf(s - max_s);
             sum += w;
             const char * v_row = v_base + cell*nbv1;
             for (int64_t d = 0; d < D; d++) {
                 out[d] += w*read_kv(v, v_row, d);
             }
         }
+        const float inv = 1.0f/sum;
         for (int64_t d = 0; d < D; d++) {
             dst_col[d] = out[d]*inv;
         }
@@ -13013,6 +13032,8 @@ static void ggml_compute_forward_hc_mix_f32(
     GGML_ASSERT(dst->type      == GGML_TYPE_F32);
 
     const int64_t hc       = ggml_get_op_params_i32(dst, 0);
+    const float   eps      = ggml_get_op_params_f32(dst, 1);
+    const int64_t n_embd   = x->ne[0];
     const int64_t hc_dim   = n_embd * hc;
     const int64_t n_tokens = x->ne[2];
     const int64_t hc_lr    = w_down->ne[1];
@@ -13032,11 +13053,34 @@ static void ggml_compute_forward_hc_mix_f32(
     const int64_t ir1 = MIN(ir0 + dr, n_tokens);
 
     // scratch for the current token: xn [hc_dim], lo [hc_lr], gate [hc_dim]
+    float * xn   = (float *) params->wdata + ith*(2*hc_dim + hc_lr);
+    float * lo   = xn + hc_dim;
+    float * gate = lo + hc_lr;
+
+    const float inv_hc = 1.0f / (float) hc;
+
     for (int64_t it = ir0; it < ir1; ++it) {
+        const float * x_t = (const float *) x->data + it*hc_dim;
+        // the dst row is [n_embd] plus the inject tail only when w_inject is present
         const int64_t dst_stride = n_embd + (w_inject ? hc : 0);
+        float * dst_t     = (float *) dst->data + it*dst_stride;
+
+        // grouped rms over each stream, then the gamma scale (the reference
+        // rounds rms(x) per element before the gamma MUL)
+        for (int64_t c = 0; c < hc; ++c) {
+            const float * xs = x_t + c*n_embd;
+            float sum = 0.0f;
             for (int64_t j = 0; j < n_embd; ++j) {
                 sum += xs[j]*xs[j];
             }
+            const float scale = 1.0f / sqrtf(sum / n_embd + eps);
+            for (int64_t j = 0; j < n_embd; ++j) {
+                const float r = scale * xs[j];
+                xn[c*n_embd + j] = r * ((const float *) w_norm->data)[c*n_embd + j];
+            }
+        }
+
+        // lo = w_down^T xn
         if (w_down->type == GGML_TYPE_BF16) {
             const ggml_bf16_t * wd = (const ggml_bf16_t *) w_down->data;
             for (int64_t j = 0; j < hc_lr; ++j) {
@@ -13054,7 +13098,10 @@ static void ggml_compute_forward_hc_mix_f32(
                 const block_q8_0 * wd_j = wd + j*(hc_dim/QK8_0);
                 float sum = 0.0f;
                 for (int64_t b = 0; b < hc_dim/QK8_0; ++b) {
+                    const float d = GGML_FP16_TO_FP32(wd_j[b].d);
                     const int8_t * q = wd_j[b].qs;
+                    const float * xb = xn + b*QK8_0;
+                    float acc = 0.0f;
                     for (int64_t k = 0; k < QK8_0; ++k) {
                         acc += q[k] * xb[k];
                     }
@@ -13066,6 +13113,7 @@ static void ggml_compute_forward_hc_mix_f32(
 
         // silu(lo / hc)
         for (int64_t j = 0; j < hc_lr; ++j) {
+            const float v = lo[j] * inv_hc;
             lo[j] = v / (1.0f + expf(-v));
         }
 
@@ -13086,7 +13134,10 @@ static void ggml_compute_forward_hc_mix_f32(
                 const block_q8_0 * wu_r = wu + r*(hc_lr/QK8_0);
                 float sum = 0.0f;
                 for (int64_t b = 0; b < hc_lr/QK8_0; ++b) {
+                    const float d = GGML_FP16_TO_FP32(wu_r[b].d);
                     const int8_t * q = wu_r[b].qs;
+                    const float * lb = lo + b*QK8_0;
+                    float acc = 0.0f;
                     for (int64_t k = 0; k < QK8_0; ++k) {
                         acc += q[k] * lb[k];
                     }
@@ -13109,6 +13160,7 @@ static void ggml_compute_forward_hc_mix_f32(
         // chain's scatter logit, so it carries build_hc_combine's 1/hc (the SCALE before its
         // sigmoid) -- the same scale the lora/fused paths apply to lo.
         if (w_inject) {
+            if (w_inject->type == GGML_TYPE_BF16) {
                 const ggml_bf16_t * wi = (const ggml_bf16_t *) w_inject->data;
                 for (int64_t r = 0; r < hc; ++r) {
                     const ggml_bf16_t * wi_r = wi + (int64_t) r*hc_dim;
@@ -13118,13 +13170,17 @@ static void ggml_compute_forward_hc_mix_f32(
                     }
                     dst_t[n_embd + r] = sum * inv_hc;
                 }
+            } else if (w_inject->type == GGML_TYPE_Q8_0) {
                 // Q8_0 blocks with f32 accumulate, same numerics as the lo dots
                 const block_q8_0 * wi = (const block_q8_0 *) w_inject->data;
                 for (int64_t r = 0; r < hc; ++r) {
                     const block_q8_0 * wi_r = wi + r*(hc_dim/QK8_0);
                     float sum = 0.0f;
                     for (int64_t b = 0; b < hc_dim/QK8_0; ++b) {
+                        const float d = GGML_FP16_TO_FP32(wi_r[b].d);
                         const int8_t * q = wi_r[b].qs;
+                        const float * xb = xn + b*QK8_0;
+                        float acc = 0.0f;
                         for (int64_t k = 0; k < QK8_0; ++k) {
                             acc += q[k] * xb[k];
                         }
@@ -13132,6 +13188,8 @@ static void ggml_compute_forward_hc_mix_f32(
                     }
                     dst_t[n_embd + r] = sum * inv_hc;
                 }
+            } else {
+                const float * wi = (const float *) w_inject->data;
                 for (int64_t r = 0; r < hc; ++r) {
                     float sum = 0.0f;
                     for (int64_t k = 0; k < hc_dim; ++k) {
@@ -13139,6 +13197,7 @@ static void ggml_compute_forward_hc_mix_f32(
                     }
                     dst_t[n_embd + r] = sum * inv_hc;
                 }
+            }
         }
     }
 }
@@ -13186,6 +13245,10 @@ static void ggml_compute_forward_hc_combine_f32(
     // block_out and inject may be broadcast (ne[1] == 1) and inject is often a
     // view into the mix output, whose row stride is the mix dst stride (n_embd+hc)
     // rather than hc*4; use the tensors' own nb[1] steps (mirrors the CUDA kernel)
+    const int64_t bo_str  = block_out->ne[1] == 1 ? 0 : block_out->nb[1] / sizeof(float);
+    const int64_t inj_str = inject->ne[1]    == 1 ? 0 : inject->nb[1]    / sizeof(float);
+
+    const int ith = params->ith;
     const int nth = params->nth;
 
     const int64_t n_elem = n_embd * hc * n_tokens;
@@ -13193,11 +13256,18 @@ static void ggml_compute_forward_hc_combine_f32(
     const int64_t ir0    = dr * ith;
     const int64_t ir1    = MIN(ir0 + dr, n_elem);
 
+    const float * residual_d = (const float *) residual->data;
+    const float * block_d    = (const float *) block_out->data;
+    const float * inject_d   = (const float *) inject->data;
+    float       * dst_d      = (float *) dst->data;
+
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t r = i % n_embd;
         const int64_t c = (i / n_embd) % hc;
         const int64_t t = i / (n_embd * hc);
         // 2*sigmoid(inject): the 2.0 scale is exact in f32, and the 1/hc is already in `inject`
+        const float w = 2.0f / (1.0f + expf(-inject_d[c + t*inj_str]));
+        const float b = block_d[r + t*bo_str] * w;
         dst_d[i] = residual_d[i] + b;
     }
 }
@@ -13259,14 +13329,22 @@ static void ggml_compute_forward_indexer_topk_impl(
     const int64_t r_cells = (blk_cells != nullptr && n_blocks > 0) ? blk_cells->ne[0]/n_blocks : 0;
     const int64_t n_cells = r_cells > 0 ? std::min<int64_t>(n_kv, n_blocks*r_cells) : n_kv;
 
+    const float  * score_d   = (const float  *) score->data;
     const int    * cell_d    = (const int    *) cell_blk->data;
     int          * dst_d     = (int          *) dst->data;
 
+    std::vector<float> vals(n_cells);
+
+    // cell_blk is [n_kv, n_stream]: stream s rows at c + s*n_kv, s = row/n_tps
     const int64_t s0 = 0;
     GGML_UNUSED(s0);
+    const auto cell_value = [&](int64_t c, int64_t row) -> float {
         const int64_t s = row / n_tps;
         const int64_t t = row % n_tps;
         const int b = cell_d[c + s*n_kv];
+        float sc = score_d[b + row*n_blocks];
+
+        // derived per-block bias: src5 folds in the block bookkeeping, src6 the tail start
         if (blk_idx != nullptr) {
             const int    * blk_d = (const int *) blk_idx->data;
             const int    * tail_d = (const int *) blk_tail->data;
@@ -13285,10 +13363,12 @@ static void ggml_compute_forward_indexer_topk_impl(
         }
 
         if (additive->type == GGML_TYPE_F32) {
+            const float * add_d = (const float *) additive->data;
             return sc + add_d[c + row*n_kv];
         }
         const ggml_fp16_t * add_d = (const ggml_fp16_t *) additive->data;
         return sc + GGML_FP16_TO_FP32(add_d[c + row*n_kv]);
+    };
 
     // dst is [k, n_tps, 1, n_stream]; cell_blk is [n_kv, n_stream], so the
     // stream stride of cell_blk matches a dst row stride of k cells
@@ -13299,6 +13379,10 @@ static void ggml_compute_forward_indexer_topk_impl(
 
         // the k-th largest value is the selection threshold
         const int64_t kn = std::min<int64_t>(k, n_cells);
+        std::nth_element(vals.begin(), vals.begin() + kn - 1, vals.end(),
+                [](float a, float b) { return a > b; });
+        const float thr = vals[kn - 1];
+
         int * row_dst = dst_d + row*k;
         int pos = 0;
         for (int64_t c = 0; c < n_cells && pos < kn; ++c) {

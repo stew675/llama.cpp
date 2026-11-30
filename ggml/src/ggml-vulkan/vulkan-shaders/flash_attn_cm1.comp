@@ -561,6 +561,7 @@ void main() {
                     const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec));
                     [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
                         Lf[r + vec_idx] += Pf[vec_idx];
+                        if (i * Br + row + vec_idx < N && float(Pf[vec_idx]) != 0.0f) {
                             col_live[col] = 1;
                         }
                     }

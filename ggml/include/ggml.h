@@ -2424,6 +2424,8 @@ extern "C" {
             struct ggml_tensor  * v,
             struct ggml_tensor  * idx,
             struct ggml_tensor  * mask,
+            float                 scale,
+            float                 logit_softcap,
             struct ggml_tensor  * cell_vis,
             struct ggml_tensor  * q_vis);
 
@@ -2555,6 +2557,15 @@ extern "C" {
             int                   n_ctx_orig,
             float                 freq_base,
             float                 freq_scale,
+            float                 ext_factor,
+            float                 attn_factor,
+            float                 beta_fast,
+            float                 beta_slow,
+            // derived-cache path (optional, pass NULL for both): src6 = the incremental
+            // block-vector pool view [idx_dim, n_blocks, n_stream] (rows < the limit
+            // hold pre-normed+rotated vectors and are dotted directly instead of being
+            // pooled from the raw cache), src7 = I32 [2*n_stream] host range leaf with
+            // the per-stream derived limit in rows [n_stream, 2*n_stream).
             struct ggml_tensor  * pool,
             struct ggml_tensor  * rng);
 

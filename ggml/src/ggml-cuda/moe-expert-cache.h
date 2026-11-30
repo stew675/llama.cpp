@@ -181,4 +181,16 @@ bool moe_cache_serves_in_place(const struct ggml_tensor * weight, int64_t n_tok,
 // prefill MoE fusion down for a served-in-place table must ask this too, or the kill-switch arm would also
 // lose its fusions and would no longer be the pre-r258 path -- every A/B of this feature, including the
 // prefill-logit gate's `--ab` arm, would then measure two changes at once.
+enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_status status, int kind);
+
+// Phase 1b/3 UVA cold seam.  Given the arena base the op is reading (`src0->data` after the slot-remap
+// redirect), return the pinned host master's device-accessible alias, the resident slot count, and the
+// host geometry a cold read must use.  A remapped id `< *n_res` is a VRAM slot read with the arena's
+// strides; `>= *n_res` is a COLD expert whose host index is `id - *n_res`, read from
+// `*cold_base + (id - *n_res) * *cold_channel_bytes` with `*cold_channel_bytes` as the per-expert stride
+// and `*cold_row_bytes` as the per-row stride (0 => the device slice's own row stride).  `*cold_base`
+// already folds in the per-device tensor-split slice offset (`src_off`), so a Phase 3 slice reads the
+// right host bytes.  The strides are in BYTES; the caller converts them to the kernel's type-block
+// units.  Returns false when cold reads are disabled or this arena is not cache-managed, in which case
+// every id is a resident slot (the 1a contract).
 void moe_cache_init(int device);   // lazy, per device; safe to call repeatedly

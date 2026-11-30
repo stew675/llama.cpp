@@ -22,6 +22,7 @@ __global__ void cb_kernel(const cb_args a, const int64_t n) {
     const int c = blockIdx.y;
     const char * __restrict__ s = a.src[c];
     char * __restrict__ d = a.dst[c];
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         int64_t r = i;
         const int64_t s0 = r % a.sne[0]; r /= a.sne[0];
         const int64_t s1 = r % a.sne[1]; r /= a.sne[1];
@@ -30,7 +31,11 @@ __global__ void cb_kernel(const cb_args a, const int64_t n) {
         const int64_t d0 = r % a.dne[0]; r /= a.dne[0];
         const int64_t d1 = r % a.dne[1]; r /= a.dne[1];
         const int64_t d2 = r % a.dne[2]; const int64_t d3 = r / a.dne[2];
+        *(float *) (d + d0 * a.dnb[0] + d1 * a.dnb[1] + d2 * a.dnb[2] + d3 * a.dnb[3]) =
+            *(const float *) (s + s0 * a.snb[0] + s1 * a.snb[1] + s2 * a.snb[2] + s3 * a.snb[3]);
+    }
 }
+
 bool cb_member(const ggml_tensor * n) {
     if (n->op != GGML_OP_CPY) return false;
     const ggml_tensor * s = n->src[0], * d = n->src[1];

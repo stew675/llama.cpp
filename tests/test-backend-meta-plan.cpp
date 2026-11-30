@@ -221,6 +221,7 @@ static uint8_t pattern(size_t dev, size_t off) {
 
     std::vector<case_result> results;
 
+    for (int ndev : {2, 3}) {
         // ---- column split (axis 0), one segment, single repeat: the shape a KV cache takes
             const int64_t ne0 = 512*ndev;
             ggml_backend_meta_split_state ss;
@@ -270,11 +271,17 @@ static uint8_t pattern(size_t dev, size_t off) {
                         2*ggml_row_size(GGML_TYPE_Q8_0, ne0), 4*ggml_row_size(GGML_TYPE_Q8_0, ne0)));
 
         // ---- MIRRORED: every device holds the value, the plan must name the one that reads (device 0)
+        {
             ggml_backend_meta_split_state ss;
             spec_axis(ss, GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             char name[64];
             snprintf(name, sizeof(name), "mirrored-whole-%dd", ndev);
+            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {512, 16}, ss, 0, 512*16*sizeof(float)));
             snprintf(name, sizeof(name), "mirrored-subwindow-%dd", ndev);
+            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {512, 16}, ss, 3*512*sizeof(float), 5*512*sizeof(float)));
+        }
+    }
+
     for (const auto & r : results) {
         n_ok += r.ok ? 1 : 0;
     }

@@ -7,6 +7,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     if (ggml_cuda_mm_scaled(tensor)) {
         return false;   // the weight scale is a matmul operand now, and these arms do not apply it (#405)
     }
+    const int64_t ne11  = is_mul_mat_id ? src1->ne[2] : src1->ne[1];
 }
 static bool ggml_cuda_should_fuse_mul_q8_1(const ggml_tensor * mul,
                                            const ggml_tensor * mm) {

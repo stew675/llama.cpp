@@ -156,6 +156,7 @@ template <typename T_dst, typename T_wire>
     // in-kernel phase 1.  Validate the control's slot/token/types AND our own
     // arrival so a stale, wrong-typed, or absent stage write falls back to
     // in-kernel staging (correct data, no benefit).
+    constexpr bool input_is_f32 = std::is_same<T_dst, float>::value;
     constexpr bool wire_is_bf16 = std::is_same<T_wire, nv_bfloat16>::value;
     const int * my_arrival = arrival_base +
     bool stage_done = false;
@@ -381,10 +382,15 @@ template <typename T_dst, typename T_wire>
             }
             #pragma unroll
             for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                float acc = ggml_cuda_cast<float>(own[k]);
+                for (int p = 0; p < n_peers; ++p) {
+                    acc += ggml_cuda_cast<float>(peer[p][k]);
+                }
                 recvbuf[off + k] = ggml_cuda_cast<T_dst>(acc);
             }
         }
         if (bid == 0 && tid < count - tail) {
+            float acc = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[tail + tid]));
             for (int p = 0; p < n_peers; ++p) {
                 acc += ggml_cuda_cast<float>(p2p && !p2p_lite ? *(const volatile T_wire *)&host_peers[p][tail + tid]
                                                                : host_peers[p][tail + tid]);
@@ -408,6 +414,7 @@ template <typename T_dst, typename T_wire>
 // nodes are NOT captured (executed once at hook time) and SDMA bypasses the
 // GPU L2, so the SDMA-based v4 variant cannot work.
 static __global__ void ggml_cuda_ar_stage_kernel(
+        const float * __restrict__ sendbuf,   // F32 shard (the subgraph tail)
         nv_bfloat16 * __restrict__ host_wire_base, // device mapping of host_wire
         int         *               arrival_base,  // device mapping of the arrival ring
         const ggml_cuda_ar_stage_control * __restrict__ control,  // per-device stage state
@@ -580,11 +587,39 @@ struct ggml_cuda_ar_pipeline {
 // own value the same way before sending -- so both sides perform identical
 // arithmetic.  When T_dst == T_src the round-trip cast is a no-op.
 template <typename T_dst, typename T_src>
+static __global__ void ggml_cuda_ar_add_kernel(
         T_dst       * __restrict__ dst,
         const T_src * __restrict__ src,
+        int count) {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int nt  = gridDim.x * blockDim.x;
+    for (int i = tid; i < count; i += nt) {
         const T_src d_low = ggml_cuda_cast<T_src>(dst[i]);
+        dst[i] = ggml_cuda_cast<T_dst>(
+            ggml_cuda_cast<float>(d_low) + ggml_cuda_cast<float>(src[i]));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline structure
+// ---------------------------------------------------------------------------
+
+// Number of slots in the event / arrival ring.  Two slots is sufficient:
+// lockstep guarantees the two GPUs are at most one AR (or chunk) apart, so
+// slot[N%2] is always safe to reuse -- peer has already consumed slot[N%2]
+// from AR N-2 by the time we get to AR N.  acquire_slot's
+// hipEventSynchronize on ev.ker for both devices makes that consumption
+// explicit before we overwrite host_buf[slot] for the new AR.
+
+
+// Copy-engine path: largest tensor accepted on this path; sets host_large /
+// dev_tmp allocation size.
+
+// ---------------------------------------------------------------------------
+// WIP fused-stage hook table: the CUDA backend calls ggml_cuda_ar_stage_hook_run
+// during graph capture so the stage kernel becomes the captured graph's last
+// node.  The table is empty unless a pipeline was initialized in fused mode.
+// ---------------------------------------------------------------------------
 static ggml_cuda_ar_stage_fn  ggml_cuda_ar_stage_hook_fns[GGML_CUDA_MAX_DEVICES];
 void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * user_data) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
@@ -976,6 +1011,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         ggml_cuda_set_device(p->devices[0]);
         std::vector<double> us; us.reserve(p->prof_n);
         double total_us = 0;
+            float ms = 0;
             CUDA_CHECK(hipEventElapsedTime(&ms, p->prof_t0[i], p->prof_t1[i]));
             double d = (double) ms * 1e3;
             us.push_back(d);
@@ -1437,10 +1473,22 @@ bool ggml_cuda_ar_allreduce(
         if (use_bf16) {
             GGML_ASSERT(kernel_type == GGML_TYPE_BF16);
             nv_bfloat16 * src[GGML_CUDA_MAX_DEVICES] = {};
+            float       * dst[GGML_CUDA_MAX_DEVICES] = {};
+            for (int i = 0; i < n; ++i) {
                 src[i] = static_cast<nv_bfloat16 *>(copy_src_ptr[i]);
+                dst[i] = static_cast<float *>(tensors[i]->data);
+            }
+            ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, float>(
+                p, backends, src, dst, inner_compute, ne);
         } else {
             switch (kernel_type) {
                 case GGML_TYPE_F32: {
+                    float * buf[GGML_CUDA_MAX_DEVICES] = {};
+                    for (int i = 0; i < n; ++i) {
+                        buf[i] = static_cast<float *>(tensors[i]->data);
+                    }
+                    ok = ggml_cuda_ar_allreduce_copy_outer<float, float>(
+                        p, backends, buf, buf, inner_compute, ne);
                     break;
                 }
                 case GGML_TYPE_BF16: {
@@ -1534,8 +1582,10 @@ bool ggml_cuda_ar_allreduce(
 
                 if (use_bf16) {
                     GGML_ASSERT(input_type == GGML_TYPE_F32);
+                    LAUNCH_AR_KERNEL(float, nv_bfloat16);
                 } else {
                     switch (input_type) {
+                        case GGML_TYPE_F32:  LAUNCH_AR_KERNEL(float,       float);       break;
                         case GGML_TYPE_F16:  LAUNCH_AR_KERNEL(half,        half);        break;
                         case GGML_TYPE_BF16: LAUNCH_AR_KERNEL(nv_bfloat16, nv_bfloat16); break;
                         default: GGML_ASSERT(false);

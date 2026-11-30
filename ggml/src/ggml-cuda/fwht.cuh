@@ -12,10 +12,15 @@ static __device__ __forceinline__ void ggml_cuda_fwht_warp(const T * src, const 
     static constexpr int el_w = N / warp_size;
 
 #pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        reg[i] = ggml_cuda_cast<float>(src[i * warp_size + lane]) * scale;
+    }
+
 #pragma unroll
     for (int h = 1; h < warp_size; h *= 2) {
 #pragma unroll
         for (int j = 0; j < el_w; j++) {
+            const float val  = reg[j];
             const float val2 = ggml_cuda_shfl_xor(val, h, warp_size);
 
             reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
@@ -29,6 +34,9 @@ static __device__ __forceinline__ void ggml_cuda_fwht_warp(const T * src, const 
         for (int j = 0; j < el_w; j += 2 * step) {
 #pragma unroll
             for (int k = 0; k < step; k++) {
+                const float x = reg[j + k];
+                const float y = reg[j + k + step];
+
                 reg[j + k]        = x + y;
                 reg[j + k + step] = x - y;
             }

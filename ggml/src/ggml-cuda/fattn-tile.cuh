@@ -554,6 +554,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 
                 }
 
+                        const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
             }
         }
 

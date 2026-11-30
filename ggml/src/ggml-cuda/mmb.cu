@@ -12,6 +12,8 @@ typedef short mmb_bf16_frag_t __attribute__((ext_vector_type(16)));
 typedef short mmb_f16_frag_t  __attribute__((ext_vector_type(16)));
 __global__ void mmb_cvt_f32_bf16(const float * __restrict__ x, uint16_t * __restrict__ y, const size_t n) {
 }
+__device__ __forceinline__ float gm_mul_rn(const float a, const float b) { float r; asm("v_mul_f32_e32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b)); return r; }
+__device__ __forceinline__ float gm_mul_rn(const float a, const float b) { return __fmul_rn(a, b); }
 static mmb_ctx_state & mmb_state() {
 }
 static const mmb_arch_cfg & mmb_cfg() {
@@ -25,6 +27,32 @@ bool mmb_enabled() {
     // DEFAULT ON (maintainer policy 2026-09-21: a beneficial feature is on by default; the env var
     // exists only to disable it for A/B or debugging).  GGML_CUDA_MMB=0 turns the whole campaign off.
 }
+int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_MIN_T"); return e ? atoi(e) : mmb_cfg_for_device(d).min_t; }); }
+// F32 dense weights: historically DEFAULT OFF (the 2026-09-19 session-4 note); SUPERSEDED by the
+// shape-aware default below.  Kept only for the measured history: a 16x256 small-M tile was tried
+// and is worse (870/847 vs 895/885 t/s -- BN=256 halves the block count).
+// F32 dense weights: SHAPE-AWARE, default ON since 2026-09-19.  These GEMMs are tiny-M and both
+// paths cost ~2.1 s at pp8192, but they do not agree on WHICH shape each wins.  Measured per shape
+// (the launcher grid is ceil(M/128) x ceil(T/128) workgroups, so the launch identity is exact):
+//
+//   ffn_gate_inp        M=512 K=2560    rocBLAS 2.044 ms   MMB 0.846 ms   -> MMB 2.4x
+//   hc_attn/ffn_inject  M=4   K=10240   rocBLAS 1.332 ms   MMB 1.825 ms   -> rocBLAS 1.37x
+//   ssm_alpha/beta      M=48  K=2560    rocBLAS 0.359 ms   MMB (slower)   -> rocBLAS
+//
+// **The discriminator is M alone -- do not "improve" it with a K rule.**  An earlier version of
+// this gate also took MMB for long K (>= 4096), expecting the hc inject pair (K=10240) to benefit
+// from the WMMA path; profiling it showed the opposite (1.825 vs 1.332 ms/launch) and cost 375 ms.
+// The trap that hid it: a first pass bucketed launches by grid alone, and the M<=128 bucket mixed
+// hc_inject (760) + ssm (576) + others into one 1.065 ms average, which looked like a win for MMB.
+// Split the bucket before believing a per-shape number.
+//
+// Why rocBLAS wins the small-M/short-K shapes: its MT32x32x8 kernel split-Ks hard (M=512/K=2560
+// launches 262144 blocks for ~1.0M outputs, i.e. ~64 threads per output, so it pays partial-sum
+// traffic) and loses the 2.4x there; on M=4/K=10240 the 128-row MMB tile wastes WMMA rows and loses.
+// Net with the M>=128 rule: 1947 -> ~1537 ms of F32 (about -3 % prefill).
+//
+// Modes: 0 = off (all rocBLAS), 1 = shape-aware (default), 2 = every F32 GEMM through MMB (the
+// pre-2026-09-19 behaviour, kept for A/B).
 bool mmb_down16_flag() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_DOWN16"); return e ? atoi(e) : mmb_cfg_for_device(d).down16; }) != 0; }
 void ggml_cuda_mmb_set_active_ctx(const ggml_backend_cuda_context * ctx) { g_mmb_active_ctx = ctx; }
 // returns true (and clears the marks) when the active context starts a new graph's optimize pass.

@@ -575,6 +575,7 @@ void main() {
             }
 
             // Masked cells (P == +0.0) must not read V at all: on some targets
+            // (e.g. gfx1151 f16 WMMA / matrix units) accumulating +-0.0 products
             // is inexact, so a fully masked column would leak the sign of whatever
             // V the cell last held (e.g. a freed KV cell) into the output. A fully
             // masked column contributes exactly +0.0, so it can be skipped outright;
@@ -606,7 +607,6 @@ void main() {
                     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                         Of[r][d] += FLOAT_TYPEV4(Pf[r] * Vf);
                     }
-                }
                 }
             }
         }

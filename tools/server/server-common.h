@@ -404,8 +404,13 @@ struct server_chat_params {
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
     std::string json_schema;
+    std::string json_schema;                      // server : the --json-schema the output-format grammar was built from
 };
 
+// The special-token texts that a tool result or a tool call's arguments must not turn into tokens: every CONTROL and
+// UNKNOWN token, and the USER_DEFINED tokens the chat template itself uses (the rest are vocabulary, e.g. whitespace
+// runs); with control_only, only the CONTROL and UNKNOWN ones (for assistant text).  oaicompat_chat_params_parse()
+// keeps them as ordinary text there (LLAMA_SERVER_TOOL_TEXT=0: off).
 
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);

@@ -367,6 +367,7 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                                  const int                   n_expert_used,
                                  const float                 clamp_val,
                                  const float                 scale_val,
+                                 const topk_moe_config       config) {
     GGML_ASSERT(!(config.with_norm && config.delayed_softmax) &&
                 "delayed softmax is not supported with weight normalization");
     const int    rows_per_block = TOPK_MOE_ROWS_PER_BLOCK;
@@ -432,6 +433,7 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
         default:
             GGML_ASSERT(false && "fatal error");
     }
+}
 static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
 }
 
@@ -540,3 +542,4 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+                                  const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
