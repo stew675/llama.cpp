@@ -187,7 +187,8 @@ void ggml_cuda_mul_mat_q_pair(
         const ggml_tensor * src0_0 = nullptr, const ggml_tensor * src0_1 = nullptr,
         const ggml_tensor * ids_o = nullptr);
 
-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts, int64_t ne0 = 0, int64_t ne1 = 0);
+bool ggml_cuda_rdna3_5_kquant_cublas_shape(int64_t ne0, int64_t ne11);
 
 // The RDNA4 dense K-quant large-batch route's switch (PR #476): OFF when `ROCBLAS_USE_HIPBLASLT=0` (the
 // determinism control, and rocBLAS Tensile is not a win here) or `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` (the kill

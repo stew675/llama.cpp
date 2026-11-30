@@ -237,7 +237,7 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
         } else {
             const int64_t rows_per_expert = (ncols_dst + nchannels_y - 1) / nchannels_y;
             const bool use_j48_128e = mmq_rdna3_5_id_use_j48_128e(type, nchannels_y, rows_per_expert);
-            int J_rdna3_5 = use_j48_128e ? 48 : mmq_rdna3_5_id_get_J(type, rows_per_expert, GGML_CUDA_CC_IS_RDNA4(cc));
+            int J_rdna3_5 = use_j48_128e ? 48 : mmq_rdna3_5_id_get_J(type, rows_per_expert, mmq_rdna3_id_iq_bands(cc));
             // read once: this runs for every MUL_MAT(_ID) and getenv() is expensive on Windows
             static const int q6_compact_j = [] {
                 const char * env = getenv("GGML_Q6_COMPACT_J");
@@ -1012,7 +1012,11 @@ bool ggml_cuda_rdna4_kquant_cublas() {
     return on;
 }
 
-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
+bool ggml_cuda_rdna3_5_kquant_cublas_shape(int64_t ne0, int64_t ne11) {
+    return ne11 >= 1536 && ne0 > 0 && (ne0 % 1024) == 512;
+}
+
+bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts, int64_t ne0, int64_t ne1) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
 #endif // GGML_CUDA_FORCE_CUBLAS
@@ -1134,6 +1138,16 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     }
 
     if (amd_wmma_available(cc)) {
+        // R1 candidate: gfx1151 dense Q4_K/Q6_K large-batch route to dequant + BF16 hipBLASLt.
+        // Scoped to RDNA3_5 and to K = 512 (mod 1024): the blanket RDNA3 arm lost on gfx1100,
+        // and on gfx1151 it is a win only for that K residue (Glimmer K=6656/19968, Flash-Next
+        // K=2560) while Qwen4 K=2048/4096 and Glimmer K=4096 lose.  Same predicate gates the
+        // BF16 compute type in mm.cu.
+        if (GGML_CUDA_CC_IS_RDNA3_5(cc) && n_experts == 0 && ggml_cuda_rdna4_kquant_cublas() &&
+                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) &&
+                ggml_cuda_rdna3_5_kquant_cublas_shape(ne0, ne11)) {
+            return false;
+        }
         if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
             // High expert counts are almost always better on MMQ due to
             //     the synchronization overhead in the cuBLAS/hipBLAS path:
@@ -1292,8 +1306,8 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
         // that arm and fall through to plain MMQ (the RDNA W=9..16 WMMA window, issue #592)
         (has_ids || (!ggml_cuda_should_use_mmq_few(src0, node->src[1], nullptr, node, cc) &&
                      !ggml_cuda_should_use_mmq_few(src0_next, next->src[1], nullptr, next, cc))) &&
-        ggml_cuda_should_use_mmq(src0->type, cc, mmq_cols, n_experts) &&
-        ggml_cuda_should_use_mmq(src0_next->type, cc, mmq_cols, n_experts) &&
+        ggml_cuda_should_use_mmq(src0->type, cc, mmq_cols, n_experts, src0->ne[0], src0->ne[1]) &&
+        ggml_cuda_should_use_mmq(src0_next->type, cc, mmq_cols, n_experts, src0_next->ne[0], src0_next->ne[1]) &&
         mmq_get_q8_1_ds_layout(src0->type, cc) == mmq_get_q8_1_ds_layout(src0_next->type, cc);
     const int64_t ncols_dst = has_ids ? node->ne[2] : node->ne[1];
     static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
@@ -1406,7 +1420,7 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
         ggml_are_same_shape(gate, up) && ggml_are_same_shape(gate, node) && gate->nb[0] == sizeof(float) && up->nb[0] == sizeof(float) &&
         gate->ne[3] == 1 && (has_ids ? gate->ne[1] == ids->ne[0] && gate->ne[2] == ids->ne[1] : gate->ne[2] == 1);
     const bool use_mmq = shape_ok && !bad_padding_clear && GGML_CUDA_CC_IS_RDNA3_5(cc) &&
-        ggml_cuda_should_use_mmq(weights->type, cc, mmq_cols, n_experts);
+        ggml_cuda_should_use_mmq(weights->type, cc, mmq_cols, n_experts, weights->ne[0], weights->ne[1]);
 
     if (use_mmq && ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, next->op }, { i + 1 })) {
         if (!has_ids) {

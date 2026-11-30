@@ -428,6 +428,8 @@ extern "C" {
     // `nullptr` means "I cannot name it right now -- order me with events instead", and it is NEVER an error:
     // a backend that is capturing a HIP graph must refuse, because a launch from another library would be
     // captured into that graph.  A caller must therefore keep its event path for this answer.
+    typedef void * (*ggml_backend_comm_rank_stream_t)(ggml_backend_t backend);
+
     // Builds the communicator for the case where each rank is a separate process, so a process
     // owns one backend of the communicator rather than all of them.
     //
@@ -441,6 +443,11 @@ extern "C" {
 
     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
+    // Sequence parallelism (token split), one tensor per backend, element offsets per backend:
+    //   reduce_scatter: src[i] = backend i's partial sum (whole tensor), dst[i] = its slice of the sum
+    //                   (elements [offsets[i], offsets[i] + nelements(dst[i]))).
+    //   all_gather    : src[i] = backend i's slice, dst[i] = the whole tensor, slice r lands at offsets[r].
+    // false = not available on this communicator (the meta backend then uses its generic path).
     typedef bool   (*ggml_backend_comm_reduce_scatter_tensor_t)(void * comm_ctx, struct ggml_tensor ** src,
                                                                 struct ggml_tensor ** dst, const int64_t * offsets);
     typedef bool   (*ggml_backend_comm_all_gather_tensor_t)(void * comm_ctx, struct ggml_tensor ** src,
