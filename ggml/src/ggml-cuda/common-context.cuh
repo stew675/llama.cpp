@@ -522,6 +522,31 @@ struct ggml_backend_cuda_context {
         uint64_t            fb_capture = 0;       // the buffer does not exist and this is a graph capture
         uint64_t            fb_nomem   = 0;       // the 64 KiB buffer could not be allocated
     } fattn_kq;
+    // The same for the derived mask (ggml_cuda_fattn_kq_derived_reuse): one slot per mask of the graph (e.g. full and sliding window).
+    struct fattn_kq_derived_state {
+        static constexpr int    n_slots    = 4;
+        static constexpr size_t slot_words = 1024;   // 32768 groups of 256 KV cells
+        struct {
+            uint64_t     eval      = 0;              // the evaluation (fattn_kq.n_eval) the slot was last built in
+            const void * data[3]   = {};             // cell_pos, tok_lo, tok_hi
+            int64_t      n_kv      = 0;
+            int64_t      n_tps     = 0;
+            int          n_streams = 0;              // Q stream count (bitmap grid y)
+            int          n_d_streams = 0;            // derived descriptor stream count (cell_pos ne[1])
+            cudaStream_t stream    = nullptr;
+        } slots[n_slots];
+        uint32_t * buf   = nullptr;                  // allocated on first use, never while a graph is captured
+        bool       nomem = false;
+        uint64_t   calls     = 0;                    // census (GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1)
+        uint64_t   built     = 0;
+        uint64_t   reused    = 0;
+        uint64_t   fb_off    = 0;                    // kill switch off
+        uint64_t   fb_noeval = 0;                    // no graph evaluation started on this context yet
+        uint64_t   fb_size   = 0;                    // the bitmap is larger than one slot
+        uint64_t   fb_capture = 0;                   // the buffer does not exist and this is a graph capture
+        uint64_t   fb_nomem  = 0;                    // the 16 KiB buffer could not be allocated
+        uint64_t   fb_full   = 0;                    // all slots hold other masks of this evaluation
+    } fattn_kq_derived;
     // MoE down + weighted reduction fold (ggml_cuda_mwr_fold_mark): armed at the down MUL_MAT_ID for its mmvq launch, which
     // then also writes the reduction; the reduction fusion at (mwr_done_graph, mwr_done_idx) launches nothing.
     const ggml_tensor * mwr_fold_experts = nullptr;
@@ -1471,6 +1496,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
                                    const ggml_tensor * ffn_up_bias = nullptr,
 template<typename T>
 struct ggml_cuda_wide_scratch {
+    ggml_cuda_pool_alloc<T> pool;
     T *    ptr    = nullptr;
     int    device = -1;
     bool   slab   = false;

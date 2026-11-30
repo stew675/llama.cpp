@@ -177,7 +177,10 @@ static __global__ void mul_mat_vec_f(
     }
 
     if (channel_x >= 0) {
-        if constexpr (std::is_same_v<T, float>) {
+        if constexpr (!has_fusion && std::is_same_v<T_y, float> && (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)) {
+            // the plain dot, shared with the router + topk-moe fold (mmvf.cuh)
+            ggml_cuda_mmvf_dot<T, ncols_dst, block_size>(x, y, ncols2, stride_col_y2, tid, sumf);
+        } else if constexpr (std::is_same_v<T, float>) {
             const float2 * y2 = (const float2 *) y;
             const float2 * x2 = (const float2 *) x;
             [[maybe_unused]] const float2 * gate_x2 = nullptr;
@@ -387,8 +390,12 @@ static __global__ void mul_mat_vec_f(
     // no fusion, several warps: the reduction shared with the router + topk-moe fold (mmvf.cuh); multi-token, one
     // cross-warp exchange for all columns instead of two barriers per column. Per column the arithmetic is unchanged:
     // the warp butterfly, then warp 0 butterflies the per-warp sums (0 past nwarps).
+    constexpr bool batched_reduce = !has_fusion && block_size > warp_size;
+    if constexpr (batched_reduce) {
+        ggml_cuda_mmvf_reduce<ncols_dst, block_size>(sumf, buf_iw, tid);
+    }
 #pragma unroll
-    for (int j = 0; j < ncols_dst; ++j) {
+    for (int j = 0; j < (batched_reduce ? 0 : ncols_dst); ++j) {
         sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
 
         if constexpr (has_fusion) {
@@ -1638,6 +1645,7 @@ int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggm
             ggml_cuda_op_mul_mat_use_fwht(alpha_w) || ggml_cuda_op_mul_mat_use_fwht(beta_w) ||
             // D105/T-33: the beta arm reads src1 as scalar floats
             y->type != GGML_TYPE_F32 ||
+            !ggml_cuda_should_use_mmvf(wa, y->type, cc, warp_size, y->ne[1], /*mul_mat_id =*/ false) ||
             !ggml_cuda_should_use_mmvf(wb, y->type, cc, warp_size, y->ne[1], /*mul_mat_id =*/ false)) {
         return 0;
     }

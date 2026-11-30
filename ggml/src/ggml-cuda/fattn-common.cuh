@@ -55,6 +55,13 @@ static inline bool ggml_cuda_fattn_kq_block_skip_enabled() {
 uint32_t * ggml_cuda_fattn_kq_blocks_reuse(ggml_backend_cuda_context & ctx, const ggml_tensor * mask, const int64_t key[8],
                                            size_t n_words, cudaStream_t stream, bool & built);
 
+// The derived mask's bitmap (flash_attn_kq_derived_blocks) depends only on the three compact tensors, which all attention layers
+// with the same mask share: the first layer of a graph evaluation builds it, the others read it.  Same words, so bit-identical.
+// Returns the buffer (built: the caller must build it) or nullptr: build into the pool.  GGML_CUDA_FA_KQ_DERIVED_REUSE=0: off.
+uint32_t * ggml_cuda_fattn_kq_derived_reuse(ggml_backend_cuda_context & ctx, const ggml_tensor * cell_pos, const ggml_tensor * tok_lo,
+                                            const ggml_tensor * tok_hi, size_t n_words, int n_streams, int n_d_streams,
+                                            cudaStream_t stream, bool & built);
+
 // Fully-masked KV-group skip in the decode/verify band (GGML_CUDA_FA_BAND_SKIP=0: off).  With a
 // unified KV cache a sequence's attention covers every cell up to its last one, including the other
 // slots' cells, which are -INF for this sequence; the band (n_q <= 8) used to read all of them on
@@ -2068,16 +2075,25 @@ void launch_fattn(
         // device tensors (the scheduler copies the host graph inputs), so they must not be
         // dereferenced on the host (issue #53).  One bitmap word run per Q stream: a multi-stream
         // derived mask feeds a per-stream descriptor, so each stream gets its own group bitmap.
-        kq_blocks.alloc((int64_t) n_streams * n_words);
-        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
-            dim3(n_blocks, n_streams, 1), dim3(FATTN_KQ_BLOCK_THREADS, 1, 1), 0, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_kq_derived_blocks, launch_params,
-            (const int *) cell_pos->data,
-            (const int *) tok_lo->data, (const int *) tok_hi->data, (int) Q->ne[1],
-            kq_blocks.ptr, (int) n_kv, n_groups, n_words, n_d_streams);
-        CUDA_CHECK(cudaGetLastError());
+        const size_t kq_words = (size_t) n_streams * (size_t) n_words;
+        bool built = true;
+        uint32_t * blocks = ggml_cuda_fattn_kq_derived_reuse(ctx, cell_pos, tok_lo, tok_hi, kq_words,
+                n_streams, n_d_streams, main_stream, built);
+        if (blocks == nullptr) {
+            kq_blocks.alloc((int64_t) kq_words);
+            blocks = kq_blocks.ptr;
+        }
+        if (built) {
+            ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+                dim3(n_blocks, n_streams, 1), dim3(FATTN_KQ_BLOCK_THREADS, 1, 1), 0, main_stream);
+            ggml_cuda_kernel_launch(flash_attn_kq_derived_blocks, launch_params,
+                (const int *) cell_pos->data,
+                (const int *) tok_lo->data, (const int *) tok_hi->data, (int) Q->ne[1],
+                blocks, (int) n_kv, n_groups, n_words, n_d_streams);
+            CUDA_CHECK(cudaGetLastError());
+        }
 
-        kq_blocks_arg = kq_blocks.ptr;
+        kq_blocks_arg = blocks;
     } else if (kq_block_skip_packed) {
         // The packed bitmap classifies the mask's own columns, which are the compacted cells of the
         // kv_rows form when it is in use (the kernel's iter_k follows the same count): `K->ne[1]` is

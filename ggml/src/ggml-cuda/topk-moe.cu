@@ -565,3 +565,10 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+    if (dev.warp_size != 32 || ggml_cuda_mmb_supported_mm(x, y, router) ||
+            !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+        return false;
+    }
+    // the BF16 router, 512 experts and 2..4 token columns: RDNA4, and the 2..4 token columns of an F32 router with up to
+    // 256 experts on RDNA3_0 (every other arch keeps the F32 1-token fold)
+    // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3_0 keeps the 1-token fold only

@@ -17,5 +17,18 @@
 
 #include "common.cuh"
 
+int       ggml_cuda_fattn_kv_native_type(const ggml_tensor * t);
+int       ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, const ggml_tensor * V);
 bool      ggml_cuda_fattn_type_pair_compiled(const ggml_type type);
+ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const ggml_tensor * V, const int cc);
+ggml_type ggml_cuda_fattn_tile_type_op(const ggml_tensor * K, const ggml_tensor * V, const int cc, const bool indexed_bias);
+// Optional block 0101 (mixed K/V): the tile instantiation's V type, which differs from its K type only for a
+// mixed pair the build has a dedicated instance for.  Declared here because fattn-tile.cu, which selects the
+// instance, is not this TU.
+bool      ggml_cuda_fattn_tile_kv_mixed_ok(const ggml_tensor * K, const ggml_tensor * V);
+ggml_type ggml_cuda_fattn_tile_type_V(const ggml_tensor * K, const ggml_tensor * V, const int cc);
 bool      ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k, ggml_type type_v);
+int       ggml_cuda_fattn_band_wmma_ncols1(const ggml_tensor * dst);
+int       ggml_cuda_fattn_band_wmma_split(const ggml_tensor * dst, const int tiles, const int nwarps);
+bool      ggml_cuda_fattn_band_fetch_ahead_enabled();
+bool      ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst);
