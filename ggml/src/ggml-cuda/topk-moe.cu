@@ -42,6 +42,7 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
         const float sum     = warp_reduce_sum(vals[0]);
         const float inv_sum = 1.0f / sum;
 
+        if (active) {
             vals[0] *= inv_sum;
         }
         return;

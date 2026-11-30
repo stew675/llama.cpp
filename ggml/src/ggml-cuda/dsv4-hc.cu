@@ -3,6 +3,7 @@
 #include "common-rdna-host.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+}
 
 
 static constexpr int DSV4_HC = 4;
@@ -103,6 +104,12 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
+template <typename T>
+    if constexpr (std::is_same_v<T, float>) {
+        return GGML_CUDA_NT_LOAD(p);
+    } else {
+    }
+template <typename T>
 // affine: weights = w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out, the fused MUL -> ADD -> SIGMOID -> SCALE chain
 template <bool gated, bool affine, typename T>
 static __global__ void dsv4_hc_pre(
