@@ -79,16 +79,17 @@ static bool ggml_backend_cuda_stage_from_cache(ggml_backend_cuda_context * cuda_
     if (!moe_cache_enabled()) {
         return false;
     }
-    static cudaEvent_t order_ev[GGML_CUDA_MAX_DEVICES] = {};
+    cudaEvent_t & order_ev = cuda_ctx->moe_stage_order_ev;
     const int dev = cuda_ctx->device;
-    if (order_ev[dev] == nullptr && cudaEventCreateWithFlags(&order_ev[dev], cudaEventDisableTiming) != cudaSuccess) {
+    if (order_ev == nullptr && cudaEventCreateWithFlags(&order_ev, cudaEventDisableTiming) != cudaSuccess) {
         (void) cudaGetLastError();
-        order_ev[dev] = nullptr;
+        order_ev = nullptr;
         return false;
     }
     cudaStream_t s = cuda_ctx->copy_stream();
     if (!moe_cache_stage_table(dev, src, offset, width, stride_src, n_copies, dst,
-                               cuda_ctx->stream(), s, order_ev[dev])) {
+                               cuda_ctx->stream(), s, order_ev,
+                               &cuda_ctx->moe_stage_order_seq, &cuda_ctx->moe_stage_order_valid)) {
         return false;
     }
     if (tail_zero > 0) {

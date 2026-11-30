@@ -3,6 +3,7 @@
 //
 // (patch-restructure T5 moved it VERBATIM out of `src/llama-model-loader.cpp`, which keeps upstream's loader
 // plus the seam lines that call in here; T7 split it into one TU per block -- the UMA GTT store (block 15) went
+// to `llama-expert-gtt.cpp`, because a block's patch may carry only its own code.)
 //
 // These are `llama_model_loader` members, so the move costs no interface; the helpers they need came along, and
 // `host_experts_available_bytes` is also declared in `llama-model-loader.h` because `load_all_data`'s seam
@@ -95,6 +96,96 @@ ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev
 // in-place cold read.  Per-expert residency inside a table remains the pool's job (the fallback below).
 // ---------------------------------------------------------------------------------------------
 
+// wip/host-expert-coverage step 1: MemAvailable is HOST-WIDE, so inside a memory cgroup (a container, a
+// systemd scope) it reports RAM this process may never use.  The pool side already had a version of this
+// check (`pool_available_ram_bytes` in ggml-cuda/moe-expert-cache.cu); the loader's own figure hosts the
+// placement plan and the GTT store plan and needed the same treatment.  Read the process's OWN cgroup v2
+// path from /proc/self/cgroup and walk up while a level is unlimited (`memory.max` = "max"), taking the
+// smallest numeric (memory.max - memory.current) headroom on the way.  A cgroup v1 shape (no `0::` line)
+// falls back to today's MemAvailable figure, and so does a box with no cgroup limit at all.
+#if defined(__linux__)
+static size_t host_experts_cgroup_headroom_bytes() {
+    char rel[512] = "";
+    FILE * cg = fopen("/proc/self/cgroup", "r");
+    if (cg != nullptr) {
+        char line[512];
+        while (fgets(line, sizeof(line), cg) != nullptr) {
+            if (strncmp(line, "0::", 3) == 0) {              // cgroup v2: "0::<path>"
+                char * nl = strchr(line, '\n');
+                if (nl != nullptr) {
+                    *nl = '\0';
+                }
+                snprintf(rel, sizeof(rel), "%s", line + 3);
+                break;
+            }
+        }
+        fclose(cg);
+    }
+    // No v2 entry (cgroup v1, or /proc/self/cgroup unavailable): the root has no v2 memory.max to read,
+    // and the caller keeps MemAvailable.
+    if (rel[0] == '\0' || rel[0] != '/') {
+        return 0;
+    }
+    char dir[768];
+    if (strcmp(rel, "/") == 0) {
+        snprintf(dir, sizeof(dir), "/sys/fs/cgroup");
+    } else {
+        snprintf(dir, sizeof(dir), "/sys/fs/cgroup%s", rel);
+    }
+    const char * root = "/sys/fs/cgroup";
+    size_t best = 0;
+    for (;;) {
+        char fmax[900], fcur[900];
+        snprintf(fmax, sizeof(fmax), "%s/memory.max", dir);
+        snprintf(fcur, sizeof(fcur), "%s/memory.current", dir);
+        char line[128];
+        long long lim = -1, cur = -1;
+        FILE * g = fopen(fmax, "r");
+        if (g != nullptr) {
+            if (fgets(line, sizeof(line), g) != nullptr && strncmp(line, "max", 3) != 0) {
+                char * end = nullptr;
+                const long long v = strtoll(line, &end, 10);
+                if (end != line && v >= 0) {
+                    lim = v;
+                }
+            }
+            fclose(g);
+        }
+        if (lim >= 0) {
+            g = fopen(fcur, "r");
+            if (g != nullptr) {
+                if (fgets(line, sizeof(line), g) != nullptr) {
+                    char * end = nullptr;
+                    const long long v = strtoll(line, &end, 10);
+                    if (end != line && v >= 0) {
+                        cur = v;
+                    }
+                }
+                fclose(g);
+            }
+            if (cur >= 0 && lim > cur) {
+                const size_t room = (size_t) (lim - cur);
+                if (best == 0 || room < best) {
+                    best = room;
+                }
+            }
+        }
+        if (strcmp(dir, root) == 0) {
+            break;
+        }
+        char * slash = strrchr(dir, '/');
+        if (slash == nullptr || slash <= dir) {
+            break;
+        }
+        *slash = '\0';
+        if (strlen(dir) < strlen(root)) {
+            break;
+        }
+    }
+    return best;
+}
+#endif
+
 // MemAvailable, not MemFree: the pinned tier is allowed to sit on reclaimable page cache, and the kernel
 // hands page cache over on demand.  Falls back to the CPU device's free memory on a platform without
 // /proc/meminfo.  Returns 0 when nothing can be measured (the caller then refuses to guess).
@@ -121,6 +212,14 @@ size_t host_experts_available_bytes() {
             ggml_backend_dev_memory(cpu, &out, &total);
         }
     }
+#if defined(__linux__)
+    // A memory cgroup's limit is the contract the process runs under: pinned bytes cannot be reclaimed,
+    // so available = min(MemAvailable, memory.max - memory.current).  No cgroup limit -> unchanged.
+    const size_t cg_room = host_experts_cgroup_headroom_bytes();
+    if (cg_room > 0 && (out == 0 || cg_room < out)) {
+        out = cg_room;
+    }
+#endif
     return out;
 }
 
@@ -320,6 +419,34 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
     }
     const size_t auto_cap = avail > 0 ? avail * (size_t) frac / 100 : 0;
     size_t cap = 0;
+    // wip/host-expert-coverage step 4: the parse-time guard in common/arg.cpp cannot know the host expert
+    // set's size (the loader owns the GGUF index).  Make the budget explanation the operator needs visible
+    // here, at WARN, for every explicit `-lme N`: the set size, the coverage that N buys, and the smaller N
+    // that would cover the whole set.  `avail` now includes the cgroup limit.
+    auto report_explicit_budget = [&](size_t budget) {
+        if (host_experts_limit_gib <= 0) {
+            return;
+        }
+        const size_t gib = 1024ull * 1024ull * 1024ull;
+        const long long set_gib_up = (long long) ((total + gib - 1) / gib);
+        const size_t covered = budget < total ? budget : total;
+        const double cov_pct = total > 0 ? 100.0 * (double) covered / (double) total : 0.0;
+        const double avail_mib = (double) avail / (1024.0 * 1024.0);
+        const double avail_gib = (double) avail / (double) gib;
+        char msg[640];
+        snprintf(msg, sizeof(msg),
+                 "-lme %lld (%.1f GiB) against a host expert set of %.1f MiB (%.2f GiB): would cover %.1f %% of "
+                 "the set%s; -lme %lld (%.1f GiB) would cover the whole set (a MIRROR).  Available memory: "
+                 "%.1f MiB (%.1f GiB)%s.",
+                 (long long) host_experts_limit_gib, (double) budget / (double) gib,
+                 (double) total / (1024.0 * 1024.0), (double) total / (double) gib,
+                 cov_pct, budget >= total ? " (the whole set)" : "",
+                 set_gib_up, (double) set_gib_up,
+                 avail_mib, avail_gib,
+                 avail > 0 && budget >= avail ? " -- NOT less than the available memory; the pin is still "
+                                                 "honoured in full, but an allocation may be refused" : "");
+        LLAMA_LOG_WARN("%s: host expert budget: %s\n", __func__, msg);
+    };
     // `-lme N` with N below the host expert set spends the budget PER EXPERT (the pool), not per tensor: a
     // whole-tensor pinned master is the wrong shape for a partial budget, because MoE routing is spread across
     // every layer, so no single tensor is hot (measured: 8 064 MiB of pinned whole tensors = 505 prefill / 50
@@ -360,6 +487,7 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
                             : (total <= auto_cap ? total
                                                  : (auto_cap > 0 ? auto_cap : total));
         host_experts_cap_bytes = budget;
+        report_explicit_budget(budget);
         if (host_expert_master_mapped()) {
             host_experts_pool_holes = true;
             for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
@@ -397,7 +525,8 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
                      put(budget), put(total), how, not_applied);
         } else {
             snprintf(policy, sizeof(policy),
-                     "auto -> a pinned per-EXPERT pool of %.1f MiB of %.1f MiB: %s%s", put(budget), put(total), how,
+                     "auto -> a pinned per-EXPERT pool of %.1f MiB of %.1f MiB (available %.1f MiB = %.1f GiB): "
+                     "%s%s", put(budget), put(total), put(avail), (double) avail / (1024.0 * 1024.0 * 1024.0), how,
                      not_applied);
         }
         host_experts_policy = policy;
@@ -430,6 +559,9 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
                  put(total), frac, put(auto_cap));
     }
     host_experts_policy = policy;
+    if (cap > 0) {
+        report_explicit_budget(cap);
+    }
 
     if (cap == 0) {
         // The not-fitting band: today's pool-backed master (pageable), which is the mode the pool exists for.

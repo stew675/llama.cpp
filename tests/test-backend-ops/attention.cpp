@@ -685,6 +685,95 @@ struct test_flash_attn_ext_mask_shared : public test_flash_attn_ext {
     }
 };
 
+// FA long-KV prefill (r701): fullmask control (packed all-zero mask, or derived all-visible).
+// A mask-less op is not supported by the AMD MMA dispatch for head 512, so the control needs a real
+// mask tensor/derived inputs; this subclasses the generic case so the model layout stays the same.
+struct test_flash_attn_ext_full : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",fullmask=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        if (m != nullptr) {
+            std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(0.0f));
+            ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+        }
+        ggml_tensor * cp = ggml_get_tensor(ctx, "cell_pos");
+        if (cp != nullptr) {
+            std::vector<int32_t> data((size_t) cp->ne[0]);
+            for (int64_t j = 0; j < cp->ne[0]; ++j) {
+                data[j] = (int32_t) j;
+            }
+            ggml_backend_tensor_set(cp, data.data(), 0, data.size()*sizeof(int32_t));
+        }
+        for (const char * name : {"tok_lo", "tok_hi"}) {
+            ggml_tensor * t = ggml_get_tensor(ctx, name);
+            if (t == nullptr) {
+                continue;
+            }
+            const bool is_lo = strcmp(name, "tok_lo") == 0;
+            std::vector<int32_t> data((size_t) t->ne[0], is_lo ? 0 : (int32_t) (kv - 1));
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+        }
+    }
+};
+
+// FA long-KV prefill (r701): model-shaped causal mask (a prefill of nb new tokens at the end of a
+// kv-length cache: query q sees keys 0..kv-nb+q; or a decode of nb queries that see the whole cache).
+// Works for both the packed-mask and the derived-mask forms, so the op-level shape matches the model's
+// global-layer attention instead of the random/infinite-block mask the generic cases build.
+struct test_flash_attn_ext_causal : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",causal=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        const int64_t base = kv - nb;
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        if (m != nullptr) {
+            std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
+            for (int64_t b = 0; b < m->ne[3]; ++b) {
+                for (int64_t h = 0; h < m->ne[2]; ++h) {
+                    for (int64_t q = 0; q < m->ne[1]; ++q) {
+                        const int64_t last = std::min<int64_t>(m->ne[0] - 1, base + q);
+                        for (int64_t k = 0; k <= last; ++k) {
+                            data[((b*m->ne[2] + h)*m->ne[1] + q)*m->ne[0] + k] = ggml_fp32_to_fp16(0.0f);
+                        }
+                    }
+                }
+            }
+            ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+        }
+        ggml_tensor * cp = ggml_get_tensor(ctx, "cell_pos");
+        if (cp != nullptr) {
+            std::vector<int32_t> data((size_t) cp->ne[0]);
+            for (int64_t j = 0; j < cp->ne[0]; ++j) {
+                data[j] = (int32_t) j;
+            }
+            ggml_backend_tensor_set(cp, data.data(), 0, data.size()*sizeof(int32_t));
+        }
+        for (const char * name : {"tok_lo", "tok_hi"}) {
+            ggml_tensor * t = ggml_get_tensor(ctx, name);
+            if (t == nullptr) {
+                continue;
+            }
+            const bool is_lo = strcmp(name, "tok_lo") == 0;
+            std::vector<int32_t> data((size_t) t->ne[0]);
+            for (int64_t q = 0; q < t->ne[0]; ++q) {
+                data[q] = is_lo ? 0 : (int32_t) std::min<int64_t>(kv - 1, base + q);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+        }
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -838,9 +927,9 @@ struct test_flash_attn_qsa : public test_case {
         // the same layouts the model builds (see fattn-qsa.cuh):
         // when qsa3 is enabled, build the natural contiguous KV cache [D, n_head_kv, n_kv, 1]
         // and derive the permuted [D, n_kv, n_head_kv, 1] view for src[1]/src[2] exactly like
-        // qwen4exp.cpp does.  F16, BF16 and Q8_0 attach the natural view directly to
-        // ggml_flash_attn_qsa_set_packed (and Q4_0 / Q5_1 for V when K is Q8_0) so the fused
-        // qsa3_pack_*_{f16,bf16,q8_0,q4_0,q5_1}_kernel paths are exercised without graph casts.
+        // qwen4exp.cpp does.  F16, BF16, Q8_0 and Q4_0 attach the K natural view directly to
+        // ggml_flash_attn_qsa_set_packed, and F16, BF16, Q8_0, Q4_0, Q5_1 attach V directly, so
+        // the fused qsa3_pack_*_{f16,bf16,q8_0,q4_0,q5_1}_kernel paths run without graph casts.
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk_padded, n_tps, nh,    1);
         ggml_set_name(q, "q");
 
@@ -877,10 +966,11 @@ struct test_flash_attn_qsa : public test_case {
 
         if (qsa3) {
             const bool direct_pack_k =
-                type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16 || type_K == GGML_TYPE_Q8_0;
+                type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16 || type_K == GGML_TYPE_Q8_0 ||
+                type_K == GGML_TYPE_Q4_0;
             const bool direct_pack_v =
                 type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16 || type_V == GGML_TYPE_Q8_0 ||
-                (type_K == GGML_TYPE_Q8_0 && (type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q5_1));
+                type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q5_1;
             ggml_tensor * pk = direct_pack_k
                 ? k_nat : ggml_cast(ctx, ggml_cast(ctx, k_nat, GGML_TYPE_F32), GGML_TYPE_F16);
             ggml_tensor * pv = direct_pack_v
@@ -1830,7 +1920,6 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
-        for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
     for (int hsk : { 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 112, 128, 192, 256, 512 }) {
             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;
@@ -1930,9 +2019,51 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
-    // RDNA3_0 dedicated head-128 GQA-16 q8_0 / iq4_nl prefill path (Q >= 192): a packed mask with finite
-    // biases and a fully-masked interior run, and the derived mask form with a hole.
+    // RDNA3_0 dedicated head-128 GQA-16 q8_0 / iq4_nl attention: the split-key path serves decode/verify and
+    // short-read batches up to 48 tokens (P3_MAXQ_DEC), and prefill takes Q >= 192.  Prefill: a packed mask with
+    // finite biases and a fully-masked interior run, and the derived mask form with a hole.
+    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
+        for (int64_t kv : {512, 2048}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, true, false, 0, 0, GGML_PREC_F32,
+                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, 1, false, false, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, false, false, 0, 0, GGML_PREC_F32,
+                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, true, false));
+        }
+        // Prefill dispatch widths beyond the 256-token case (rest code 1): the 8/16/24-token rest blocks
+        // (192/320/448) and one whole 24-token round (576), packed and derived masks.
+        for (int64_t nb : {192, 320, 448, 576}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32,
+                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, 1, false, false, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 512, nb, false, false, 0, 0, GGML_PREC_F32,
+                                type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, true, false));
+        }
+        // Wide decode/verify band (Q = 5..8): the 8-token blocks the gfx1100 kernel takes for draft steps,
+        // partial blocks (5..7 live waves) included, packed (finite bias + hole) and derived.
+        for (int nb : {5, 6, 7, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, true, false, 0, 0, GGML_PREC_F32,
+                                type_KV, type_KV, {0, 2, 1, 3}, true, false, 0, 0, 1, false, false, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, false, false, 0, 0, GGML_PREC_F32,
+                                type_KV, type_KV, {0, 2, 1, 3}, true, false, 0, 0, 1, false, true, false, false));
+        }
+        // Short-read band (Q = 9..48): widths just past the 8-token decode/verify band, a non-multiple of
+        // the kernel's 4-token block and the 48-token ceiling, packed (finite bias + hole) and derived.
+        for (int nb : {9, 16, 32, 48}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, true, false, 0, 0, GGML_PREC_F32,
+                                type_KV, type_KV, {0, 2, 1, 3}, true, false, 0, 0, 1, false, false, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 2048, nb, false, false, 0, 0, GGML_PREC_F32,
+                                type_KV, type_KV, {0, 2, 1, 3}, true, false, 0, 0, 1, false, true, false, false));
+        }
+        // Multi-stream decode/verify on the same path (stream offsets in Q/K/V/dst), including a short-read width.
+        for (int nb : {8, 16}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 512, nb, true, false, 0, 0, GGML_PREC_F32,
+                                type_KV, type_KV));
+        }
+    }
+    // iq4_nl decode/verify widths, packed and derived mask, in the memory layout of the KV cache.
     for (int nb : {1, 4, 8}) {
+        for (bool derived : {false, true}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32,
+                                GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, {0, 2, 1, 3}, true, false, 0, 0, 1, false, derived));
         }
     }
 
@@ -1996,6 +2127,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // qwen35 full-attention shape (head 256, GQA 6, quantized K/V) across the decode/verify band
+    // (n_q = 1..8): the RDNA4 band-WMMA path folds the whole GQA group into ncols2 = 8 and splits
+    // the KV round-robin, so every width/type must match the CPU reference (GREEDY-PURITY).
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL}) {
         for (int kv : { 512, 1024, 4096, 16384 }) {
             for (int nb : { 1, 2, 3, 4, 5, 8 }) {
@@ -2017,6 +2151,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             }
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 77, true, false, 0, 0, GGML_PREC_F32,
                                                             GGML_TYPE_Q8_0, type_V, {0, 2, 1, 3}));
+        }
+    }
+
+    // FA long-KV prefill (r701): Gemma4 global-layer head-512 / GQA-8 / 2 KV heads / 16 Q heads
+    // prefill correctness over q8_0 KV: model-shaped causal packed and derived masks, partial query
+    // blocks, and a KV longer than one dedicated-preflight part (6144 keys).
+    for (int kv : { 8192, 16384 }) {
+        for (int nb : { 32, 77, 512 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                                                                     GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                                                                     GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true));
         }
     }
 
@@ -2648,6 +2794,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_Q8_0, true));  // native Q8_0 pack (TODO #458)
     test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 192, 256, GGML_TYPE_Q8_0, true));  // non-128-multiple width Q8_0
     test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_Q8_0, false)); // same shape, VEC control
+    // symmetric Q4_0 and mixed K/V without graph casts (issue #693 fused Q4_0 key pack)
+    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_Q4_0, true));
+    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_Q4_0, true));
+    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 192, 256, GGML_TYPE_Q4_0, true));
+    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_Q4_0, false)); // same shape, VEC control
+    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_Q4_0, true, GGML_TYPE_Q5_1));
+    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_Q4_0, true, GGML_TYPE_F16));
 
     // Mixed K=Q8_0 with V=Q4_0 / Q5_1: covers both the VEC decode/verify path (fattn-qsa.cu)
     // and the fused packed-block WMMA path (qsa3_pack_values_{q4_0,q5_1}_kernel in fattn-qsa3.cu).
@@ -3018,6 +3171,33 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         const auto [hsk, hsv, nh, nr2, nb] = fa;
         test_cases.emplace_back(new test_flash_attn_ext(hsk, hsv, nh, {nr2, 1}, 16384, nb, true, false, 0, 0,
                                                         GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+
+    // FA long-KV prefill (r701): Gemma4-26B-A4B model-shaped op performance cases.
+    // Global layers: head 512, 2 KV heads, 16 Q heads (GQA 8), q8_0 KV, causal packed and derived
+    // masks, fullmask control, prefill widths 512/2048 and decode widths 1/4.
+    for (int64_t kv : {16384, 65536}) {
+        for (int64_t nb : {512, 2048}) {
+            test_cases.emplace_back(new test_flash_attn_ext_full(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0,
+                                                                 GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false)); // fullmask control (packed all-zero)
+            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0,
+                                                                   GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false)); // packed causal
+            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0,
+                                                                   GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true)); // derived causal
+        }
+        for (int64_t nb : {1, 4}) {
+            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0,
+                                                                   GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false)); // decode packed causal
+            test_cases.emplace_back(new test_flash_attn_ext_causal(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0,
+                                                                   GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true)); // decode derived
+        }
+    }
+    // SWA layers: head 256, 8 KV heads, 16 Q heads (GQA 2), q8_0 KV, nb 512 at the window and a long cache.
+    for (int64_t kv : {1024, 16384}) {
+        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 256, 8, {2, 1}, kv, 512, true, false, 0, 0,
+                                                               GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false)); // packed causal
+        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 256, 8, {2, 1}, kv, 512, true, false, 0, 0,
+                                                               GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true)); // derived causal
     }
 
     // Band-WMMA A/B: qwen35 (head 256, GQA 6, 4 KV heads) decode/verify widths across KV types.

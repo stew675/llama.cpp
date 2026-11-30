@@ -2,14 +2,17 @@
 // wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 
 #include "moe-expert-cache.h"
+#include "moe-event-lifetime.h"
 #include "moe-cpu-pool.h"
 #include "moe-expert-cache-plan.h"
 #include "moe-arena-fit-plan.h"
 #include "moe-split-prefill-plan.h"
 #include "moe-host-pool-overflow-plan.h"
+#include "moe-wddm-remap-plan.h"
 #include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
 #include "gtt-expert-store.cuh"
 #include "ggml-cuda-vmm.h"
+#include "ggml-host-alloc.h"
 #include "moe-glu-fuse.h"
 
 #include "common.cuh"
@@ -28,6 +31,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <new>
 #include <stdint.h>
 #if !defined(_WIN32)
 #include <dirent.h>
@@ -66,6 +70,33 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+struct moe_cuda_event_ops {
+    static cudaEvent_t create() {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        return ev;
+    }
+    static void destroy(cudaEvent_t ev) {
+        if (ev != nullptr) {
+            (void) cudaEventDestroy(ev);
+        }
+    }
+    static bool record(cudaEvent_t ev, void * stream) {
+        return cudaEventRecord(ev, (cudaStream_t) stream) == cudaSuccess;
+    }
+    static bool query(cudaEvent_t ev) {
+        return cudaEventQuery(ev) == cudaSuccess;
+    }
+    static void sync(cudaEvent_t ev) {
+        (void) cudaEventSynchronize(ev);
+    }
+};
+
+using moe_cuda_event_t = moe_stream_event<cudaEvent_t, moe_cuda_event_ops>;
 
 // int64_t min/max without `std::min`/`std::max` (issue #217).  With HIP on Windows (clang + the MSVC STL)
 // clang's force-included `cuda_wrappers/algorithm` and the MSVC STL `<utility>` each define an inline
@@ -128,6 +159,9 @@ bool    ggml_hip_win_shared_mem_budget(int64_t * budget_mib, int64_t * avail_res
 // rather than the ROCm/TheRock runtime shipped beside the binary (issue #278, r233).
 bool    ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * system_dir_out, int * version_out);
 void    ggml_cuda_win32_flush_active_comm(int kind);
+bool    ggml_cuda_win32_flush_active_comm_ex(int kind, int caller_device, void * caller_stream);
+bool    ggml_cuda_win32_flush_active_comm_force(int kind);
+bool    ggml_cuda_win32_comm_epoch_skip_enabled();
 #endif
 
 namespace {
@@ -182,12 +216,13 @@ static bool moe_cache_type_remap_servable(ggml_type type) {
 // (see `expert_host_src`).  `busy` means a device copy is reading it, so it must not be rewritten until
 // `ev` signals.
 struct bounce_t {
-    char *      host    = nullptr;
-    cudaEvent_t ev      = nullptr;
-    bool        busy    = false;
-    bool        reading = false;   // host parallel decode read in flight (`ev` not yet recorded)
-    uint64_t    seq     = 0;       // acquisition order (the bounded ring waits on the oldest entry)
-    size_t      cap     = 0;       // shared per-device ring only: bytes at `host` (a per-table entry is `host_bytes`)
+    ggml_host_alloc_t alloc   = nullptr;
+    char *            host    = nullptr;
+    moe_cuda_event_t  ev;
+    bool              busy    = false;
+    bool              reading = false;   // host parallel decode read in flight (`ev` not yet recorded)
+    uint64_t          seq     = 0;       // acquisition order (the bounded ring waits on the oldest entry)
+    size_t            cap     = 0;       // shared per-device ring only: bytes at `host` (a per-table entry is `host_bytes`)
 };
 
 // The bounce ring a table draws from: its own entries, or -- `MOE_HOST_POOL_SHARED_BOUNCE`, bound by
@@ -351,24 +386,33 @@ struct table_t {
     int32_t *   cpu_ids_dev   = nullptr; // Phase 1 CPU-miss pool: raw expert ids delegated to CPU (-1 = GPU)
     int64_t     cpu_ids_cap   = 0;
     std::vector<int32_t> cpu_ids_host;
-    bool        cpu_ids_dirty = false;
+    bool        cpu_ids_dirty  = false;
+    bool        cpu_ids_has_l3 = false;
+    uint32_t    cpu_pool_hit_sample_ctr = 0u;
     std::vector<int32_t> hook_experts;  // the routing the hook last consumed (read-check only)
     // Sync-free decode device remap (GGML_MOE_DEVREMAP): expert -> slot map (slots + e = cold) on the device, its
     // pinned staging, and the previous call's routing written back by the remap kernel into mapped pinned memory.
     int         dr_device   = -1;
     int64_t     dr_cap      = 0;
     int32_t *   dr_map_dev  = nullptr;
+    ggml_host_alloc_t dr_map_alloc = nullptr;
+    ggml_host_alloc_t dr_lag_alloc = nullptr;
     int32_t *   dr_map_host = nullptr;
     int32_t *   dr_lag_host = nullptr;
     int32_t *   dr_lag_dev  = nullptr;
-    cudaEvent_t dr_map_ev   = nullptr;
-    cudaEvent_t dr_lag_ev   = nullptr;
+    moe_cuda_event_t dr_map_ev;
+    moe_cuda_event_t dr_lag_ev;
+    moe_cuda_event_t dr_remap_ev;
     int64_t     dr_lag_n    = 0;
     int64_t     dr_lag_nused = 0;   // n_used of the lagged call (its decay_call_locked step)
+    int64_t     dr_lag_ntok  = 0;   // n_tok of the lagged call (for pregate decode-band accounting)
     int32_t     dr_lag_seq  = 0;
-    bool        dr_lag_flag = false;
-    bool        dr_map_ok   = false;
-    bool        dr_failed   = false;
+    bool        dr_lag_flag      = false;
+    bool        dr_map_ok          = false;
+    bool        dr_map_submirror   = false;
+    bool        dr_map_reader_lost = false;
+    bool        dr_map_upload_lost = false;
+    bool        dr_failed          = false;
     // TODO #269: this table's cold source at sizing was a host pool that COVERS it (every expert has a
     // resident pool slot), so the remap's cold ids can be `slots + pool_slot`.  Decided once, at sizing:
     // it is a per-shape constant for a graph capture, and (see `pool_rerank_from_heat_locked`) a covering
@@ -376,7 +420,9 @@ struct table_t {
     bool        dr_pool_ok  = false;
     const void * dr_pool_ptr = nullptr;      // sub-mirror L2 pool pointer + generation reflected in dr_map_dev
     uint64_t     dr_pool_gen = 0;
+    const void * dr_last_ids    = nullptr;   // routing buffer and stream of the last take-over: a sibling joins a launch
     void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
+    void *       dr_map_stream  = nullptr;   // last stream that uploaded or launched a remap reading dr_map_dev
 
     // Prefill residency snapshot (PRS): a small device copy of
     // `expert_slot` (-1 = not resident) consumed ONLY by the prefill staging kernel.  It is rebuilt from
@@ -544,9 +590,6 @@ static constexpr size_t POOL_PLACE_ALIGN = 4096;
 // -> `kfd_process_evict_queues`/`restore`, which loses the MES proc-ctx state that keeps replayed graphs fast.
 // Rounding the allocation length up to a whole number of PMDs gives every pool VMA only complete huge pages.
 static constexpr size_t POOL_MMAP_ALIGN = (size_t) 2 * 1024 * 1024;
-static inline size_t pool_mmap_round(size_t bytes) {
-    return (bytes + POOL_MMAP_ALIGN - 1) & ~(POOL_MMAP_ALIGN - 1);
-}
 static constexpr int POOL_SINK_PARTIAL_MAX = 24;
 
 struct host_pool_t {
@@ -571,6 +614,7 @@ struct host_pool_t {
         uint32_t    wait_epoch_mask = 0; // devices that must pass moe_cache_pass_end() before state 3 -> 0
         uint64_t    evict_epoch[GGML_CUDA_MAX_DEVICES] = {};
     };
+    ggml_host_alloc_t alloc = nullptr;   // unified host-allocation scope backing the pool
     char *      base        = nullptr;   // cudaHostAlloc(portable|mapped), slots * host_bytes
     // rNNN: the ALLOCATION start.  `base` is shifted from it by `file_offs % POOL_PLACE_ALIGN` so the pool's
     // address is CONGRUENT to the GGUF tensor offset for every slot -- which is what lets a placement read go
@@ -618,7 +662,7 @@ struct host_pool_t {
     // several devices and every copy must drain before the slot is reused or retired.  Indexed
     // `slot * GGML_CUDA_MAX_DEVICES + device`, nullptr = never used; created lazily on the recording
     // device (a single event per slot + a cross-device record/sync fails with `invalid resource handle`).
-    std::vector<cudaEvent_t>             slot_ev;
+    std::vector<moe_cuda_event_t>        slot_ev;
     std::vector<int64_t>                 last;          // per expert, last use
     int64_t     clock       = 0;
     int64_t     hits        = 0;
@@ -647,13 +691,32 @@ struct host_pool_t {
     size_t      sink_host_pitch      = 0;
     uint64_t    sink_partial_seq     = 0;
     uint64_t    sink_demote_calls    = 0;
+    // v8 L3 -> L2 Compute-Overlap Async Promotion filter & token-bucket budget.
+    moe_cpu_v8_2bit_sketch    l3_sketch{};
+    moe_cpu_v8_promote_budget l3_promote_budget{};
+    bool                      l3_budget_init        = false;
+    uint64_t                  l3_sketch_tokens      = 0u;
+    uint64_t                  l3_sketch_last_tok_id = 0u;
+    uint64_t                  slot_touch_clock      = 0u;
+    std::vector<uint64_t>     slot_touch_seq;
+    int                       l3_evict_cursor       = 0;
     std::vector<sink_slice_t>   sink_slices;
     std::vector<sink_partial_t> sink_partials;
     std::vector<uint32_t>       slot_retire_mask;
     std::vector<uint64_t>       slot_retire_call;
-    cudaEvent_t cold_stream_ev[GGML_CUDA_MAX_DEVICES]    = {};
-    void *      cold_stream[GGML_CUDA_MAX_DEVICES]       = {};
-    bool        cold_stream_dirty[GGML_CUDA_MAX_DEVICES] = {};
+    static constexpr int MOE_COLD_DIRTY_MAX_STREAMS = 8;
+    struct cold_stream_fence_t {
+        void *           stream = nullptr;
+        moe_cuda_event_t ev[2];
+        int              next = 0;
+    };
+    cold_stream_fence_t cold_fences[GGML_CUDA_MAX_DEVICES][MOE_COLD_DIRTY_MAX_STREAMS];
+    int                 cold_fence_count[GGML_CUDA_MAX_DEVICES]                                    = {};
+    bool                cold_stream_dirty[GGML_CUDA_MAX_DEVICES]                                   = {};
+    void *              cold_stream_dirty_streams[GGML_CUDA_MAX_DEVICES][MOE_COLD_DIRTY_MAX_STREAMS] = {};
+    int                 cold_stream_dirty_count[GGML_CUDA_MAX_DEVICES]                             = {};
+    bool                cold_stream_dirty_overflow[GGML_CUDA_MAX_DEVICES]                          = {};
+    std::vector<uint32_t> slot_need_cold_drain;
     bool        failed               = false;
     // r215: nonzero = the backing is an `mmap`+`MADV_HUGEPAGE` region pinned with `cudaHostRegister`
     // (`MOE_HOST_POOL_ALLOC=thp`, the default), released with `cudaHostUnregister`+`munmap` rather than
@@ -841,6 +904,14 @@ int     g_pool_overflow_skipped_tables     = 0;
 int64_t g_pool_planned_overflow_est       = 0;
 bool    g_pool_planned_overflow_est_valid = false;
 bool    g_pool_layout_reported            = false;
+// wip/host-expert-coverage step 3: the RESOLVED layout's verdict, kept for the /props field a client can
+// read.  Set once in `pool_report_layout_once_locked` (and reset with the run state).
+struct pool_layout_verdict_t {
+    bool valid     = false;
+    int  slots     = 0;
+    int  n_experts = 0;
+};
+static pool_layout_verdict_t g_pool_layout_verdict;
 
 // L1 VRAM arena per-layer marginal-mass-per-byte slot sizing (default-on; MOE_EXPERT_CACHE_SIZING=0 = uniform)
 // and eager decode/MTP cross-token routing dedup (opt-in; MOE_EXPERT_CACHE_DEDUP=1, 0 = raw per-entry loop).
@@ -1075,6 +1146,21 @@ static moe_report_snapshot g_report_snap;
 // `moe_cache_forget_all` (while the caller's log is still open) or the `atexit` hook (a run with no teardown).
 // On Windows the atexit hook runs after `main` has returned and llama-server's async log is already gone, so
 // the forget path is the one an operator actually sees.
+// OPT-WDDM-REMAP (M2): 0 (default, opt-in) keeps the clean default stack
+// (EPOCH_SKIP=1 + WDDM_EVENT_KICK=1) with zero redundant per-job dr_remap_ev records
+// on active_comms==0 workloads; set 1 to opt in to n_tok == 1 async !submirror bypass.
+static bool g_wddm_remap_async_1tok = [] {
+    const char * e = getenv("GGML_MOE_DEVREMAP_ASYNC_1TOK");
+    return e != nullptr && atoi(e) != 0;
+}();
+// OPT-WDDM-REMAP (final): 1 (default) issues a single lightweight DisableTiming
+// hipEventRecord(kick_ev, s) right after moe_cache_remap_kernel launch and before
+// ggml_cuda_win32_flush_active_comm_ex on Windows HIP so the UMD command queue
+// flushes promptly to KMD regardless of EPOCH_SKIP; 0 disables it for A/B isolation.
+static bool g_wddm_remap_event_kick = [] {
+    const char * e = getenv("GGML_MOE_DEVREMAP_WDDM_EVENT_KICK");
+    return e == nullptr || atoi(e) != 0;
+}();
 static bool g_report_printed = false;
 bool                                g_fill       = false;   // opt-in: copy the master into the slot
 int                                 g_device     = -1;
@@ -1169,6 +1255,12 @@ double                              g_steady_full_gain_pp = 0.0; // what full re
 double                              g_steady_min_gain_pp = 1.0;  // threshold (tuning)
 bool                                g_steady_allow    = false; // the prior says the band is worth taking
 bool                                g_steady_decided  = false; // the first drop made the call
+// bimodal prefill PoC (`--bimodal on`): while a multi-batch prefill is active the arena is rebuilt
+// into as many COMPLETE (fully resident) expert layers as fit; the normal heat-seeded partial layout is
+// rebuilt at the prefill -> decode drop.  Off by default.
+bool                                g_bimodal_prefill = false;
+std::atomic<bool>                   g_bimodal_active{false};
+bool                                g_bimodal_force_identity = false;
 // The count each layer actually SETTLED to (the sizing count is the floor).  Sticky so a drop whose
 // capacity is smaller (a second sequence's wider verify band, a live prefill) cannot ratchet the count
 // DOWN and start an oscillation: the achieved count is remembered and only a capacity that GROWS retries.
@@ -1341,10 +1433,15 @@ int64_t                             g_gather_fills    = 0;
 // `expert_bytes` per expert it reads from host memory, and the host reads it back through a pinned mirror one
 // graph later (no synchronize; a one-graph-stale sample is exactly right for a monotone decision input).
 int64_t                             g_gather_read_bytes = 0;   // the last COMPLETE snapshot (host, monotone)
-int64_t                             g_gather_read_host  = 0;   // the host-side part (neither tier: a bounce copy)
+std::atomic<int64_t>                g_gather_read_host{0};    // the host-side part (neither tier: a bounce copy)
 static int64_t *                    g_gather_read_dev[GGML_CUDA_MAX_DEVICES]  = {};   // device counter
 static int64_t *                    g_gather_read_pin[GGML_CUDA_MAX_DEVICES]  = {};   // pinned mirror
-static void *                       g_gather_read_ev [GGML_CUDA_MAX_DEVICES]  = {};   // after the mirror's copy
+static ggml_host_alloc_t            g_gather_read_pin_alloc[GGML_CUDA_MAX_DEVICES] = {};
+static moe_cuda_event_t             g_gather_read_ev[GGML_CUDA_MAX_DEVICES];          // after the mirror's copy
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+static moe_cuda_event_t             g_devremap_kick_ev[GGML_CUDA_MAX_DEVICES];        // per-device WDDM event kick slot (guarded by g_mutex)
+#endif
+static std::mutex                   g_gather_read_mutex;
 int64_t                             g_stage_arena_bytes = 0;
 int64_t                             g_stage_host_bytes  = 0;
 int64_t                             g_stage_decline_geom = 0;
@@ -1504,13 +1601,34 @@ int64_t                             g_takeover_stale = 0;
 // with zero mutex traffic on steady-state passes and stays active even if `g_enabled` flips false mid-pass.
 std::atomic<int64_t>                g_pending_promises{0};
 static void set_taken_cpy_locked(table_t & t, const void * cpy) {
-    const bool had = t.taken_cpy != nullptr;
-    const bool has = cpy != nullptr;
+    const bool had    = t.taken_cpy != nullptr;
+    const bool has    = cpy != nullptr;
+    const bool old_sd = had && t.cpu_ids_dirty;
     t.taken_cpy = cpy;
+    const bool new_sd = has && t.cpu_ids_dirty;
     if (!had && has) {
         g_pending_promises.fetch_add(1, std::memory_order_release);
     } else if (had && !has) {
         g_pending_promises.fetch_sub(1, std::memory_order_release);
+    }
+    if (old_sd != new_sd) {
+        moe_cpu_pool_staged_dirty_delta(t.device, new_sd ? 1 : -1);
+    }
+}
+
+static void set_cpu_ids_dirty_locked(table_t & t, bool dirty) noexcept {
+    if (!dirty) {
+        t.cpu_ids_has_l3 = false;
+    }
+    if (t.cpu_ids_dirty == dirty) {
+        return;
+    }
+    const bool old_sd = (t.taken_cpy != nullptr) && t.cpu_ids_dirty;
+    t.cpu_ids_dirty = dirty;
+    const bool new_sd = (t.taken_cpy != nullptr) && t.cpu_ids_dirty;
+    moe_cpu_pool_cpu_ids_dirty_delta(dirty ? 1 : -1);
+    if (old_sd != new_sd) {
+        moe_cpu_pool_staged_dirty_delta(t.device, new_sd ? 1 : -1);
     }
 }
 // TODO #327: the prefill MoE fusion census.  `[kind][0]` counts a fusion launched on the scheduler's STAGED
@@ -1622,6 +1740,7 @@ std::string                         g_heat_path;
 std::string                         g_heat_path_fallback;   // used when the model dir is read-only
 bool                                g_heat_path_set   = false;
 bool                                g_heat_write_ok   = false; // the chosen sidecar was probed writable
+bool                                g_heat_frozen     = false; // load-only: the map is read-only, never overwritten
 bool                                g_heat_dead       = false; // too many soft-fails: off for this session
 int                                 g_heat_fails      = 0;
 int                                 g_heat_max_fails  = 3;
@@ -1767,9 +1886,9 @@ static std::atomic<int64_t>         g_sink_split_active_pools{0};
 static std::atomic<int64_t>         g_sink_split_pending_partials{0};
 
 struct sink_post_ev_slot_t {
-    uint64_t    epoch = 0;
-    cudaEvent_t ev    = nullptr;
-    bool        valid = false;
+    uint64_t         epoch = 0;
+    moe_cuda_event_t ev;
+    bool             valid = false;
 };
 struct sink_dev_stream_state_t {
     void *              stream = nullptr;
@@ -1780,7 +1899,9 @@ struct sink_dev_split_state_t {
     int                     meta_depth      = 0;
     int                     stream_overflow = 0;
     bool                    dirty           = false;
+    bool                    had_stream_sync = false;
     uint64_t                epoch           = 0;
+    uint64_t                completed_epoch = 0;
     int                     n_streams       = 0;
     sink_dev_stream_state_t streams[MOE_SINK_MAX_DEV_STREAMS] = {};
 };
@@ -1884,17 +2005,22 @@ static void devremap_free_locked(table_t & t) {
         return;
     }
     device_guard dg(t.dr_device);
+    (void) t.dr_map_ev.destroy_now();
+    (void) t.dr_lag_ev.destroy_now();
+    (void) t.dr_remap_ev.destroy_now();
     if (t.dr_map_dev  != nullptr) { (void) cudaFree(t.dr_map_dev); }
-    if (t.dr_map_host != nullptr) { (void) cudaFreeHost(t.dr_map_host); }
-    if (t.dr_lag_host != nullptr) { (void) cudaFreeHost(t.dr_lag_host); }
-    if (t.dr_map_ev   != nullptr) { (void) cudaEventDestroy(t.dr_map_ev); }
-    if (t.dr_lag_ev   != nullptr) { (void) cudaEventDestroy(t.dr_lag_ev); }
+    if (t.dr_map_alloc != nullptr) { ggml_host_alloc_free(t.dr_map_alloc); t.dr_map_alloc = nullptr; }
+    if (t.dr_lag_alloc != nullptr) { ggml_host_alloc_free(t.dr_lag_alloc); t.dr_lag_alloc = nullptr; }
     (void) cudaGetLastError();
     t.dr_map_dev = t.dr_lag_dev = t.dr_map_host = t.dr_lag_host = nullptr;
-    t.dr_map_ev = t.dr_lag_ev = nullptr;
     ggml_cuda_graph_mem_freed(t.dr_device);   // the map / lag buffers are kernel arguments of captured graphs
-    t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_lag_nused = 0; t.dr_map_ok = false;
+    t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_lag_nused = 0; t.dr_lag_ntok = 0; t.dr_map_ok = false;
+    t.dr_map_submirror = false; t.dr_map_reader_lost = false; t.dr_map_upload_lost = false;
     t.dr_pool_ptr = nullptr; t.dr_pool_gen = 0;
+    t.dr_last_ids = nullptr;
+    t.dr_last_stream = nullptr;
+    t.dr_map_stream = nullptr;
+    t.last_compute_stream = nullptr;
 }
 
 // Resolve the pinned host master's device-accessible alias once.  `t.src_off` is folded in by
@@ -2053,7 +2179,7 @@ static int pool_live_slots(const host_pool_t & p) {
 
 // The pool that already serves this table, or null.  Unlike `table_pool_locked` this never CREATES a pool, so
 // it is safe on the `check_only` remap path and on any pure query.  Caller holds `g_mutex`.
-static host_pool_t * table_pool_peek_locked(table_t & t) {
+static host_pool_t * table_pool_peek_locked(const table_t & t) {
     if (!g_pool_enabled || t.host_dev != nullptr || !t.src_known || t.host == nullptr) {
         return nullptr;
     }
@@ -2074,6 +2200,23 @@ static bool table_gpu_cold_ready_locked(table_t & t) {
         return true;
     }
     return !g_gtt_arena && t.host_dev != nullptr && t.cold_safe && t.n_slices == 0;
+}
+
+// Read-only, non-allocating L2 GPU-readable cold residency check for v7-pregate passive telemetry.
+static bool table_expert_in_l2_cold_peek_locked(table_t & t, int32_t e) {
+    if (g_cold_uva && !g_gtt_arena && t.cold_safe && t.host_dev != nullptr) {
+        return true;
+    }
+    host_pool_t * p = table_pool_peek_locked(t);
+    if (!pool_cold_geometry_ok(t, p) || e < 0 || e >= p->n_experts) {
+        return false;
+    }
+    const auto it = p->expert_slot.find(e);
+    if (it == p->expert_slot.end()) {
+        return false;
+    }
+    const int ps = it->second;
+    return ps >= 0 && ps < p->slots && p->slot_state[(size_t) ps] == 1;
 }
 
 static bool pool_covers_table(table_t & t) {
@@ -3009,27 +3152,28 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n);
 
 static void   pool_prepopulate_locked(host_pool_t & p, const table_t & t);
 
-// The (slot, device) in-flight event, created lazily on `device` (the device whose stream will record
-// it).  Returns nullptr when the index is invalid or the event cannot be created (the caller then just
-// skips the drain marker; the slot is conservatively left reusable only after a full sync).
-static cudaEvent_t pool_slot_event(host_pool_t & p, int slot, int device) {
+// Record (or re-create after a stream-destroy retirement) the (slot, device) in-flight event on
+// `stream` under `device_guard`.  When `sync_on_fail` is true, creation/recording failure falls back
+// to `cudaStreamSynchronize(stream)` so the slot cannot be overwritten while a copy is still reading it.
+static bool pool_slot_record_locked(host_pool_t & p, int slot, int device, void * stream,
+                                    bool sync_on_fail = true) {
     if (slot < 0 || slot >= p.slots || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
-        return nullptr;
+        return false;
     }
     const size_t idx = (size_t) slot * GGML_CUDA_MAX_DEVICES + (size_t) device;
     if (idx >= p.slot_ev.size()) {
-        return nullptr;
+        return false;
     }
-    if (p.slot_ev[idx] == nullptr) {
-        device_guard dg(device);
-        cudaEvent_t ev = nullptr;
-        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return nullptr;
-        }
-        p.slot_ev[idx] = ev;
+    device_guard dg(device);
+    if (p.slot_ev[idx].ensure() && p.slot_ev[idx].record(stream)) {
+        return true;
     }
-    return p.slot_ev[idx];
+    (void) cudaGetLastError();
+    if (sync_on_fail) {
+        (void) cudaStreamSynchronize((cudaStream_t) stream);
+        (void) cudaGetLastError();
+    }
+    return false;
 }
 
 // TODO #87: how much can this box actually PIN?  `MOE_HOST_POOL_FRAC` is a percentage of the model's host
@@ -3059,48 +3203,83 @@ static int64_t pool_available_ram_bytes() {
     // (container, systemd scope) the fit test asks about RAM this process may not use -- it answers "the set
     // fits", the run lives in the mapping arm, and the mapping collapses (measured: 898 MiB/s of mapping
     // fills in a 32G scope whose host reported ~57 GiB available).  Take the smaller of the two.
+    //
+    // wip/host-expert-coverage step 1: read the process's OWN cgroup v2 path and walk UP while a level is
+    // unlimited (`memory.max` = "max") -- a systemd scope or container can sit inside a limited parent, and
+    // reading only the leaf misses the parent's limit.  The loader's figure
+    // (`host_experts_available_bytes`, src/llama-expert-tier.cpp) uses the same walk.
     {
-        // The process's OWN cgroup, not the root: `/sys/fs/cgroup/memory.max` is the host's limit ("max"),
-        // and reading it is what made the first version of this report "the set fits" inside a 32G scope.
-        char path[512] = "";
+        char rel[512] = "";
         FILE * cg = fopen("/proc/self/cgroup", "r");
         if (cg != nullptr) {
-            char line[512];
-            while (fgets(line, sizeof(line), cg) != nullptr) {
-                if (strncmp(line, "0::", 3) == 0) {              // cgroup v2: "0::<path>"
-                    char * nl = strchr(line, '\n');
+            char cline[512];
+            while (fgets(cline, sizeof(cline), cg) != nullptr) {
+                if (strncmp(cline, "0::", 3) == 0) {              // cgroup v2: "0::<path>"
+                    char * nl = strchr(cline, '\n');
                     if (nl != nullptr) {
                         *nl = '\0';
                     }
-                    snprintf(path, sizeof(path), "/sys/fs/cgroup%s", line + 3);
+                    snprintf(rel, sizeof(rel), "%s", cline + 3);
                     break;
                 }
             }
             fclose(cg);
         }
-        char fmax[600], fcur[600];
-        snprintf(fmax, sizeof(fmax), "%s/memory.max", path[0] != '\0' ? path : "/sys/fs/cgroup");
-        snprintf(fcur, sizeof(fcur), "%s/memory.current", path[0] != '\0' ? path : "/sys/fs/cgroup");
-        char line[256];
-        int64_t lim = -1, cur = -1;
-        FILE * g = fopen(fmax, "r");       // cgroup v2
-        if (g != nullptr) {
-            if (fgets(line, sizeof(line), g) != nullptr && strncmp(line, "max", 3) != 0) {
-                lim = atoll(line);
+        if (rel[0] == '/' || rel[0] == '\0') {
+            char dir[768];
+            if (rel[0] == '\0' || strcmp(rel, "/") == 0) {
+                snprintf(dir, sizeof(dir), "/sys/fs/cgroup");
+            } else {
+                snprintf(dir, sizeof(dir), "/sys/fs/cgroup%s", rel);
             }
-            fclose(g);
-        }
-        g = fopen(fcur, "r");
-        if (g != nullptr) {
-            if (fgets(line, sizeof(line), g) != nullptr) {
-                cur = atoll(line);
-            }
-            fclose(g);
-        }
-        if (lim > 0 && cur >= 0) {
-            const int64_t room = lim - cur;
-            if (room > 0 && (avail < 0 || room < avail)) {
-                avail = room;
+            const char * root = "/sys/fs/cgroup";
+            for (;;) {
+                char fmax[900], fcur[900];
+                snprintf(fmax, sizeof(fmax), "%s/memory.max", dir);
+                snprintf(fcur, sizeof(fcur), "%s/memory.current", dir);
+                char mline[128];
+                int64_t lim = -1, cur = -1;
+                FILE * g = fopen(fmax, "r");       // cgroup v2
+                if (g != nullptr) {
+                    if (fgets(mline, sizeof(mline), g) != nullptr && strncmp(mline, "max", 3) != 0) {
+                        char * end = nullptr;
+                        const long long v = strtoll(mline, &end, 10);
+                        if (end != mline && v >= 0) {
+                            lim = (int64_t) v;
+                        }
+                    }
+                    fclose(g);
+                }
+                if (lim >= 0) {
+                    g = fopen(fcur, "r");
+                    if (g != nullptr) {
+                        if (fgets(mline, sizeof(mline), g) != nullptr) {
+                            char * end = nullptr;
+                            const long long v = strtoll(mline, &end, 10);
+                            if (end != mline && v >= 0) {
+                                cur = (int64_t) v;
+                            }
+                        }
+                        fclose(g);
+                    }
+                    if (cur >= 0 && lim > cur) {
+                        const int64_t room = lim - cur;
+                        if (avail < 0 || room < avail) {
+                            avail = room;
+                        }
+                    }
+                }
+                if (strcmp(dir, root) == 0) {
+                    break;
+                }
+                char * slash = strrchr(dir, '/');
+                if (slash == nullptr || slash <= dir) {
+                    break;
+                }
+                *slash = '\0';
+                if (strlen(dir) < strlen(root)) {
+                    break;
+                }
             }
         }
     }
@@ -4149,6 +4328,24 @@ static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned
     return out;
 }
 
+// The fill mode as the operator-facing verdict names it (wip/host-expert-coverage step 3): the effective
+// demand/fill transport, which `--load-mode` pinned or the adaptive ladder started on.  Caller holds `g_mutex`.
+static void pool_fill_mode_desc_locked(char * out, size_t n) {
+    if (out == nullptr || n == 0) {
+        return;
+    }
+    if (g_pool_tr_mode >= 0 || g_pool_tr_applied) {
+        switch (g_pool_transport) {
+            case POOL_TR_DIO:  snprintf(out, n, "O_DIRECT (page cache bypassed)"); break;
+            case POOL_TR_FILE: snprintf(out, n, "buffered (pread, page cache as L3)"); break;
+            case POOL_TR_MAP:
+            default:           snprintf(out, n, "buffered (page cache as L3)"); break;
+        }
+    } else {
+        snprintf(out, n, g_pool_dio ? "O_DIRECT (page cache bypassed)" : "buffered (page cache as L3)");
+    }
+}
+
 // ONE line, once the layout is RESOLVED (i.e. after the RAM ceiling has had its say), naming what this run
 // actually got.  The loader's `report_host_expert_placement` runs BEFORE a single pool exists, so it can only
 // state the BUDGET it asked for -- it cannot know whether that budget became a mirror, a near-mirror or a
@@ -4156,6 +4353,10 @@ static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned
 // 54 750 MiB set on a 91 GiB box, printed as MIRROR, then scaled to 95.3 % by `MOE_HOST_POOL_RAM_PCT` -- the one
 // band where the arena exchange is ENGAGED and, on a `-sm tensor` split, can never demote).  This is the
 // authoritative line, and it is WARN because a layout decision must not be INFO-only (issue #274).
+//
+// wip/host-expert-coverage step 3: this IS the one operator-visible verdict line -- it leads with the
+// MIRROR / NEAR-MIRROR / COMPLEMENT token and the coverage ratio and names the fill mode, so all of it is
+// visible without `-lv 4` (and mirrored in the server's /props `host_experts` field).
 static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t planned_pool) {
     if (g_pool_layout_reported || slots <= 0 || t.n_experts <= 0) {
         return;
@@ -4164,9 +4365,15 @@ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t
     const double cov    = 100.0 * (double) slots / (double) t.n_experts;
     const bool   mirror = slots >= t.n_experts;
     const bool   near_mirror = !mirror && (int64_t) (t.n_experts - slots) * 25 < (int64_t) t.n_experts;
+    const char * shape_token = mirror ? "MIRROR" : near_mirror ? "NEAR-MIRROR" : "COMPLEMENT";
     const char * shape  = mirror ? "a MIRROR (every expert of the table is resident)"
                         : near_mirror ? "a NEAR-MIRROR (coverage gap under 4 %)"
                                  : "a COMPLEMENT of the arena (a sub-complement budget)";
+    g_pool_layout_verdict.valid     = true;
+    g_pool_layout_verdict.slots     = slots;
+    g_pool_layout_verdict.n_experts = t.n_experts;
+    char fill_mode[96];
+    pool_fill_mode_desc_locked(fill_mode, sizeof(fill_mode));
     const char * exch   = !g_pool_sink     ? "the arena exchange is OFF (MOE_HOST_POOL_SINK=0)"
                         : (mirror||near_mirror) ? "the arena exchange is INERT for it (no reserve, no demote)"
                                            : "the arena exchange is ENGAGED for it";
@@ -4202,8 +4409,9 @@ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t
         snprintf(budget, sizeof(budget), "a derived budget of %.1f MiB (MOE_HOST_POOL_FRAC/COV of the host "
                  "expert set), under the RAM ceiling", (double) planned_pool / (1024.0 * 1024.0));
     }
-    GGML_LOG_WARN("%s: host pool layout (RESOLVED, first table): %d/%d slots = %.1f %% coverage -> %s; %s.  "
-                  "Budget: %s.\n", __func__, slots, t.n_experts, cov, shape, exch, budget);
+    GGML_LOG_WARN("%s: host pool layout (RESOLVED, first table): %s %d/%d slots (%.1f %% coverage) -> %s; %s; "
+                  "fills: %s.  Budget: %s.\n", __func__, shape_token, slots, t.n_experts, cov, shape, exch,
+                  fill_mode, budget);
 }
 
 // issue #556: the MES `SET_SHADER_DEBUGGER` op on a FRESH KFD process context is what keeps replayed CUDA
@@ -4293,86 +4501,6 @@ static inline void moe_host_pool_kfd_rearm_start() {}
 // leak), and the pool's SLOTS are index bookkeeping inside this one allocation, so recycling a slot never
 // pins or unpins anything: measured over a run with 35 559 slot fills, one register and one unregister
 // per host tensor.
-static void * pool_mmap_thp_alloc(size_t bytes) {
-#if defined(__linux__)
-    // issue #556: return a VMA whose start is 2 MiB aligned and whose length is a multiple of 2 MiB (the
-    // caller passes an already-rounded `bytes`; round here too so the postcondition does not depend on it).
-    // `mmap` only page-aligns, so map the extra alignment unit and trim the head and tail with `munmap`.
-    const size_t len = pool_mmap_round(bytes);
-    const size_t map_len = len + POOL_MMAP_ALIGN;
-    void * raw = mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) {
-        return nullptr;
-    }
-    const uintptr_t addr    = (uintptr_t) raw;
-    const uintptr_t aligned = (addr + POOL_MMAP_ALIGN - 1) & ~(uintptr_t) (POOL_MMAP_ALIGN - 1);
-    const size_t    head    = (size_t) (aligned - addr);
-    const size_t    tail    = map_len - head - len;
-    if (head != 0) {
-        (void) munmap(raw, head);
-    }
-    if (tail != 0) {
-        (void) munmap((void *) (aligned + len), tail);
-    }
-    void * p = (void *) aligned;
-    (void) madvise(p, len, MADV_HUGEPAGE);   // best effort: no THP just means the historical pin cost
-    return p;                                // deliberately NOT pinned yet -- `pool_mmap_thp_pin`
-#endif
-    (void) bytes;
-    return nullptr;
-}
-
-// Pin the (already populated) mirror and resolve its device alias.  Registering an EMPTY anonymous range
-// makes the kernel allocate and pin a zero page per page, all of which the fill overwrites; registering it
-// after the fill only walks pages that already exist.
-static bool pool_mmap_thp_pin(host_pool_t & p) {
-#if defined(__linux__)
-    if (p.base == nullptr || p.mmap_bytes == 0 || p.registered) {
-        return p.registered;
-    }
-    // rNNN: register the ALLOCATION (`base_alloc`), not the shifted `base` -- `cudaHostRegister` wants a page-
-    // aligned start, and the shift exists precisely to make `base` congruent to the GGUF offset instead.  The
-    // slack is pinned too (a few KiB); the device alias is then taken at the same shift.
-    if (cudaHostRegister(p.base_alloc, p.alloc_bytes,
-                         cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    p.registered = true;
-    void * dev = nullptr;
-    if (cudaHostGetDevicePointer(&dev, p.base_alloc, 0) != cudaSuccess) {
-        // UVA: the host pointer IS the device address (the delivered KV pool mirror relies on the same
-        // property), so an unavailable alias is not a failure.
-        (void) cudaGetLastError();
-        dev = p.base_alloc;
-    }
-    p.base_dev = (char *) dev + (p.base - (char *) p.base_alloc);
-    return true;
-#else
-    (void) p;
-    return false;
-#endif
-}
-
-static void pool_mmap_thp_release(host_pool_t & p) {
-#if defined(__linux__)
-    if (p.base_alloc == nullptr || p.mmap_bytes == 0) {
-        return;
-    }
-    // rNNN: unregister and unmap the ALLOCATION, which is what was mapped and registered (see the pin).
-    if (p.registered) {
-        (void) cudaHostUnregister(p.base_alloc);
-        p.registered = false;
-    }
-    munmap(p.base_alloc, p.alloc_bytes);
-    p.base_alloc  = nullptr;
-    p.alloc_bytes = 0;
-    p.mmap_bytes  = 0;
-#else
-    (void) p;
-#endif
-}
-
 // Diagnostic (issue #278): emulate the platform's LATCHED pinned refusal -- what a Windows box does when WDDM
 // refuses a pinned allocation against the adapter's shared-segment budget (see `g_pinned_off`).  Two shapes,
 // because WHEN the tier goes is what the report is about:
@@ -4853,19 +4981,15 @@ static host_pool_t * table_pool_locked(table_t & t) {
                           (double) slots * (double) t.host_bytes / (1024.0 * 1024.0));
         }
     } else if (slots >= 1) {
-        void * mem = nullptr;
         // PORTABLE + MAPPED pinned memory: the pool is process-wide, so a device other than the one that
         // allocated the pool copies out of it.  Plain `cudaMallocHost` is tied to the allocating ROCm
         // context; a cross-device H2D from it falls back to a pageable staging memmove that crashes on a
         // 2-D strided copy.  The mapped UVA alias is copied from with cudaMemcpyDeviceToDevice instead.
         //
-        // wip/host-expert-pool-region: `MOE_HOST_POOL_ALLOC` is the A/B for the pool's MEMORY TYPE, because
-        // the pinned master a pool must match is a plain `cudaMallocHost` (ggml_cuda_host_malloc) while the
-        // pool is `cudaHostAlloc(Portable|Mapped)`.  On ROCm those are different driver objects and can be
-        // mapped with different caching for the device, which would show up as per-byte cost on the in-place
-        // cold reads (18 % of accesses, and that fraction DECAYS over a run as the arena warms, i.e. exactly
-        // the observed "worse starting state that converges").  `plain` = cudaMallocHost (the master's
-        // shape), `mapped` = cudaHostAllocMapped only, `portable` = the historical pair (default).
+        // wip/host-expert-pool-region: `MOE_HOST_POOL_ALLOC` is the A/B for the pool's MEMORY TYPE.  The
+        // default `thp` is the unified DEVICE scope (anonymous mmap + THP + mlock + HostRegister, deferred
+        // until after the fill -- r215: ~1 ms vs ~5.4 s on an empty range); `plain`, `portable` and `mapped`
+        // keep the historical driver-pool arms through the same allocator (`ggml_host_alloc_desc.driver_pool`).
         static const char * pool_alloc = [] { const char * e = getenv("MOE_HOST_POOL_ALLOC"); return e != nullptr ? e : "thp"; }();
         const size_t pool_bytes = (size_t) slots * t.host_bytes;
         // rNNN: PLACEMENT ALIGNMENT.  The pool is allocated with one alignment unit of slack at BOTH ends and
@@ -4877,8 +5001,8 @@ static host_pool_t * table_pool_locked(table_t & t) {
         // tensor with the slack absorbing both round-outs.  See `pool_dio_read`'s congruent branch.
         const size_t place_pad   = (size_t) ((uint64_t) t.src_offs % (uint64_t) POOL_PLACE_ALIGN);
         const size_t alloc_bytes = pool_bytes + 2 * POOL_PLACE_ALIGN;
-        size_t       alloc_len   = alloc_bytes;   // the mmap arm rounds this up to a whole PMD (issue #556)
         cudaError_t  alloc_err  = (cudaError_t) -1;   // for HIP, whose enum has no `cudaErrorUnknown`
+        ggml_host_alloc_t pool_alloc_handle = nullptr;
 #if defined(_WIN32) && defined(GGML_USE_HIP)
         int64_t wddm_ceil_mib = 0, wddm_hard_ceil_mib = 0, wddm_res_mib = 0;
         const bool wddm_refuse = !g_pool_budget_explicit &&
@@ -4906,41 +5030,46 @@ static host_pool_t * table_pool_locked(table_t & t) {
             }
         } else {
 #endif
-        /**/ if (strcmp(pool_alloc, "thp") == 0) {
-            const size_t thp_bytes = pool_mmap_round(alloc_bytes);
-            mem = pool_mmap_thp_alloc(thp_bytes);
-            if (mem != nullptr) {
-                p.mmap_bytes = pool_bytes;
-                alloc_len    = thp_bytes;   // register/munmap the whole rounded mapping
-                alloc_err    = cudaSuccess;
+        {
+            const bool thp = strcmp(pool_alloc, "thp") == 0;
+            ggml_host_alloc_desc d{};
+            d.scope       = GGML_HOST_ALLOC_SCOPE_DEVICE;
+            d.size        = alloc_bytes;
+            d.alignment   = thp ? POOL_MMAP_ALIGN : POOL_PLACE_ALIGN;
+            d.portable    = true;
+            d.mapped      = true;
+            d.driver_pool = !thp;
+            d.defer_pin   = thp;   // register/lock AFTER the fill (r215: ~1 ms vs ~5.4 s on an empty range)
+            d.tag         = "moe-host-pool";
+            if (strcmp(pool_alloc, "plain") == 0) {
+                d.portable = false;
+                d.mapped   = false;
+            } else if (strcmp(pool_alloc, "mapped") == 0) {
+                d.portable = false;
+                d.mapped   = true;
+            }
+            pool_alloc_handle = ggml_host_alloc_new(&d);
+            if (pool_alloc_handle == nullptr) {
+                alloc_err = cudaErrorMemoryAllocation;
+                (void) cudaGetLastError();
             } else {
-                // No `mmap`/THP (a non-POSIX build, or the reservation was refused): fall back to the
-                // historical shape rather than leaving the host tier off.
-                alloc_err = cudaHostAlloc(&mem, alloc_bytes, cudaHostAllocPortable | cudaHostAllocMapped);
+                alloc_err = cudaSuccess;
             }
         }
-        else if (strcmp(pool_alloc, "plain") == 0) {
-            alloc_err = cudaMallocHost(&mem, alloc_bytes);
-        } else if (strcmp(pool_alloc, "mapped") == 0) {
-            alloc_err = cudaHostAlloc(&mem, alloc_bytes, cudaHostAllocMapped);
-        } else {
-            alloc_err = cudaHostAlloc(&mem, alloc_bytes, cudaHostAllocPortable | cudaHostAllocMapped);
-        }
         if (alloc_err == cudaSuccess) {
+            void * mem = ggml_host_alloc_host_ptr(pool_alloc_handle);
+            p.alloc       = pool_alloc_handle;
             p.base_alloc  = mem;
-            p.alloc_bytes = alloc_len;
+            p.alloc_bytes = alloc_bytes;
             p.base        = (char *) mem + place_pad;
+            // the POSIX default defers lock+register until after the fill; the driver arms are already pinned.
+            p.mmap_bytes  = strcmp(pool_alloc, "thp") == 0 ? pool_bytes : 0;
             g_pinned_tier_bytes += (int64_t) pool_bytes;
-            void * dev    = nullptr;
             if (p.mmap_bytes == 0) {
-                // the CUDA arms are pinned already: take their alias from the ALLOCATION and shift it
-                if (cudaHostGetDevicePointer(&dev, mem, 0) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    dev = mem;
-                }
-                p.base_dev = (char *) dev + place_pad;
+                void * dev = ggml_host_alloc_dev_ptr(pool_alloc_handle);
+                p.base_dev = (char *) (dev != nullptr ? dev : mem) + place_pad;
             } else {
-                p.base_dev = nullptr;   // an mmap pool gets its alias from `pool_mmap_thp_pin`, after the fill
+                p.base_dev = nullptr;   // deferred: alias resolved after the fill by ggml_host_alloc_pin
             }
             p.slots       = slots;
             p.host_bytes  = t.host_bytes;
@@ -4959,7 +5088,8 @@ static host_pool_t * table_pool_locked(table_t & t) {
             }
             p.slot_demoted.assign((size_t) slots, 0);
             p.last.assign((size_t) t.n_experts, 0);
-            p.slot_ev.assign((size_t) slots * GGML_CUDA_MAX_DEVICES, nullptr);   // lazily created per device
+            p.slot_ev.assign((size_t) slots * GGML_CUDA_MAX_DEVICES, moe_cuda_event_t{});   // lazily created per device
+            p.slot_need_cold_drain.assign((size_t) slots, 0u);
             if (!p.demote_ok && g_pool_sink && g_pool_sink_split) {
                 for (const table_t & tt : g_tables) {
                     if (tt.host == t.host) {
@@ -5005,15 +5135,20 @@ static host_pool_t * table_pool_locked(table_t & t) {
     if (!res.first->second.failed && g_pool_prewarm) {
         pool_prepopulate_locked(res.first->second, t);   // DIO-fill the slots now, ranked by the prefill routing
     }
-    if (!res.first->second.failed && res.first->second.mmap_bytes > 0 &&
-            !pool_mmap_thp_pin(res.first->second)) {
-        // The pool's device alias is what the in-place cold read and the cross-device fill source need, so
-        // an unpinned pool must not be handed to the scheduler: fall back to the per-table bounce ring.
-        GGML_LOG_WARN("%s: could not pin the mmap-backed host pool of layer=%d role=%s (%.1f MiB); "
-                      "falling back to the per-table bounce ring\n",
-                      __func__, t.layer, t.role.c_str(),
-                      (double) res.first->second.mmap_bytes / (1024.0 * 1024.0));
-        res.first->second.failed = true;
+    if (!res.first->second.failed && res.first->second.alloc != nullptr) {
+        if (!ggml_host_alloc_pin(res.first->second.alloc)) {
+            // The pool's device alias is what the in-place cold read and the cross-device fill source need,
+            // so an unpinned pool must not be handed to the scheduler: fall back to the bounce ring.
+            GGML_LOG_WARN("%s: could not pin the unified-backed host pool of layer=%d role=%s (%.1f MiB); "
+                          "falling back to the per-table bounce ring\n",
+                          __func__, t.layer, t.role.c_str(),
+                          (double) res.first->second.alloc_bytes / (1024.0 * 1024.0));
+            res.first->second.failed = true;
+        } else if (res.first->second.mmap_bytes > 0) {
+            void * dev = ggml_host_alloc_dev_ptr(res.first->second.alloc);
+            res.first->second.base_dev = (char *) (dev != nullptr ? dev : res.first->second.base_alloc)
+                                       + (res.first->second.base - (char *) res.first->second.base_alloc);
+        }
     }
     if (!res.first->second.failed) {
         moe_host_pool_kfd_rearm_start();
@@ -5063,6 +5198,8 @@ static void pool_slot_cpu_publish_fence(host_pool_t & p, int s, int32_t expert) 
     }
 }
 
+static bool pool_cold_streams_drained_locked(const host_pool_t & p, uint32_t dev_mask);
+
 // Non-blocking drain check across all devices for one host-pool slot.  Every caller that frees or
 // overwrites a live/retiring pool slot must observe all recorded per-device `slot_ev` events drained
 // first, because a process-wide pool slot can be read asynchronously by another stream or another device.
@@ -5075,16 +5212,21 @@ static bool pool_slot_drained_locked(const host_pool_t & p, int s) {
     }
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
         const size_t idx = (size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) d;
-        if (idx >= p.slot_ev.size() || p.slot_ev[idx] == nullptr) {
+        if (idx >= p.slot_ev.size() || p.slot_ev[idx].ev == nullptr || !p.slot_ev[idx].recorded) {
             continue;
         }
 #if defined(GGML_USE_HIP)
-        const bool ready = hipEventQuery((hipEvent_t) p.slot_ev[idx]) != hipErrorNotReady;
+        const bool ready = hipEventQuery((hipEvent_t) p.slot_ev[idx].ev) != hipErrorNotReady;
 #else
-        const bool ready = cudaEventQuery(p.slot_ev[idx]) != cudaErrorNotReady;
+        const bool ready = cudaEventQuery(p.slot_ev[idx].ev) != cudaErrorNotReady;
 #endif
         (void) cudaGetLastError();
         if (!ready) {
+            return false;
+        }
+    }
+    if (s >= 0 && (size_t) s < p.slot_need_cold_drain.size() && p.slot_need_cold_drain[(size_t) s] != 0u) {
+        if (!pool_cold_streams_drained_locked(p, p.slot_need_cold_drain[(size_t) s])) {
             return false;
         }
     }
@@ -5144,6 +5286,9 @@ static void pool_reap_locked(host_pool_t & p) {
         pool_slot_cpu_clear_fence(p, s);
         p.slot_expert[(size_t) s] = -1;
         p.slot_state[(size_t) s]  = 0;
+        if ((size_t) s < p.slot_need_cold_drain.size()) {
+            p.slot_need_cold_drain[(size_t) s] = 0u;
+        }
         p.gen++;
     }
 }
@@ -5312,6 +5457,70 @@ static char * pool_peek_locked(host_pool_t & p, int expert, int * out_slot) {
     return p.base + (size_t) hs * p.host_bytes;
 }
 
+static void pool_clear_all_cold_dirty_locked(host_pool_t & p, int dev) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return; }
+    for (int i = 0; i < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS; i++) {
+        p.cold_stream_dirty_streams[dev][i] = nullptr;
+    }
+    p.cold_stream_dirty_count[dev]    = 0;
+    p.cold_stream_dirty_overflow[dev] = false;
+    p.cold_stream_dirty[dev]          = false;
+}
+
+static void pool_mark_cold_dirty_locked(host_pool_t & p, int dev, void * stream) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return; }
+    if (stream == nullptr) {
+        p.cold_stream_dirty_overflow[dev] = true;
+    } else {
+        bool found = false;
+        const int n = p.cold_stream_dirty_count[dev];
+        for (int i = 0; i < n; i++) {
+            if (p.cold_stream_dirty_streams[dev][i] == stream) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (n < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS) {
+                p.cold_stream_dirty_streams[dev][n] = stream;
+                p.cold_stream_dirty_count[dev]      = n + 1;
+            } else {
+                p.cold_stream_dirty_overflow[dev] = true;
+            }
+        }
+    }
+    p.cold_stream_dirty[dev] = true;
+}
+
+static bool pool_has_cold_dirty_stream_locked(const host_pool_t & p, int dev, void * stream) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || stream == nullptr) { return false; }
+    const int n = p.cold_stream_dirty_count[dev];
+    for (int i = 0; i < n; i++) {
+        if (p.cold_stream_dirty_streams[dev][i] == stream) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void pool_clear_cold_dirty_stream_locked(host_pool_t & p, int dev, void * stream) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || stream == nullptr) { return; }
+    int n = p.cold_stream_dirty_count[dev];
+    for (int i = 0; i < n; ) {
+        if (p.cold_stream_dirty_streams[dev][i] == stream) {
+            for (int m = i + 1; m < n; m++) {
+                p.cold_stream_dirty_streams[dev][m - 1] = p.cold_stream_dirty_streams[dev][m];
+            }
+            --n;
+            p.cold_stream_dirty_streams[dev][n] = nullptr;
+        } else {
+            ++i;
+        }
+    }
+    p.cold_stream_dirty_count[dev] = n;
+    p.cold_stream_dirty[dev] = (n > 0 || p.cold_stream_dirty_overflow[dev]);
+}
+
 // r143: drop a host pool's pinned storage.  Called only when the model that owned its master is going
 // away, i.e. with no graph in flight (the caller synchronizes first): every slot is dead, the per-slot
 // events are destroyed and the lazily opened source file is closed.  The map entry itself is erased by
@@ -5325,36 +5534,37 @@ static void pool_free_locked(host_pool_t & p) {
         }
     }
     for (size_t idx = 0; idx < p.slot_ev.size(); idx++) {
-        cudaEvent_t ev = p.slot_ev[idx];
-        if (ev != nullptr) {
+        if (p.slot_ev[idx].ev != nullptr) {
             device_guard dg((int) (idx % GGML_CUDA_MAX_DEVICES));
-            (void) cudaEventDestroy(ev);
+            (void) p.slot_ev[idx].destroy_now();
         }
     }
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
-        if (p.cold_stream_ev[d] != nullptr) {
-            device_guard dg(d);
-            (void) cudaEventDestroy(p.cold_stream_ev[d]);
-            p.cold_stream_ev[d] = nullptr;
+        for (int i = 0; i < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS; i++) {
+            auto & cf = p.cold_fences[d][i];
+            if (cf.ev[0].ev != nullptr || cf.ev[1].ev != nullptr) {
+                device_guard dg(d);
+                (void) cf.ev[0].destroy_now();
+                (void) cf.ev[1].destroy_now();
+            }
+            cf.stream = nullptr;
+            cf.next   = 0;
         }
-        p.cold_stream[d]       = nullptr;
-        p.cold_stream_dirty[d] = false;
+        p.cold_fence_count[d] = 0;
+        pool_clear_all_cold_dirty_locked(p, d);
     }
     pool_sink_free_locked(p);
     p.slot_ev.clear();
-    if (p.base != nullptr) {
-        // r215: an `mmap`+THP pool is released with unregister+munmap.  `cudaHostUnregister` ALONE does not
-        // give the pages back on this stack (measured in `archive/work/host-expert-eager-push/`, P4 §5:
-        // 2.0 of 256 MiB re-readable after unregister, i.e. still pinned; and it is not deferred) -- the pin
-        // is tied to the VMA, so the `munmap` is what releases it.  Verified on teardown: AnonHugePages
-        // 48.97 GiB -> 0 and MemAvailable back to baseline.
-        if (p.mmap_bytes > 0) {
-            pool_mmap_thp_release(p);
-        } else {
-            // rNNN: the CUDA allocator was given `base_alloc` (and `base` is that pointer shifted for
-            // alignment congruence), so the raw pointer is what goes back.
-            (void) cudaFreeHost(p.base_alloc != nullptr ? p.base_alloc : (void *) p.base);
-        }
+    p.slot_need_cold_drain.clear();
+    if (p.alloc != nullptr) {
+        // r215: an `mmap`+THP pool is released with unregister -> munlock -> munmap.  `cudaHostUnregister`
+        // ALONE does not give the pages back on this stack (measured in `archive/work/host-expert-eager-push/`,
+        // P4 §5), because the pin is tied to the VMA; the allocator's free order is exactly that.
+        // The CUDA driver arms are released with cudaFreeHost.
+        ggml_host_alloc_free(p.alloc);
+        p.alloc      = nullptr;
+        p.mmap_bytes = 0;
+        p.registered = false;
         p.base       = nullptr;
         p.base_alloc = nullptr;
         p.base_dev   = nullptr;
@@ -5672,6 +5882,7 @@ static void sink_dev_register_stream_locked(int dev, void * stream) {
     if (st.n_streams < MOE_SINK_MAX_DEV_STREAMS) {
         st.streams[st.n_streams].stream = stream;
         st.streams[st.n_streams].dirty  = false;
+        st.had_stream_sync = false;
         st.n_streams++;
     } else {
         st.stream_overflow = 1;
@@ -5686,10 +5897,7 @@ static void sink_dev_clear_state_locked(int dev, bool destroy_events) {
         if (destroy_events) {
             device_guard dg(dev);
             for (int k = 0; k < MOE_SINK_POST_EV_RING; k++) {
-                if (st.streams[s].ring[k].ev != nullptr) {
-                    (void) cudaEventDestroy(st.streams[s].ring[k].ev);
-                    st.streams[s].ring[k].ev = nullptr;
-                }
+                (void) st.streams[s].ring[k].ev.destroy_now();
                 st.streams[s].ring[k].valid = false;
                 st.streams[s].ring[k].epoch = 0;
             }
@@ -5699,59 +5907,170 @@ static void sink_dev_clear_state_locked(int dev, bool destroy_events) {
     st.dirty           = false;
     st.stream_overflow = 0;
     if (destroy_events) {
-        st.n_streams  = 0;
-        st.meta_depth = 0;
-        st.epoch      = 0;
+        st.n_streams       = 0;
+        st.meta_depth      = 0;
+        st.epoch           = 0;
+        st.completed_epoch = 0;
+        st.had_stream_sync = false;
     }
+}
+
+static bool moe_ev_is_drained_locked(const moe_cuda_event_t & e) {
+    if (e.ev == nullptr || !e.recorded) {
+        return true;
+    }
+#if defined(GGML_USE_HIP)
+    const bool ready = hipEventQuery((hipEvent_t) e.ev) == hipSuccess;
+#else
+    const bool ready = cudaEventQuery(e.ev) == cudaSuccess;
+#endif
+    (void) cudaGetLastError();
+    return ready;
+}
+
+static bool pool_has_cold_fence_ev_locked(const host_pool_t & p, int dev) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return false; }
+    const int n = p.cold_fence_count[dev];
+    for (int i = 0; i < n; i++) {
+        const auto & cf = p.cold_fences[dev][i];
+        if (cf.ev[0].ev != nullptr || cf.ev[1].ev != nullptr) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void pool_record_cold_stream_locked(host_pool_t & p, int dev, void * stream) {
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
-        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) { p.cold_stream_dirty[dev] = true; }
+        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) { pool_mark_cold_dirty_locked(p, dev, stream); }
         return;
     }
-    p.cold_stream[dev] = stream;
     sink_dev_register_stream_locked(dev, stream);
     // R2-P2-4: never treat a capture-mode skip as clean/drained.
     if (moe_stream_is_capturing(stream)) {
-        p.cold_stream_dirty[dev] = true;
+        pool_mark_cold_dirty_locked(p, dev, stream);
         return;
     }
     device_guard dg(dev);
-    if (p.cold_stream_ev[dev] == nullptr &&
-        cudaEventCreateWithFlags(&p.cold_stream_ev[dev], cudaEventDisableTiming) != cudaSuccess) {
-        (void) cudaGetLastError();
-        p.cold_stream_ev[dev]    = nullptr;
-        p.cold_stream_dirty[dev] = true;
+    int idx = -1;
+    const int n = p.cold_fence_count[dev];
+    for (int i = 0; i < n; i++) {
+        if (p.cold_fences[dev][i].stream == stream) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        if (n < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS) {
+            idx = n;
+            p.cold_fence_count[dev] = n + 1;
+            p.cold_fences[dev][idx] = host_pool_t::cold_stream_fence_t{};
+            p.cold_fences[dev][idx].stream = stream;
+        } else {
+            int evict_idx = -1;
+            // First prefer a non-dirty slot whose events have already drained.
+            for (int i = 0; i < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS; i++) {
+                const auto & cf = p.cold_fences[dev][i];
+                if (!pool_has_cold_dirty_stream_locked(p, dev, cf.stream) &&
+                    moe_ev_is_drained_locked(cf.ev[0]) && moe_ev_is_drained_locked(cf.ev[1])) {
+                    evict_idx = i;
+                    break;
+                }
+            }
+            if (evict_idx < 0) {
+                // Next prefer the oldest non-dirty slot (wait out its in-flight events).
+                for (int i = 0; i < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS; i++) {
+                    if (!pool_has_cold_dirty_stream_locked(p, dev, p.cold_fences[dev][i].stream)) {
+                        evict_idx = i;
+                        break;
+                    }
+                }
+                if (evict_idx < 0) {
+                    // All 8 slots are dirty: sync slot 0's events, keeping its dirty mark latched.
+                    evict_idx = 0;
+                }
+                auto & fe = p.cold_fences[dev][evict_idx];
+                for (int k = 0; k < 2; k++) {
+                    if (fe.ev[k].ev != nullptr && fe.ev[k].recorded) {
+#if defined(GGML_USE_HIP)
+                        const bool sync_ok = hipEventSynchronize((hipEvent_t) fe.ev[k].ev) == hipSuccess;
+#else
+                        const bool sync_ok = cudaEventSynchronize(fe.ev[k].ev) == cudaSuccess;
+#endif
+                        if (!sync_ok) {
+                            (void) cudaGetLastError();
+                            pool_mark_cold_dirty_locked(p, dev, stream);
+                            return;
+                        }
+                        fe.ev[k].recorded = false;
+                    }
+                }
+            }
+            auto & fe = p.cold_fences[dev][evict_idx];
+            (void) fe.ev[0].destroy_now();
+            (void) fe.ev[1].destroy_now();
+            for (int m = evict_idx + 1; m < host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS; m++) {
+                p.cold_fences[dev][m - 1] = p.cold_fences[dev][m];
+            }
+            idx = host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS - 1;
+            p.cold_fences[dev][idx] = host_pool_t::cold_stream_fence_t{};
+            p.cold_fences[dev][idx].stream = stream;
+        }
+    }
+    auto & f = p.cold_fences[dev][idx];
+    int slot_k = -1;
+    if (moe_ev_is_drained_locked(f.ev[0])) {
+        slot_k = 0;
+    } else if (moe_ev_is_drained_locked(f.ev[1])) {
+        slot_k = 1;
+    } else {
+        // Both events on this same stream are still in flight: synchronize the older one before
+        // re-recording so hipEventRecord is never called on a pending event.
+        const int oldest = (f.next & 1);
+#if defined(GGML_USE_HIP)
+        const bool sync_ok = hipEventSynchronize((hipEvent_t) f.ev[oldest].ev) == hipSuccess;
+#else
+        const bool sync_ok = cudaEventSynchronize(f.ev[oldest].ev) == cudaSuccess;
+#endif
+        if (!sync_ok) {
+            (void) cudaGetLastError();
+            pool_mark_cold_dirty_locked(p, dev, stream);
+            return;
+        }
+        f.ev[oldest].recorded = false;
+        slot_k = oldest;
+    }
+    if (!f.ev[slot_k].ensure()) {
+        pool_mark_cold_dirty_locked(p, dev, stream);
         return;
     }
-    if (cudaEventRecord(p.cold_stream_ev[dev], (cudaStream_t) stream) != cudaSuccess) {
+    if (!f.ev[slot_k].record(stream)) {
         (void) cudaGetLastError();
-        p.cold_stream_dirty[dev] = true;
+        pool_mark_cold_dirty_locked(p, dev, stream);
         return;
     }
-    p.cold_stream_dirty[dev] = false;
+    f.next = (slot_k + 1) & 1;
+    pool_clear_cold_dirty_stream_locked(p, dev, stream);
 }
 
 static bool pool_cold_streams_drained_locked(const host_pool_t & p, uint32_t dev_mask) {
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
         if ((dev_mask & (1u << d)) == 0u) { continue; }
         if (p.cold_stream_dirty[d]) { return false; }
-        if (p.cold_stream_ev[d] == nullptr) { continue; }
-#if defined(GGML_USE_HIP)
-        const bool ready = hipEventQuery((hipEvent_t) p.cold_stream_ev[d]) == hipSuccess;
-#else
-        const bool ready = cudaEventQuery(p.cold_stream_ev[d]) == cudaSuccess;
-#endif
-        (void) cudaGetLastError();
-        if (!ready) { return false; }
+        const int n = p.cold_fence_count[d];
+        for (int i = 0; i < n; i++) {
+            const auto & f = p.cold_fences[d][i];
+            if (!moe_ev_is_drained_locked(f.ev[0]) || !moe_ev_is_drained_locked(f.ev[1])) {
+                return false;
+            }
+        }
     }
     return true;
 }
 
 static bool pool_sink_partial_post_compute_drained_locked(const host_pool_t & p,
                                                           const host_pool_t::sink_partial_t & pe) {
-    (void) p;
+    uint32_t eff_mask = pe.wait_epoch_mask;
     uint64_t dev_epoch[GGML_CUDA_MAX_DEVICES]       = {};
     bool     dev_dirty[GGML_CUDA_MAX_DEVICES]       = {};
     int      stream_overflow[GGML_CUDA_MAX_DEVICES] = {};
@@ -5760,8 +6079,13 @@ static bool pool_sink_partial_post_compute_drained_locked(const host_pool_t & p,
     const moe_sink_dev_stream_meta * ptrs[GGML_CUDA_MAX_DEVICES] = {};
 
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
-        if ((pe.wait_epoch_mask & (1u << d)) == 0u) { continue; }
+        if ((eff_mask & (1u << d)) == 0u) { continue; }
         const sink_dev_split_state_t & st = g_sink_dev_state[d];
+        if (st.n_streams == 0 && st.had_stream_sync && !st.dirty && !p.cold_stream_dirty[d] &&
+            st.stream_overflow == 0 && st.completed_epoch >= pe.evict_epoch[d]) {
+            eff_mask &= ~(1u << d);
+            continue;
+        }
         dev_epoch[d]       = st.epoch;
         dev_dirty[d]       = st.dirty || p.cold_stream_dirty[d];
         stream_overflow[d] = st.stream_overflow;
@@ -5771,11 +6095,11 @@ static bool pool_sink_partial_post_compute_drained_locked(const host_pool_t & p,
             for (int k = 0; k < MOE_SINK_POST_EV_RING; k++) {
                 const sink_post_ev_slot_t & slot = st.streams[s].ring[k];
                 bool ready = false;
-                if (slot.valid && slot.ev != nullptr) {
+                if (slot.valid && slot.ev.ev != nullptr && slot.ev.recorded) {
 #if defined(GGML_USE_HIP)
-                    ready = hipEventQuery((hipEvent_t) slot.ev) == hipSuccess;
+                    ready = hipEventQuery((hipEvent_t) slot.ev.ev) == hipSuccess;
 #else
-                    ready = cudaEventQuery(slot.ev) == cudaSuccess;
+                    ready = cudaEventQuery(slot.ev.ev) == cudaSuccess;
 #endif
                     (void) cudaGetLastError();
                 }
@@ -5784,7 +6108,7 @@ static bool pool_sink_partial_post_compute_drained_locked(const host_pool_t & p,
         }
         ptrs[d] = st.n_streams > 0 ? metas[d] : nullptr;
     }
-    return moe_sink_post_compute_drained_plan(pe.wait_epoch_mask, GGML_CUDA_MAX_DEVICES,
+    return moe_sink_post_compute_drained_plan(eff_mask, GGML_CUDA_MAX_DEVICES,
                                               pe.evict_epoch, dev_epoch, dev_dirty,
                                               stream_overflow, n_streams, ptrs);
 }
@@ -5819,11 +6143,11 @@ static void sink_dev_note_split_compute_end_locked(int device, void * stream) {
     moe_sink_ring_entry_meta rmeta[MOE_SINK_POST_EV_RING];
     for (int k = 0; k < MOE_SINK_POST_EV_RING; k++) {
         bool ready = false;
-        if (ss.ring[k].valid && ss.ring[k].ev != nullptr) {
+        if (ss.ring[k].valid && ss.ring[k].ev.ev != nullptr && ss.ring[k].ev.recorded) {
 #if defined(GGML_USE_HIP)
-            ready = hipEventQuery((hipEvent_t) ss.ring[k].ev) == hipSuccess;
+            ready = hipEventQuery((hipEvent_t) ss.ring[k].ev.ev) == hipSuccess;
 #else
-            ready = cudaEventQuery(ss.ring[k].ev) == cudaSuccess;
+            ready = cudaEventQuery(ss.ring[k].ev.ev) == cudaSuccess;
 #endif
             (void) cudaGetLastError();
         }
@@ -5835,15 +6159,12 @@ static void sink_dev_note_split_compute_end_locked(int device, void * stream) {
         return;
     }
     device_guard dg(device);
-    if (ss.ring[kslot].ev == nullptr &&
-        cudaEventCreateWithFlags(&ss.ring[kslot].ev, cudaEventDisableTiming) != cudaSuccess) {
-        (void) cudaGetLastError();
-        ss.ring[kslot].ev    = nullptr;
+    if (!ss.ring[kslot].ev.ensure()) {
         ss.ring[kslot].valid = false;
         ss.dirty             = true;
         return;
     }
-    if (cudaEventRecord(ss.ring[kslot].ev, (cudaStream_t) stream) != cudaSuccess) {
+    if (!ss.ring[kslot].ev.record(stream)) {
         (void) cudaGetLastError();
         ss.ring[kslot].valid = false;
         ss.dirty             = true;
@@ -5870,27 +6191,47 @@ static void pool_sink_on_compute_end_if_active(int device, void * stream) {
 // with `p.gen++`), so no CPU overwrite after abandonment can race an already-queued peer GPU UVA read.
 static bool pool_fence_cold_streams_on_slot_locked(host_pool_t & p, int s, int skip_dev) {
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
-        if (d != skip_dev && (p.sink_dev_mask & (1u << d)) != 0u &&
-            p.cold_stream[d] != nullptr && moe_stream_is_capturing(p.cold_stream[d])) {
-            return false;
+        if (d == skip_dev || (p.sink_dev_mask & (1u << d)) == 0u) { continue; }
+        const int n = p.cold_fence_count[d];
+        for (int i = 0; i < n; i++) {
+            void * st = p.cold_fences[d][i].stream;
+            if (st != nullptr && moe_stream_is_capturing(st)) {
+                return false;
+            }
         }
     }
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
-        if (d == skip_dev || (p.sink_dev_mask & (1u << d)) == 0u || p.cold_stream[d] == nullptr) { continue; }
-        cudaEvent_t ev = pool_slot_event(p, s, d);
-        if (ev == nullptr) { return false; }
-        device_guard dg(d);
-        if (cudaEventRecord(ev, (cudaStream_t) p.cold_stream[d]) != cudaSuccess) {
-            (void) cudaGetLastError();
-            p.cold_stream_dirty[d] = true;
-            return false;
+        if (d == skip_dev || (p.sink_dev_mask & (1u << d)) == 0u) { continue; }
+        void * snap[host_pool_t::MOE_COLD_DIRTY_MAX_STREAMS] = {};
+        int n_snap = 0;
+        const int n = p.cold_fence_count[d];
+        for (int i = 0; i < n; i++) {
+            void * st = p.cold_fences[d][i].stream;
+            if (st != nullptr) {
+                snap[n_snap++] = st;
+            }
         }
-        if (p.cold_stream_ev[d] != nullptr) {
-            if (cudaEventRecord(p.cold_stream_ev[d], (cudaStream_t) p.cold_stream[d]) != cudaSuccess) {
-                (void) cudaGetLastError();
-                p.cold_stream_dirty[d] = true;
-            } else {
-                p.cold_stream_dirty[d] = false;
+        if (n_snap == 0) { continue; }
+        const size_t ev_idx = (s >= 0) ? ((size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) d) : p.slot_ev.size();
+        const bool ev_idx_ok = (s >= 0 && ev_idx < p.slot_ev.size());
+        if (n_snap == 1 && ev_idx_ok && moe_ev_is_drained_locked(p.slot_ev[ev_idx])) {
+            if (!pool_slot_record_locked(p, s, d, snap[0], /*sync_on_fail=*/false)) {
+                pool_mark_cold_dirty_locked(p, d, snap[0]);
+                if (s >= 0 && (size_t) s < p.slot_need_cold_drain.size()) {
+                    p.slot_need_cold_drain[(size_t) s] |= (1u << d);
+                }
+                return false;
+            }
+            pool_record_cold_stream_locked(p, d, snap[0]);
+        } else {
+            // Multiple peer streams (or slot_ev still pending): never re-record slot_ev[s, d];
+            // record each stream into its own double-buffered cold_fences[d] slot and require
+            // cold drain on slot `s` inside pool_slot_drained_locked().
+            for (int i = 0; i < n_snap; i++) {
+                pool_record_cold_stream_locked(p, d, snap[i]);
+            }
+            if (s >= 0 && (size_t) s < p.slot_need_cold_drain.size()) {
+                p.slot_need_cold_drain[(size_t) s] |= (1u << d);
             }
         }
     }
@@ -5903,18 +6244,15 @@ static void pool_cold_touch_and_fence_locked(table_t & t, int32_t expert, int ps
     if (p->demote_split && expert >= 0 && (size_t) expert < p->last.size()) {
         p->last[(size_t) expert] = ++p->clock;
     }
+    if (p->slot_touch_seq.size() < (size_t) p->slots) {
+        p->slot_touch_seq.resize((size_t) p->slots, 0u);
+    }
+    p->slot_touch_seq[(size_t) ps] = ++p->slot_touch_clock;
     if (stream == nullptr) { return; }
     const int dev = t.device >= 0 ? t.device : 0;
     if (!moe_stream_is_capturing(stream)) {
-        cudaEvent_t ev = pool_slot_event(*p, ps, dev);
-        if (ev == nullptr) {
-            p->cold_stream_dirty[dev] = true;
-            return;
-        }
-        device_guard dg(dev);
-        if (cudaEventRecord(ev, (cudaStream_t) stream) != cudaSuccess) {
-            (void) cudaGetLastError();
-            p->cold_stream_dirty[dev] = true;
+        if (!pool_slot_record_locked(*p, ps, dev, stream, /*sync_on_fail=*/false)) {
+            pool_mark_cold_dirty_locked(*p, dev, stream);
             return;
         }
     }
@@ -5924,17 +6262,14 @@ static void pool_cold_touch_and_fence_locked(table_t & t, int32_t expert, int ps
 static void pool_record_prs_events_locked(host_pool_t & p, const std::vector<int32_t> & prs, int dev, void * stream) {
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return; }
     if (stream == nullptr || moe_stream_is_capturing(stream)) {
-        p.cold_stream_dirty[dev] = true;
+        pool_mark_cold_dirty_locked(p, dev, stream);
         return;
     }
-    device_guard dg(dev);
     for (int32_t v : prs) {
         const int ps = (v <= -2) ? (-v - 2) : -1;
         if (ps >= 0 && ps < p.slots) {
-            cudaEvent_t ev = pool_slot_event(p, ps, dev);
-            if (ev == nullptr || cudaEventRecord(ev, (cudaStream_t) stream) != cudaSuccess) {
-                (void) cudaGetLastError();
-                p.cold_stream_dirty[dev] = true;
+            if (!pool_slot_record_locked(p, ps, dev, stream, /*sync_on_fail=*/false)) {
+                pool_mark_cold_dirty_locked(p, dev, stream);
             }
         }
     }
@@ -5953,6 +6288,9 @@ static void pool_sink_reap_partials_locked(host_pool_t & p) {
             pool_slot_cpu_clear_fence(p, s_free);
             p.slot_expert[(size_t) s_free] = -1;
             p.slot_state[(size_t) s_free]  = 0;
+            if ((size_t) s_free < p.slot_need_cold_drain.size()) {
+                p.slot_need_cold_drain[(size_t) s_free] = 0u;
+            }
             pool_sink_clear_slot_meta(p, s_free);
         }
         pe = {};
@@ -5987,7 +6325,7 @@ static void pool_sink_on_table_standdown_locked(const table_t & t, bool synced =
         }
     }
     if (synced) {
-        p.cold_stream_dirty[t.device] = false;
+        pool_clear_all_cold_dirty_locked(p, t.device);
         sink_dev_clear_state_locked(t.device, /*destroy_events=*/false);
     }
 }
@@ -6510,8 +6848,12 @@ static void pool_rerank_from_heat_locked(table_t & t) {
             continue;
         }
         pool->expert_slot.erase(e);
+        pool->l3_sketch.mark_evicted(e);
         pool->slot_expert[(size_t) sl] = -1;
         pool->slot_state[(size_t) sl]  = 0;
+        if ((size_t) sl < pool->slot_need_cold_drain.size()) {
+            pool->slot_need_cold_drain[(size_t) sl] = 0u;
+        }
         pool->gen++;
         if ((int) pool->slot_retire_mask.size() == pool->slots) {
             pool->slot_retire_mask[(size_t) sl] = 0;
@@ -6648,6 +6990,20 @@ static bool table_bounce_shared(const table_t & t) {
 }
 
 // Does `t`'s shared ring already hold an entry it can use (the per-table ring's `!t.bounce.empty()`)?
+// Record (or re-create after a stream-destroy retirement) a bounce entry's drain event on `stream`.
+// If event creation or recording fails, synchronize synchronously so `e.host` cannot be overwritten
+// while the queued H2D is still reading it.  Caller holds `g_mutex`.
+static void bounce_record_locked(bounce_t & e, int device, void * stream) {
+    device_guard dg(device);
+    if (e.ev.ensure() && e.ev.record(stream)) {
+        e.busy = true;
+        return;
+    }
+    (void) cudaStreamSynchronize((cudaStream_t) stream);
+    (void) cudaGetLastError();
+    e.busy = false;
+}
+
 static bool bounce_shared_can_serve_locked(const table_t & t) {
     if (!table_bounce_shared(t)) {
         return false;
@@ -6726,9 +7082,9 @@ static int bounce_shared_grow_locked(table_t & t, int replace) {
     if (replace >= 0) {
         // The entry is idle (its event has signalled), so its old buffer can go before the larger one is pinned.
         bounce_t & e = ring[(size_t) replace];
-        if (e.host != nullptr) {
-            (void) cudaFreeHost(e.host);
-            (void) cudaGetLastError();
+        if (e.alloc != nullptr) {
+            ggml_host_alloc_free(e.alloc);
+            e.alloc = nullptr;
             g_dev_bounce_live -= (int64_t) e.cap;
             pinned_tier_release(e.cap);
         }
@@ -6736,17 +7092,22 @@ static int bounce_shared_grow_locked(table_t & t, int replace) {
         e.cap  = 0;
         e.busy = false;
     }
-    void *      mem = nullptr;
-    cudaEvent_t ev  = replace >= 0 ? ring[(size_t) replace].ev : nullptr;
-    const cudaError_t alloc_err = cudaHostAlloc(&mem, want, cudaHostAllocPortable | cudaHostAllocMapped);
-    if (alloc_err != cudaSuccess || mem == nullptr ||
-        (ev == nullptr && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess)) {
+    ggml_host_alloc_desc bdesc{};
+    bdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; bdesc.size = want; bdesc.alignment = 4096;
+    bdesc.portable = true; bdesc.mapped = true; bdesc.tag = "moe-bounce-shared";
+    ggml_host_alloc_t balloc = ggml_host_alloc_new(&bdesc);
+    void *           mem = balloc != nullptr ? ggml_host_alloc_host_ptr(balloc) : nullptr;
+    moe_cuda_event_t ev  = replace >= 0 ? ring[(size_t) replace].ev : moe_cuda_event_t{};
+    const cudaError_t alloc_err = balloc != nullptr ? cudaSuccess : cudaErrorMemoryAllocation;
+    if (alloc_err != cudaSuccess || mem == nullptr || !ev.ensure()) {
         (void) cudaGetLastError();
-        if (mem != nullptr) {
-            (void) cudaFreeHost(mem);
+        if (balloc != nullptr) {
+            ggml_host_alloc_free(balloc);
         }
-        if (replace < 0 && ev != nullptr) {
-            (void) cudaEventDestroy(ev);
+        if (replace < 0) {
+            (void) ev.destroy_now();
+        } else {
+            ring[(size_t) replace].ev = ev;
         }
         g_pinned_off       = true;
         g_pinned_alloc_err = alloc_err != cudaSuccess ? alloc_err : cudaErrorMemoryAllocation;
@@ -6765,6 +7126,7 @@ static int bounce_shared_grow_locked(table_t & t, int replace) {
         g_dev_bounce_regrows++;
     }
     bounce_t & e = ring[(size_t) idx];
+    e.alloc = balloc;
     e.host = (char *) mem;
     e.cap  = want;
     e.ev   = ev;
@@ -6791,26 +7153,30 @@ static int bounce_acquire_shared_locked(table_t & t) {
             continue;
         }
         if (e.busy) {
+            if (e.ev.ev == nullptr || !e.ev.recorded) {
+                e.busy = false;
+            } else {
 #if defined(GGML_USE_HIP)
-            const hipError_t qe    = hipEventQuery((hipEvent_t) e.ev);
-            const bool       ready = qe != hipErrorNotReady;
-            if (ready && qe != hipSuccess) {
-                static bool warned_q = false;
-                if (!warned_q) {
-                    warned_q = true;
-                    fprintf(stderr, "%s: reusing a shared bounce entry whose drain event cannot be queried (device=%d "
-                                    "entry=%d: %s); an in-flight H2D may tear this fill.  Report this with the run's "
-                                    "start-up log (issue #294).\n", __func__, t.device, i, cudaGetErrorString(qe));
+                const hipError_t qe    = hipEventQuery((hipEvent_t) e.ev.ev);
+                const bool       ready = qe != hipErrorNotReady;
+                if (ready && qe != hipSuccess) {
+                    static bool warned_q = false;
+                    if (!warned_q) {
+                        warned_q = true;
+                        fprintf(stderr, "%s: reusing a shared bounce entry whose drain event cannot be queried (device=%d "
+                                        "entry=%d: %s); an in-flight H2D may tear this fill.  Report this with the run's "
+                                        "start-up log (issue #294).\n", __func__, t.device, i, cudaGetErrorString(qe));
+                    }
                 }
-            }
 #else
-            const bool ready = cudaEventQuery(e.ev) != cudaErrorNotReady;
+                const bool ready = cudaEventQuery(e.ev.ev) != cudaErrorNotReady;
 #endif
-            (void) cudaGetLastError();
-            if (!ready) {
-                continue;
+                (void) cudaGetLastError();
+                if (!ready) {
+                    continue;
+                }
+                e.busy = false;
             }
-            e.busy = false;
         }
         if (e.host != nullptr && e.cap >= need) {
             e.seq = ++g_bounce_seq;
@@ -6855,8 +7221,8 @@ static int bounce_acquire_shared_locked(table_t & t) {
     bounce_t & e = ring[(size_t) best];
     if (e.busy) {
         const int64_t tw = ggml_time_us();
-        if (e.ev != nullptr) {
-            (void) cudaEventSynchronize(e.ev);
+        if (e.ev.ev != nullptr && e.ev.recorded) {
+            (void) cudaEventSynchronize(e.ev.ev);
             (void) cudaGetLastError();
         }
         g_dev_bounce_waits++;
@@ -6894,11 +7260,10 @@ static void bounce_shared_free_locked(int device) {
     }
     device_guard dg(device);
     for (bounce_t & e : g_dev_bounce[device]) {
-        if (e.ev != nullptr) {
-            (void) cudaEventDestroy(e.ev);
-        }
-        if (e.host != nullptr) {
-            (void) cudaFreeHost(e.host);
+        (void) e.ev.destroy_now();
+        if (e.alloc != nullptr) {
+            ggml_host_alloc_free(e.alloc);
+            e.alloc = nullptr;
             g_dev_bounce_live -= (int64_t) e.cap;
             pinned_tier_release(e.cap);
         }
@@ -6927,8 +7292,8 @@ static int bounce_drain_oldest_locked(table_t & t) {
     if (best < 0) {
         return -1;
     }
-    if (t.bounce[(size_t) best].ev != nullptr) {
-        (void) cudaEventSynchronize(t.bounce[(size_t) best].ev);
+    if (t.bounce[(size_t) best].ev.ev != nullptr && t.bounce[(size_t) best].ev.recorded) {
+        (void) cudaEventSynchronize(t.bounce[(size_t) best].ev.ev);
         (void) cudaGetLastError();
     }
     t.bounce[(size_t) best].busy = false;
@@ -6947,35 +7312,40 @@ static int bounce_acquire(table_t & t) {
             continue;
         }
         if (t.bounce[(size_t) i].busy) {
-            // issue #294: only `NotReady` means "still copying".  A query that FAILS (a handle from another
-            // device's context, a sticky error from an earlier swallowed call) used to fall through as
-            // "drained" and hand this entry back while its `cudaMemcpyAsync` may still be reading it, which
-            // tears the next expert's bytes into an arena slot.  Say so once; a persistently unqueryable
-            // entry is still reused (skipping it forever would grow the ring without bound), so this line is
-            // the tripwire that says the ring is no longer load-bearing.
+            bounce_t & e = t.bounce[(size_t) i];
+            if (e.ev.ev == nullptr || !e.ev.recorded) {
+                e.busy = false;
+            } else {
+                // issue #294: only `NotReady` means "still copying".  A query that FAILS (a handle from another
+                // device's context, a sticky error from an earlier swallowed call) used to fall through as
+                // "drained" and hand this entry back while its `cudaMemcpyAsync` may still be reading it, which
+                // tears the next expert's bytes into an arena slot.  Say so once; a persistently unqueryable
+                // entry is still reused (skipping it forever would grow the ring without bound), so this line is
+                // the tripwire that says the ring is no longer load-bearing.
 #if defined(GGML_USE_HIP)
-            const hipError_t qe = hipEventQuery((hipEvent_t) t.bounce[(size_t) i].ev);
-            const bool ready = qe != hipErrorNotReady;
-            if (ready && qe != hipSuccess) {
-                static bool warned_q = false;
-                if (!warned_q) {
-                    warned_q = true;
-                    // fprintf, not GGML_LOG_WARN: llama-cli's default threshold is ERROR (see the
-                    // `DEGENERATE TENSOR SPLIT` line), and this is the one line a reporter can act on.
-                    fprintf(stderr, "%s: reusing a bounce entry whose drain event cannot be queried (layer=%d "
-                                    "role=%s device=%d entry=%d: %s); an in-flight H2D may tear this fill.  "
-                                    "Report this with the run's start-up log (issue #294).\n",
-                            __func__, t.layer, t.role.c_str(), t.device, i, cudaGetErrorString(qe));
+                const hipError_t qe = hipEventQuery((hipEvent_t) e.ev.ev);
+                const bool ready = qe != hipErrorNotReady;
+                if (ready && qe != hipSuccess) {
+                    static bool warned_q = false;
+                    if (!warned_q) {
+                        warned_q = true;
+                        // fprintf, not GGML_LOG_WARN: llama-cli's default threshold is ERROR (see the
+                        // `DEGENERATE TENSOR SPLIT` line), and this is the one line a reporter can act on.
+                        fprintf(stderr, "%s: reusing a bounce entry whose drain event cannot be queried (layer=%d "
+                                        "role=%s device=%d entry=%d: %s); an in-flight H2D may tear this fill.  "
+                                        "Report this with the run's start-up log (issue #294).\n",
+                                __func__, t.layer, t.role.c_str(), t.device, i, cudaGetErrorString(qe));
+                    }
                 }
-            }
 #else
-            const bool ready = cudaEventQuery(t.bounce[(size_t) i].ev) != cudaErrorNotReady;
+                const bool ready = cudaEventQuery(e.ev.ev) != cudaErrorNotReady;
 #endif
-            (void) cudaGetLastError();
-            if (!ready) {
-                continue;
+                (void) cudaGetLastError();
+                if (!ready) {
+                    continue;
+                }
+                e.busy = false;
             }
-            t.bounce[(size_t) i].busy = false;
         }
         t.bounce[(size_t) i].seq = ++g_bounce_seq;
         return i;
@@ -7046,18 +7416,19 @@ static int bounce_acquire(table_t & t) {
         }
     }
 #endif
-    void *      mem = nullptr;
-    cudaEvent_t ev  = nullptr;
-    const cudaError_t alloc_err = cudaHostAlloc(&mem, t.host_bytes,
-                                                cudaHostAllocPortable | cudaHostAllocMapped);
-    if (alloc_err != cudaSuccess || cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+    ggml_host_alloc_desc bdesc{};
+    bdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; bdesc.size = t.host_bytes; bdesc.alignment = 4096;
+    bdesc.portable = true; bdesc.mapped = true; bdesc.tag = "moe-bounce-table";
+    ggml_host_alloc_t balloc = ggml_host_alloc_new(&bdesc);
+    void *           mem = balloc != nullptr ? ggml_host_alloc_host_ptr(balloc) : nullptr;
+    moe_cuda_event_t ev;
+    const cudaError_t alloc_err = balloc != nullptr ? cudaSuccess : cudaErrorMemoryAllocation;
+    if (alloc_err != cudaSuccess || !ev.ensure()) {
         (void) cudaGetLastError();
-        if (mem != nullptr) {
-            (void) cudaFreeHost(mem);
+        if (balloc != nullptr) {
+            ggml_host_alloc_free(balloc);
         }
-        if (ev != nullptr) {
-            (void) cudaEventDestroy(ev);
-        }
+        (void) ev.destroy_now();
         // ONE line, then the tier is off.  This used to be silent apart from the fill-failure line, which
         // named a synthesized error instead of the allocation that actually failed (issue #274 follow-up).
         g_pinned_off       = true;
@@ -7080,6 +7451,7 @@ static int bounce_acquire(table_t & t) {
         return -1;
     }
     bounce_t b;
+    b.alloc = balloc;
     b.host = (char *) mem;
     b.ev   = ev;
     b.busy = false;
@@ -7190,7 +7562,7 @@ static cudaError_t cuda_memcpy_2d_chunked_async(void * dst, size_t dpitch,
 // Split-aware non-blocking two-phase partial D2H assembly for `-sm tensor` tables sharing one full-expert
 // `host_pool_t`.  Keeps in-flight partials in `slot_state == 3` until every device in `p.sink_dev_mask` has
 // queued its slice copy and recorded its per-(slot, device) event.  Evicting a live `slot_state == 1` slot
-// requires drained `slot_ev` + `cold_stream_ev`, bumps `p.gen++`, and fences peer cold streams onto `slot_ev`
+// requires drained `slot_ev` + `cold_fences`, bumps `p.gen++`, and fences peer cold streams onto `slot_ev`
 // so no CPU overwrite can ever race an in-flight GPU UVA read.  Caller holds `g_mutex`.
 static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t victim,
                                           const void * dst, int skip_pool_slot, void * stream,
@@ -7263,7 +7635,7 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t 
             for (int k = 0; k < n_arena_tbls_bind; k++) {
                 const int kd = arena_tbls_bind[k]->device;
                 if (kd >= 0 && kd < 32 && arena_tbls_bind[k]->slots <= 0 &&
-                    p.cold_stream_ev[kd] == nullptr && !p.cold_stream_dirty[kd]) {
+                    !pool_has_cold_fence_ev_locked(p, kd) && !p.cold_stream_dirty[kd]) {
                     wm &= ~(1u << kd);
                 }
             }
@@ -7294,6 +7666,9 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t 
             return false;
         }
         if (pe.abandoned) { g_sink_split_abandoned++; } else { g_sink_split_reclaimed++; }
+        if ((size_t) pe.slot < p.slot_need_cold_drain.size()) {
+            p.slot_need_cold_drain[(size_t) pe.slot] = 0u;
+        }
         bind_partial(idx, pe.slot);
         return true;
     };
@@ -7493,12 +7868,7 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t 
     if (!copy_ok) {
         g_sink_decl_copy++;
         if (any_queued) {
-            cudaEvent_t ev = pool_slot_event(p, s_sink, dev);
-            device_guard dg(dev);
-            if (ev == nullptr || cudaEventRecord(ev, st) != cudaSuccess) {
-                (void) cudaStreamSynchronize(st);
-                (void) cudaGetLastError();
-            }
+            (void) pool_slot_record_locked(p, s_sink, dev, (void *) st);
             pe.abandoned = true;
         } else if (moe_sink_can_release_on_copy_fail_plan(
                        any_queued, pe.mask,
@@ -7508,6 +7878,9 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t 
             pool_slot_cpu_clear_fence(p, s_sink);
             p.slot_expert[(size_t) s_sink] = -1;
             p.slot_state[(size_t) s_sink]  = 0;
+            if ((size_t) s_sink < p.slot_need_cold_drain.size()) {
+                p.slot_need_cold_drain[(size_t) s_sink] = 0u;
+            }
             pool_sink_clear_slot_meta(p, s_sink);
             pe = {};
             pool_sink_sync_table_counts_locked(p);
@@ -7517,14 +7890,7 @@ static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t 
         return;
     }
 
-    cudaEvent_t ev = pool_slot_event(p, s_sink, dev);
-    {
-        device_guard dg(dev);
-        if (ev == nullptr || cudaEventRecord(ev, st) != cudaSuccess) {
-            (void) cudaStreamSynchronize(st);
-            (void) cudaGetLastError();
-        }
-    }
+    (void) pool_slot_record_locked(p, s_sink, dev, (void *) st);
 
     const uint32_t new_mask = pe.mask | my_bit;
     if (new_mask != p.sink_dev_mask) {
@@ -7656,6 +8022,7 @@ static bool read_expert_bytes_locked(table_t & t, int32_t expert, size_t rd_off,
 // once into a portable slot so peer GPUs copy their slices from RAM instead of issuing duplicate storage
 // reads.  Strictly non-blocking under `g_mutex`; falls back cleanly to per-device `bounce_acquire`.
 struct split_cold_slot_t {
+    ggml_host_alloc_t alloc = nullptr;
     char *       host       = nullptr;
     void *       dev        = nullptr;
     size_t       cap        = 0;
@@ -7665,9 +8032,9 @@ struct split_cold_slot_t {
     uint32_t     want_mask  = 0;
     uint32_t     done_mask  = 0;
     uint64_t     seq        = 0;
-    bool         reading    = false;
-    bool         held       = false;   // published by decode wave, held until owner consumes/releases
-    cudaEvent_t  ev[GGML_CUDA_MAX_DEVICES] = {};
+    bool             reading    = false;
+    bool             held       = false;   // published by decode wave, held until owner consumes/releases
+    moe_cuda_event_t ev[GGML_CUDA_MAX_DEVICES];
 };
 static std::vector<split_cold_slot_t> g_split_cold;
 static uint64_t                       g_split_cold_seq          = 0;
@@ -7695,11 +8062,11 @@ static bool split_cold_slot_drained_locked(const split_cold_slot_t & s) {
         return false;
     }
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
-        if (s.ev[d] == nullptr) { continue; }
+        if (s.ev[d].ev == nullptr || !s.ev[d].recorded) { continue; }
 #if defined(GGML_USE_HIP)
-        const bool ready = hipEventQuery((hipEvent_t) s.ev[d]) != hipErrorNotReady;
+        const bool ready = hipEventQuery((hipEvent_t) s.ev[d].ev) != hipErrorNotReady;
 #else
-        const bool ready = cudaEventQuery(s.ev[d]) != cudaErrorNotReady;
+        const bool ready = cudaEventQuery(s.ev[d].ev) != cudaErrorNotReady;
 #endif
         (void) cudaGetLastError();
         if (!ready) { return false; }
@@ -7708,9 +8075,9 @@ static bool split_cold_slot_drained_locked(const split_cold_slot_t & s) {
 }
 
 static void split_cold_release_host_locked(split_cold_slot_t & s) {
-    if (s.host == nullptr) { return; }
-    (void) cudaFreeHost(s.host);
-    (void) cudaGetLastError();
+    if (s.alloc == nullptr) { s.host = nullptr; s.dev = nullptr; s.cap = 0; return; }
+    ggml_host_alloc_free(s.alloc);
+    s.alloc = nullptr;
     g_split_cold_live_bytes = g_split_cold_live_bytes >= (int64_t) s.cap ? (g_split_cold_live_bytes - (int64_t) s.cap) : 0;
     pinned_tier_release(s.cap);
     s.host = nullptr;
@@ -7724,11 +8091,10 @@ static void split_cold_free_locked(int device, const std::set<const void *> * de
             s.table_host = nullptr; s.expert = -1; s.done_mask = 0;
         }
         for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
-            if (s.ev[d] != nullptr && (drop_all || device < 0 || d == device)) {
+            if (s.ev[d].ev != nullptr && (drop_all || device < 0 || d == device)) {
                 device_guard dg(d);
-                (void) cudaEventDestroy(s.ev[d]);
+                (void) s.ev[d].destroy_now();
                 (void) cudaGetLastError();
-                s.ev[d] = nullptr;
             }
         }
         if (drop_all || device < 0) { split_cold_release_host_locked(s); }
@@ -7748,14 +8114,8 @@ static bool split_cold_acquire_locked(table_t & t, int32_t expert, void * stream
     static const bool pool_h2d = getenv("MOE_HOST_POOL_H2D") != nullptr;
 
     auto ensure_dev_event = [&](split_cold_slot_t & sc) -> bool {
-        if (sc.ev[dev] != nullptr) { return true; }
         device_guard dg(dev);
-        if (cudaEventCreateWithFlags(&sc.ev[dev], cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
-            sc.ev[dev] = nullptr;
-            return false;
-        }
-        return true;
+        return sc.ev[dev].ensure();
     };
     auto bind_out = [&](const split_cold_slot_t & sc, int slot_idx) {
         const bool use_h2d = moe_split_cold_use_h2d_plan(pool_h2d, sc.dev == nullptr);
@@ -7832,13 +8192,13 @@ static bool split_cold_acquire_locked(table_t & t, int32_t expert, void * stream
 #endif
         if (budget_ok) {
             device_guard dg(dev);
-            void * mem = nullptr;
-            if (cudaHostAlloc(&mem, want, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess && mem != nullptr) {
-                void * dev_ptr = nullptr;
-                if (cudaHostGetDevicePointer(&dev_ptr, mem, 0) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    dev_ptr = nullptr;
-                }
+            ggml_host_alloc_desc sdesc{};
+            sdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; sdesc.size = want; sdesc.alignment = 4096;
+            sdesc.portable = true; sdesc.mapped = true; sdesc.tag = "moe-split-cold";
+            ggml_host_alloc_t salloc = ggml_host_alloc_new(&sdesc);
+            if (salloc != nullptr) {
+                void * mem = ggml_host_alloc_host_ptr(salloc);
+                void * dev_ptr = ggml_host_alloc_dev_ptr(salloc);
                 if (idle_small >= 0) {
                     split_cold_release_host_locked(g_split_cold[(size_t) idle_small]);
                     idx = idle_small;
@@ -7846,6 +8206,7 @@ static bool split_cold_acquire_locked(table_t & t, int32_t expert, void * stream
                     g_split_cold.emplace_back();
                     idx = (int) g_split_cold.size() - 1;
                 }
+                g_split_cold[(size_t) idx].alloc = salloc;
                 g_split_cold[(size_t) idx].host = (char *) mem;
                 g_split_cold[(size_t) idx].dev  = dev_ptr;
                 g_split_cold[(size_t) idx].cap  = want;
@@ -8003,8 +8364,8 @@ static int decode_pool_try_reserve_slot_locked(host_pool_t & p, const table_t & 
     const int n_slots = p.slots < (int) p.slot_state.size() ? p.slots : (int) p.slot_state.size();
     const int n_exp   = n_slots < (int) p.slot_expert.size() ? n_slots : (int) p.slot_expert.size();
     for (int s = 0; s < n_exp; s++) {
-        if (p.slot_state[(size_t) s] == 4 && p.slot_expert[(size_t) s] == expert) {
-            return -1;   // already being filled by another wave
+        if ((p.slot_state[(size_t) s] == 4 || p.slot_state[(size_t) s] == 5) && p.slot_expert[(size_t) s] == expert) {
+            return -1;   // already being filled or CPU-promoted
         }
     }
     const int slot = pool_free_slot_locked(p, pool_sink_reserve(p));
@@ -8017,6 +8378,284 @@ static int decode_pool_try_reserve_slot_locked(host_pool_t & p, const table_t & 
     p.slot_state[(size_t) slot]  = 4;   // in-flight parallel decode L2 fill
     p.gen++;
     return slot;
+}
+
+// v8 L3 In-Place & Compute-Overlap Async Promotion helpers (guarded by g_mutex / decode_io_sync()->cv).
+// Leaf mutex g_promote_mu MUST ONLY ever be taken inside g_mutex or standalone (never acquiring g_mutex
+// inside g_promote_mu), guaranteeing 100% deadlock freedom between CPU doorbell thread and GPU host thread.
+struct v8_deferred_promote_item {
+    moe_cpu_pool_l3_promote_ticket ticket{};
+    bool                           commit = false;
+};
+static int                                    g_cpu_promote_inflight = 0;
+static std::mutex                             g_promote_mu;
+static std::vector<v8_deferred_promote_item>  g_deferred_l3_promotes;
+
+static bool v8_host_pool_live_locked(const host_pool_t * p) noexcept;
+
+static void v8_apply_promote_finish_locked(const moe_cpu_pool_l3_promote_ticket & ticket, bool commit) {
+    host_pool_t * p = (host_pool_t *) ticket.pool_ctx;
+    if (v8_host_pool_live_locked(p)) {
+        const int s = (int) ticket.slot;
+        if (s >= 0 && s < (int) p->slot_state.size() && s < (int) p->slot_expert.size() &&
+            p->slot_state[(size_t) s] == 5 && p->slot_expert[(size_t) s] == ticket.raw_expert) {
+            const bool dup = (p->expert_slot.find(ticket.raw_expert) != p->expert_slot.end());
+            if (commit && !dup && !p->failed) {
+                p->slot_state[(size_t) s]         = 1;  // RESIDENT
+                p->expert_slot[ticket.raw_expert] = (int32_t) s;
+                p->gen++;
+                if (p->fence_slot_expert != nullptr && s < p->slots) {
+                    p->fence_slot_expert[(size_t) s].store(ticket.raw_expert, std::memory_order_release);
+                }
+            } else {
+                p->slot_expert[(size_t) s] = -1;
+                p->slot_state[(size_t) s]  = 0;  // FREE rollback
+                p->gen++;
+                pool_slot_cpu_clear_fence(*p, s);
+            }
+        }
+    }
+    if (g_cpu_promote_inflight > 0) {
+        --g_cpu_promote_inflight;
+    }
+}
+
+static void v8_drain_deferred_promotes_locked() {
+    std::vector<v8_deferred_promote_item> batch;
+    {
+        std::lock_guard<std::mutex> plk(g_promote_mu);
+        if (g_deferred_l3_promotes.empty()) {
+            return;
+        }
+        batch.swap(g_deferred_l3_promotes);
+    }
+    for (const auto & item : batch) {
+        v8_apply_promote_finish_locked(item.ticket, item.commit);
+    }
+    if (g_cpu_promote_inflight == 0) {
+        decode_io_sync()->cv.notify_all();
+    }
+}
+
+static bool v8_stream_is_capturing(void * stream) noexcept {
+    if (stream == nullptr) {
+        return false;
+    }
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+    const hipError_t err = hipStreamIsCapturing((hipStream_t) stream, &st);
+    if (err != hipSuccess) {
+        (void) hipGetLastError();
+        return true;
+    }
+    return st != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    const cudaError_t err = cudaStreamIsCapturing((cudaStream_t) stream, &st);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    return st != cudaStreamCaptureStatusNone;
+#endif
+}
+
+static bool table_v8_l3_eligible_locked(const table_t & t, bool is_capturing) noexcept {
+    moe_cpu_v8_l3_elig_in in{};
+    in.v8_l3_enabled      = moe_cpu_pool_v8_l3_enabled();
+    in.v8_fault_latched   = moe_cpu_pool_v8_fault_latched(t.device);
+    in.is_dio             = g_pool_dio;
+    in.is_graph_capturing = is_capturing;
+    in.layout_ok          = (!t.identity && t.n_slices == 0 && t.host != nullptr && t.arena != nullptr && t.slots > 0);
+    in.has_host_ptr       = (t.host != nullptr);
+    in.host_bytes         = t.host_bytes > 0 ? t.host_bytes : t.expert_bytes;
+    in.n_experts          = t.n_experts;
+    const host_pool_t * p = table_pool_peek_locked(t);
+    in.pool_slots         = (p != nullptr && p->slots > 0) ? p->slots : 0;
+    in.n_slices           = (t.n_slices == 0) ? 1 : (t.n_slices > 1 ? t.n_slices : 2);
+    in.qtype              = moe_cpu_pool_qtype_from_ggml(t.wtype);
+    return moe_cpu_v8_table_l3_eligible(in);
+}
+
+static bool v8_host_pool_live_locked(const host_pool_t * p) noexcept {
+    if (p == nullptr) {
+        return false;
+    }
+    for (const auto & kv : g_host_pools) {
+        if (&kv.second == p) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool v8_l3_promote_reserve_cb(
+        void *                           pool_ctx,
+        int32_t                          raw_expert,
+        uint64_t                         tok_id,
+        moe_cpu_pool_l3_promote_ticket * out_ticket) {
+    if (pool_ctx == nullptr || out_ticket == nullptr || raw_expert < 0) {
+        return false;
+    }
+    *out_ticket = moe_cpu_pool_l3_promote_ticket{};
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return false;  // non-blocking: never stall CPU worker on g_mutex contention
+    }
+    v8_drain_deferred_promotes_locked();
+    host_pool_t * p = (host_pool_t *) pool_ctx;
+    if (!v8_host_pool_live_locked(p) || p->failed || p->base == nullptr ||
+        p->slots <= 0 || p->host_bytes == 0 || raw_expert >= p->n_experts) {
+        return false;
+    }
+    if (p->expert_slot.find(raw_expert) != p->expert_slot.end()) {
+        return false;  // already resident or retiring
+    }
+    const int n_slots = p->slots < (int) p->slot_state.size() ? p->slots : (int) p->slot_state.size();
+    const int n_exp   = n_slots < (int) p->slot_expert.size() ? n_slots : (int) p->slot_expert.size();
+    for (int s = 0; s < n_exp; ++s) {
+        const uint8_t st = p->slot_state[(size_t) s];
+        if ((st == 3 || st == 4 || st == 5) && p->slot_expert[(size_t) s] == raw_expert) {
+            return false;  // already in-flight (sink partial, decode fill, or CPU promotion)
+        }
+    }
+    if (tok_id != p->l3_sketch_last_tok_id) {
+        p->l3_sketch_last_tok_id = tok_id;
+        if ((++p->l3_sketch_tokens & 255u) == 0u) {
+            p->l3_sketch.decay_epoch();
+        }
+    }
+    if (!p->l3_sketch.observe_miss(raw_expert)) {
+        out_ticket->skipped_1hit = true;
+        return false;
+    }
+    if (!p->l3_budget_init) {
+        p->l3_promote_budget.reset(
+            moe_cpu_pool_v8_promote_max_gbps(),
+            moe_cpu_pool_v8_promote_max_experts_per_tok());
+        p->l3_budget_init = true;
+    }
+    int slot = pool_free_slot_locked(*p, pool_sink_reserve(*p));
+    int32_t evicted_expert = -1;
+    if (slot < 0) {
+        // Pool is 100% full (e.g. MOE_HOST_POOL_SINK saturated every slot).
+        // Swap ONE truly cold, completely GPU-drained, non-2-hit RESIDENT slot using full
+        // cold-stream drain + B4 Dekker unpublish + per-slot cold-stream fence (matching sink eviction).
+        uint32_t dev_mask = p->sink_dev_mask;
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; ++d) {
+            if (p->cold_fence_count[d] > 0 || p->cold_stream_dirty[d] ||
+                p->cold_stream_dirty_count[d] > 0 || p->cold_stream_dirty_overflow[d]) {
+                dev_mask |= (1u << d);
+            }
+        }
+        if (dev_mask == 0u || !pool_cold_streams_drained_locked(*p, dev_mask)) {
+            return false;
+        }
+        const uint64_t min_age = (uint64_t) (n_exp / 2 > 8 ? n_exp / 2 : 8);
+        int best_s = -1;
+        uint64_t best_touch = UINT64_MAX;
+        for (int s = 0; s < n_exp; ++s) {
+            if (p->slot_state[(size_t) s] != 1) {
+                continue;
+            }
+            const int32_t e_old = p->slot_expert[(size_t) s];
+            if (e_old < 0 || e_old == raw_expert) {
+                continue;
+            }
+            if (p->l3_sketch.get_state(e_old) == 2u) {
+                continue;  // keep already 2-hit promoted hot experts
+            }
+            const uint64_t ts = (s < (int) p->slot_touch_seq.size()) ? p->slot_touch_seq[(size_t) s] : 0u;
+            if (p->slot_touch_clock > ts && (p->slot_touch_clock - ts) < min_age) {
+                continue;  // recently touched on GPU cold path; never evict
+            }
+            if (ts > 0u && ts == p->slot_touch_clock) {
+                continue;
+            }
+            if (pool_slot_cpu_readers_busy(*p, s) || !pool_slot_drained_locked(*p, s)) {
+                continue;
+            }
+            if (best_s < 0 || ts < best_touch) {
+                best_s = s;
+                best_touch = ts;
+            }
+        }
+        if (best_s < 0) {
+            return false;
+        }
+        const int32_t e_old = p->slot_expert[(size_t) best_s];
+        const int32_t prev_fence = pool_slot_cpu_unpublish_locked(*p, best_s);
+        if (prev_fence == -2 || !pool_slot_drained_locked(*p, best_s) ||
+            !pool_cold_streams_drained_locked(*p, dev_mask) ||
+            !pool_fence_cold_streams_on_slot_locked(*p, best_s, -1)) {
+            pool_slot_cpu_republish_locked(*p, best_s, prev_fence);
+            return false;
+        }
+        // Check bandwidth token bucket once we hold a drained cold victim; republish on deny.
+        const uint64_t now_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!p->l3_promote_budget.try_acquire(now_ns, tok_id, p->host_bytes)) {
+            pool_slot_cpu_republish_locked(*p, best_s, prev_fence);
+            out_ticket->skipped_bw = true;
+            return false;
+        }
+        p->expert_slot.erase(e_old);
+        p->l3_sketch.mark_evicted(e_old);
+        evicted_expert = e_old;
+        slot = best_s;
+        if (p->slot_touch_seq.size() < (size_t) p->slots) {
+            p->slot_touch_seq.resize((size_t) p->slots, 0u);
+        }
+        p->slot_touch_seq[(size_t) slot] = ++p->slot_touch_clock;
+        p->l3_evict_cursor = (best_s + 1) % n_exp;
+    } else {
+        if (slot >= n_exp || p->slot_state[(size_t) slot] != 0 ||
+            p->slot_expert[(size_t) slot] >= 0 || !pool_slot_drained_locked(*p, slot)) {
+            return false;
+        }
+        const uint64_t now_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!p->l3_promote_budget.try_acquire(now_ns, tok_id, p->host_bytes)) {
+            out_ticket->skipped_bw = true;
+            return false;
+        }
+        pool_slot_cpu_clear_fence(*p, slot);
+    }
+    (void) evicted_expert;
+    p->slot_expert[(size_t) slot] = raw_expert;
+    p->slot_state[(size_t) slot]  = 5;  // CPU_PROMOTING: invisible until full copy + release
+    p->gen++;
+    ++g_cpu_promote_inflight;
+
+    out_ticket->pool_ctx     = (void *) p;
+    out_ticket->dst_slot_ptr = (uint8_t *) p->base + (size_t) slot * p->host_bytes;
+    out_ticket->copy_bytes   = p->host_bytes;
+    out_ticket->slot         = (int32_t) slot;
+    out_ticket->raw_expert   = raw_expert;
+    out_ticket->reserved     = true;
+    return true;
+}
+
+static void v8_l3_promote_finish_cb(const moe_cpu_pool_l3_promote_ticket & ticket, bool commit) {
+    if (!ticket.reserved || ticket.pool_ctx == nullptr || ticket.slot < 0) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        // NEVER block CPU doorbell thread on g_mutex (prevents AB-BC-CA deadlock if GPU host
+        // thread holds g_mutex while waiting on GPU stream -> wait_acc_kernel -> CPU thread).
+        {
+            std::lock_guard<std::mutex> plk(g_promote_mu);
+            g_deferred_l3_promotes.push_back(v8_deferred_promote_item{ ticket, commit });
+        }
+        decode_io_sync()->cv.notify_all();
+        return;
+    }
+    v8_drain_deferred_promotes_locked();
+    v8_apply_promote_finish_locked(ticket, commit);
+    if (g_cpu_promote_inflight == 0) {
+        decode_io_sync()->cv.notify_all();
+    }
 }
 
 // True when the slimmed P2b growth budget (byte cap + alloc-fail latch + pinned tier latch) or the
@@ -8093,11 +8732,9 @@ static int decode_split_cold_try_reserve_idle_locked(table_t & t, bool * out_has
         return -1;
     }
     split_cold_slot_t & sc = g_split_cold[(size_t) idx];
-    if (sc.ev[dev] == nullptr) {
+    {
         device_guard dg(dev);
-        if (cudaEventCreateWithFlags(&sc.ev[dev], cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
-            sc.ev[dev] = nullptr;
+        if (!sc.ev[dev].ensure()) {
             return -1;
         }
     }
@@ -8152,17 +8789,17 @@ static bool decode_split_cold_sync_oldest_unlocked(std::unique_lock<std::mutex> 
     int n_waits = 0;
     const split_cold_slot_t & sc = g_split_cold[(size_t) best];
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
-        if (sc.ev[d] == nullptr) {
+        if (sc.ev[d].ev == nullptr || !sc.ev[d].recorded) {
             continue;
         }
 #if defined(GGML_USE_HIP)
-        const bool ready = hipEventQuery((hipEvent_t) sc.ev[d]) != hipErrorNotReady;
+        const bool ready = hipEventQuery((hipEvent_t) sc.ev[d].ev) != hipErrorNotReady;
 #else
-        const bool ready = cudaEventQuery(sc.ev[d]) != cudaErrorNotReady;
+        const bool ready = cudaEventQuery(sc.ev[d].ev) != cudaErrorNotReady;
 #endif
         (void) cudaGetLastError();
         if (!ready) {
-            waits[n_waits++] = { d, sc.ev[d] };
+            waits[n_waits++] = { d, sc.ev[d].ev };
         }
     }
     if (n_waits == 0) {
@@ -8230,6 +8867,9 @@ static void decode_prefetch_release_entry_locked(decode_prefetch_entry_t & e, in
                 pool_slot_cpu_clear_fence(p, e.pool_slot);
                 p.slot_expert[(size_t) e.pool_slot] = -1;
                 p.slot_state[(size_t) e.pool_slot]  = 0;
+                if ((size_t) e.pool_slot < p.slot_need_cold_drain.size()) {
+                    p.slot_need_cold_drain[(size_t) e.pool_slot] = 0u;
+                }
                 p.gen++;
             }
         }
@@ -8417,7 +9057,7 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
                 : (sc.table_host == t.host && sc.expert == expert && sc.host_bytes == t.host_bytes);
             if (sc.host == pf->buf_host && pf->split_cold_published && !sc.reading && sc.held &&
                 sc.seq == pf->split_cold_seq && key_ok &&
-                t.device >= 0 && t.device < GGML_CUDA_MAX_DEVICES && sc.ev[t.device] != nullptr) {
+                t.device >= 0 && t.device < GGML_CUDA_MAX_DEVICES && sc.ev[t.device].ev != nullptr) {
                 sc.held      = false;
                 pf->consumed = true;
                 static const bool pool_h2d = getenv("MOE_HOST_POOL_H2D") != nullptr;
@@ -8553,11 +9193,14 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t 
         split_cold_slot_t & sc = g_split_cold[(size_t) src.split_cold_slot];
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             device_guard dg(dev);
-            if (sc.ev[dev] != nullptr) {
-                if (cudaEventRecord(sc.ev[dev], st) != cudaSuccess) {
+            if (sc.ev[dev].ensure()) {
+                if (!sc.ev[dev].record(stream)) {
                     (void) cudaStreamSynchronize(st);
                     (void) cudaGetLastError();
                 }
+            } else {
+                (void) cudaStreamSynchronize(st);
+                (void) cudaGetLastError();
             }
             if (split_cold_ok && dev < 32) {
                 sc.done_mask |= (1u << dev);
@@ -8572,10 +9215,7 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t 
     if (src.pool_slot >= 0 && pool != nullptr) {
         // Mark when this slot's copy to THIS device has drained, so a later hand-over to an arena victim
         // can safely overwrite it (per-device: a process-wide slot may serve several devices).
-        cudaEvent_t ev = pool_slot_event(*pool, src.pool_slot, dev);
-        if (ev != nullptr) {
-            (void) cudaEventRecord(ev, st);
-        }
+        (void) pool_slot_record_locked(*pool, src.pool_slot, dev, stream);
         if (retire && src.pool_slot < (int) pool->slot_state.size()) {
             // wip/moe-cpu-overlap B4: block NEW CPU pins (seq_cst) before retiring; already-pinned
             // readers drain naturally and pool_reap_locked waits for cpu_readers == 0 before reuse.
@@ -8584,8 +9224,7 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t 
             pool->gen++;
         }
     } else if (src.bounce >= 0 && src.bounce < (int) t.bounce.size()) {
-        (void) cudaEventRecord(t.bounce[(size_t) src.bounce].ev, st);
-        t.bounce[(size_t) src.bounce].busy = true;
+        bounce_record_locked(t.bounce[(size_t) src.bounce], dev, stream);
     }
 }
 
@@ -9174,10 +9813,7 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
                         pool_slot_cpu_republish_locked(*pool, s_sink, prev_fence);
                         g_sink_decl_copy++;
                     } else {
-                        cudaEvent_t ev = pool_slot_event(*pool, s_sink, t.device >= 0 ? t.device : 0);
-                    if (ev != nullptr) {
-                            (void) cudaEventRecord(ev, (cudaStream_t) stream);
-                        }
+                        (void) pool_slot_record_locked(*pool, s_sink, t.device >= 0 ? t.device : 0, stream);
                         // P1-1: D2H copy is still in flight; publish_cpu_fence=false keeps
                         // fence_slot_expert == -1 until pool_slot_drained_locked() succeeds.
                         pool_slot_assign_locked(*pool, s_sink, victim, /*publish_cpu_fence=*/false);
@@ -10017,6 +10653,7 @@ static void heat_map_open_locked(const char * model_path) {
         g_heat_path     = std::string(env_dir) + "/" + base_name + ".moe-heatmap";
         g_heat_write_ok = access(env_dir, W_OK) == 0;
     } else if (g_heat_frozen) {
+        g_heat_path     = primary;   // MOE_EXPERT_HEATMAP=load: load + seed, never write
         g_heat_write_ok = false;
     } else if (primary_readable && access(primary.c_str(), W_OK) != 0) {
         // A read-only heat map IS the freeze signal: load and seed from it, never overwrite it, and do
@@ -10753,7 +11390,7 @@ static void free_table_buffers_locked(table_t & t) {
     if (t.remap_dev != nullptr){ (void) cudaFree(t.remap_dev); t.remap_dev = nullptr; }
     if (t.cpu_ids_dev != nullptr){ (void) cudaFree(t.cpu_ids_dev); t.cpu_ids_dev = nullptr; }
     t.cpu_ids_cap   = 0;
-    t.cpu_ids_dirty = false;
+    set_cpu_ids_dirty_locked(t, false);
     t.cpu_ids_host.clear();
     devremap_free_locked(t);
     if (t.prs_dev != nullptr) { (void) cudaFree(t.prs_dev); t.prs_dev = nullptr; }
@@ -11010,7 +11647,7 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
     // and refuses to seed one that does not.  A type-pinned table cannot take the remap path at all, so the
     // answer is not a preference for it: mirror it regardless, or it must not be served (the guards below).
     const bool want_identity = identity_ok && slots == t.n_experts && t.host != nullptr && t.expert_bytes > 0 &&
-                               (t.need_full || heat_seed_above_floor(t));
+                               (t.need_full || g_bimodal_force_identity || heat_seed_above_floor(t));
     if (want_identity && defer_identity) {
         t.identity_pending = true;
         // Allocate the small device routing-tally mirror while VRAM sizing runs; identity bytes are
@@ -11338,9 +11975,8 @@ static void startup_fill_deferred_identities_locked() {
         }
 
         void * staging_raw         = nullptr;
+        ggml_host_alloc_t staging_alloc = nullptr;
         size_t staging_alloc_bytes = 0;
-        // Use 0u (hipHostMallocDefault) when single-device: vendors/hip.h does not define cudaHostAllocDefault.
-        const unsigned int alloc_flags = n_active_devs > 1 ? (unsigned int) cudaHostAllocPortable : 0u;
 
 #if defined(_WIN32) && defined(GGML_USE_HIP)
         {
@@ -11359,7 +11995,16 @@ static void startup_fill_deferred_identities_locked() {
         if (n_halves >= 1 && slots_per_half >= 1) {
             device_guard dg(first_dev);
             const size_t want = (size_t) n_halves * (size_t) slots_per_half * slot_stride + align;
-            if (cudaHostAlloc(&staging_raw, want, alloc_flags) == cudaSuccess && staging_raw != nullptr) {
+            ggml_host_alloc_desc sdesc{};
+            sdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE;
+            sdesc.size = want;
+            sdesc.alignment = 4096;
+            sdesc.portable = n_active_devs > 1;
+            sdesc.mapped = n_active_devs > 1;
+            sdesc.tag = "moe-startup-staging";
+            staging_alloc = ggml_host_alloc_new(&sdesc);
+            if (staging_alloc != nullptr) {
+                staging_raw = ggml_host_alloc_host_ptr(staging_alloc);
                 staging_alloc_bytes  = want;
                 g_pinned_tier_bytes += (int64_t) staging_alloc_bytes;
             } else {
@@ -11576,7 +12221,10 @@ static void startup_fill_deferred_identities_locked() {
             }
             {
                 device_guard dg(first_dev);
-                (void) cudaFreeHost(staging_raw);
+                if (staging_alloc != nullptr) {
+                    ggml_host_alloc_free(staging_alloc);
+                    staging_alloc = nullptr;
+                }
                 (void) cudaGetLastError();
                 pinned_tier_release(staging_alloc_bytes);
                 staging_raw = nullptr;
@@ -11650,8 +12298,8 @@ static void pool_post_sizing_overflow_locked() {
             if (t.bounce.shared == nullptr && !t.bounce.empty()) {
                 device_guard dg(t.device >= 0 ? t.device : 0);
                 for (bounce_t & b : t.bounce) {
-                    if (b.ev != nullptr) { (void) cudaEventDestroy(b.ev); }
-                    if (b.host != nullptr) { (void) cudaFreeHost(b.host); pinned_tier_release(t.host_bytes); }
+                    (void) b.ev.destroy_now();
+                    if (b.alloc != nullptr) { ggml_host_alloc_free(b.alloc); b.alloc = nullptr; pinned_tier_release(t.host_bytes); }
                 }
                 (void) cudaGetLastError();
                 t.bounce.clear();
@@ -12755,18 +13403,69 @@ void alloc_all_locked() {
             }
         }
 #endif
+        int total_ovf_devs = 0;
+        double pre_link_gbs[GGML_CUDA_MAX_DEVICES] = {};
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            if (g_gtt_arena || ggml_cuda_info().devices[d].integrated) {
+                continue;
+            }
+            int     d_ovf   = 0;
+            int64_t d_slots = 0;
+            int64_t d_exps  = 0;
+            for (const table_t & t : g_tables) {
+                if (t.device != d || t.n_experts <= 0) {
+                    continue;
+                }
+                d_slots += t.slots;
+                d_exps  += t.n_experts;
+                if (!t.identity && t.slots > 0 && t.slots < t.n_experts &&
+                    t.host != nullptr && t.n_slices == 0 &&
+                    moe_cpu_pool_qtype_supported(moe_cpu_pool_qtype_from_ggml(t.wtype))) {
+                    ++d_ovf;
+                }
+            }
+            if (d_ovf > 0 && d_exps > 0) {
+                ++total_ovf_devs;
+                const double d_res = (double) d_slots / (double) d_exps;
+                double lg = (double) ggml_cuda_device_h2d_gbps(d);
+                if (!(lg > 0.0) && d_res < 0.99) {
+                    device_guard dg_link(d);
+                    lg = (double) ggml_cuda_device_h2d_fill_gbps(d, (size_t) 2 << 20);
+                }
+                pre_link_gbs[d] = lg;
+            }
+        }
         for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
             int       n_ovf = 0;
             int64_t   tot_s = 0;
+            int64_t   tot_l2 = 0;
             int64_t   tot_e = 0;
             ggml_type sample_qt = GGML_TYPE_COUNT;
-            int       sample_ncols_x = 0;
+            int       sample_ncols_x    = 0;
+            int       sample_nrows_x    = 0;
+            size_t    sample_row_stride = 0;
+            bool      have_strided_geom = false;
+            int       lockstep_devs     = 1;
+            uint32_t  lockstep_dev_mask = (d >= 0 && d < 32) ? (1u << d) : 0u;
             for (const table_t & t : g_tables) {
                 if (t.device != d || t.n_experts <= 0) {
                     continue;
                 }
                 tot_s += t.slots;
                 tot_e += t.n_experts;
+                {
+                    const int64_t non_vram = std::max<int64_t>(0, (int64_t) t.n_experts - (int64_t) t.slots);
+                    if (table_cold_ok(t)) {
+                        tot_l2 += non_vram;
+                    } else {
+                        const host_pool_t * hp = table_pool_peek_locked(t);
+                        if (pool_cold_geometry_ok(t, hp) && hp->slots > 0) {
+                            tot_l2 += std::min<int64_t>(non_vram, (int64_t) hp->slots);
+                        } else if (g_pool_enabled && !g_pool_budget_explicit) {
+                            tot_l2 += non_vram;
+                        }
+                    }
+                }
                 if (!t.identity && t.slots > 0 && t.slots < t.n_experts && t.host != nullptr && t.n_slices == 0) {
                     const moe_cpu_qtype qt = moe_cpu_pool_qtype_from_ggml(t.wtype);
                     if (moe_cpu_pool_qtype_supported(qt)) {
@@ -12774,8 +13473,47 @@ void alloc_all_locked() {
                         if (sample_qt == GGML_TYPE_COUNT) {
                             sample_qt = t.wtype;
                         }
-                        if (sample_ncols_x == 0 && t.ne0 > 0) {
-                            sample_ncols_x = (int) t.ne0;
+                        int    t_cols   = 0;
+                        int    t_rows   = 0;
+                        size_t t_stride = 0;
+                        if (t.host_pitch > 0 && t.expert_bytes > 0) {
+                            t_rows = (int) (t.expert_bytes / t.host_pitch);
+                            const size_t row_b = (t_rows > 0) ? (t.expert_bytes / (size_t) t_rows) : 0;
+                            const size_t ts = ggml_type_size(t.wtype);
+                            t_cols   = ts > 0 ? (int) ((row_b / ts) * (size_t) ggml_blck_size(t.wtype)) : 0;
+                            t_stride = t.host_pitch;
+                        } else if (t.ne0 > 0) {
+                            t_cols = (int) t.ne0;
+                            const size_t row_b = ggml_row_size(t.wtype, t.ne0);
+                            t_rows = row_b > 0 ? (int) (t.expert_bytes / row_b) : 0;
+                        }
+                        if (!have_strided_geom && t_stride > 0 && t_cols >= 256 && t_rows > 0) {
+                            sample_ncols_x    = t_cols;
+                            sample_nrows_x    = t_rows;
+                            sample_row_stride = t_stride;
+                            have_strided_geom = true;
+                        } else if (!have_strided_geom && sample_ncols_x == 0 && t_cols > 0) {
+                            sample_ncols_x    = t_cols;
+                            sample_nrows_x    = t_rows;
+                            sample_row_stride = t_stride;
+                        }
+                        if (total_ovf_devs > 1 && lockstep_devs < total_ovf_devs) {
+                            uint32_t host_dev_mask = 0u;
+                            int      host_dev_cnt  = 0;
+                            for (const table_t & o : g_tables) {
+                                if (o.host == t.host && !o.identity && o.slots > 0 && o.slots < o.n_experts &&
+                                    o.device >= 0 && o.device < 32) {
+                                    const uint32_t bit = 1u << o.device;
+                                    if ((host_dev_mask & bit) == 0u) {
+                                        host_dev_mask |= bit;
+                                        ++host_dev_cnt;
+                                    }
+                                }
+                            }
+                            if (host_dev_cnt > lockstep_devs) {
+                                lockstep_devs     = host_dev_cnt;
+                                lockstep_dev_mask = host_dev_mask;
+                            }
                         }
                     }
                 }
@@ -12785,35 +13523,175 @@ void alloc_all_locked() {
             }
             const double res_frac = (double) tot_s / (double) tot_e;
             const bool   discrete = !ggml_cuda_info().devices[d].integrated;
-            double link_gbs = (double) ggml_cuda_device_h2d_gbps(d);
+            double link_gbs = pre_link_gbs[d] > 0.0 ? pre_link_gbs[d] : (double) ggml_cuda_device_h2d_gbps(d);
             if (!(link_gbs > 0.0) && n_ovf > 0 && res_frac < 0.99 && discrete && !g_gtt_arena) {
                 device_guard dg_link(d);
                 link_gbs = (double) ggml_cuda_device_h2d_fill_gbps(d, (size_t) 2 << 20);
             }
+            double cfg_link_gbs = link_gbs;
+            if (lockstep_devs > 1) {
+                double sum_lg = 0.0;
+                int    cnt_lg = 0;
+                for (int pd = 0; pd < GGML_CUDA_MAX_DEVICES && pd < 32; ++pd) {
+                    if ((lockstep_dev_mask & (1u << pd)) != 0u && pre_link_gbs[pd] > 0.0) {
+                        sum_lg += pre_link_gbs[pd];
+                        ++cnt_lg;
+                    }
+                }
+                if (cnt_lg > 0) {
+                    cfg_link_gbs = sum_lg / (double) cnt_lg;
+                }
+            }
             const bool armed = moe_cpu_pool_configure_device(
                     d, n_ovf, res_frac, /*runtime_hit_rate=*/res_frac, /*runtime_accesses=*/0,
-                    link_gbs, commit_avail, discrete, g_gtt_arena, sample_qt, sample_ncols_x);
+                    cfg_link_gbs, commit_avail, discrete, g_gtt_arena, sample_qt, sample_ncols_x,
+                    sample_nrows_x, sample_row_stride, total_ovf_devs, lockstep_devs,
+                    tot_s, tot_l2, tot_e);
             if (armed) {
                 // Pre-allocate cpu_ids_dev (initialized to all -1) once at sizing so HIP-Graph
                 // capture sees a constant active state and stable device pointer across all replays.
-                device_guard dg_cpu(d);
-                for (table_t & t : g_tables) {
+                //
+                // Cross-stream ordering & fail-soft rollback (#657 round 17j):
+                // cudaMemset() enqueues asynchronously on the legacy default stream (stream 0),
+                // which is NOT ordered with hipStreamNonBlocking compute streams. Wait for
+                // stream 0 completion once per device after the sizing loop (cold path only;
+                // zero hot-path device sync) BEFORE publishing any t.cpu_ids_dev pointer, and
+                // roll back cleanly on any malloc/memset/sync failure so callers never observe
+                // uninitialized or racy cpu_ids_dev or silently miss delegated rows.
+                struct cpu_ids_init_pending_t {
+                    table_t *            table = nullptr;
+                    int32_t *            dev   = nullptr;
+                    int64_t              cap   = 0;
+                    std::vector<int32_t> host_buf;
+                };
+                auto reset_cpu_ids_fields = [](table_t & t) noexcept {
+                    t.cpu_ids_dev   = nullptr;
+                    t.cpu_ids_cap   = 0;
+                    t.cpu_ids_host.clear();
+                    set_cpu_ids_dirty_locked(t, false);
+                };
+                auto is_cpu_ids_eligible = [&](const table_t & t) -> bool {
                     if (t.device != d || t.identity || t.slots <= 0 || t.slots >= t.n_experts ||
                         t.host == nullptr || t.n_slices != 0 || t.cpu_ids_dev != nullptr) {
+                        return false;
+                    }
+                    return moe_cpu_pool_qtype_supported(moe_cpu_pool_qtype_from_ggml(t.wtype));
+                };
+                size_t n_eligible = 0;
+                for (const table_t & t : g_tables) {
+                    if (is_cpu_ids_eligible(t)) {
+                        ++n_eligible;
+                    }
+                }
+                if (n_eligible == 0) {
+                    continue;
+                }
+                std::vector<cpu_ids_init_pending_t> init_pending;
+                try {
+                    init_pending.reserve(n_eligible);
+                } catch (const std::bad_alloc &) {
+                    GGML_LOG_WARN("%s: dev %d cpu_ids_dev pending vector reserve(%zu) failed; "
+                                  "skipping cpu_ids_dev init (0 GPU allocs)\n",
+                                  __func__, d, n_eligible);
+                    continue;
+                }
+                device_guard dg_cpu(d);
+                struct cpu_ids_pending_guard_t {
+                    std::vector<cpu_ids_init_pending_t> & items;
+                    void rollback_all() noexcept {
+                        bool freed_any = false;
+                        for (cpu_ids_init_pending_t & p : items) {
+                            if (p.dev != nullptr) {
+                                (void) cudaFree(p.dev);
+                                p.dev = nullptr;
+                                freed_any = true;
+                            }
+                            if (p.table != nullptr) {
+                                p.table->cpu_ids_dev   = nullptr;
+                                p.table->cpu_ids_cap   = 0;
+                                p.table->cpu_ids_host.clear();
+                                set_cpu_ids_dirty_locked(*p.table, false);
+                            }
+                            p.host_buf.clear();
+                        }
+                        if (freed_any) {
+                            (void) cudaGetLastError();
+                        }
+                    }
+                    ~cpu_ids_pending_guard_t() {
+                        rollback_all();
+                    }
+                } pending_guard{ init_pending };
+                for (table_t & t : g_tables) {
+                    if (!is_cpu_ids_eligible(t)) {
                         continue;
                     }
-                    if (!moe_cpu_pool_qtype_supported(moe_cpu_pool_qtype_from_ggml(t.wtype))) {
+                    const int64_t cap   = std::max<int64_t>(256, (int64_t) t.n_experts * 8);
+                    const size_t  bytes = (size_t) cap * sizeof(int32_t);
+                    std::vector<int32_t> host_buf;
+                    try {
+                        host_buf.assign((size_t) cap, -1);
+                    } catch (const std::bad_alloc &) {
+                        GGML_LOG_WARN("%s: dev %d cpu_ids_host alloc(%zu B) failed for layer=%d role=%s; "
+                                      "table will run unmasked GPU path (0 GPU alloc)\n",
+                                      __func__, d, bytes, t.layer, t.role.c_str());
+                        reset_cpu_ids_fields(t);
                         continue;
                     }
-                    const int64_t cap = std::max<int64_t>(256, (int64_t) t.n_experts * 8);
-                    if (cudaMalloc((void **) &t.cpu_ids_dev, (size_t) cap * sizeof(int32_t)) == cudaSuccess) {
-                        t.cpu_ids_cap = cap;
-                        t.cpu_ids_host.assign((size_t) cap, -1);
-                        (void) cudaMemset(t.cpu_ids_dev, 0xFF, (size_t) cap * sizeof(int32_t));
-                        t.cpu_ids_dirty = false;
+                    int32_t * dev = nullptr;
+                    const cudaError_t alloc_err = cudaMalloc((void **) &dev, bytes);
+                    if (alloc_err != cudaSuccess || dev == nullptr) {
+                        (void) cudaGetLastError();
+                        GGML_LOG_WARN("%s: dev %d cpu_ids_dev cudaMalloc(%zu B) failed for layer=%d role=%s (%s); "
+                                      "table will run unmasked GPU path\n",
+                                      __func__, d, bytes, t.layer, t.role.c_str(),
+                                      cudaGetErrorString(alloc_err != cudaSuccess ? alloc_err : cudaErrorMemoryAllocation));
+                        reset_cpu_ids_fields(t);
+                        continue;
+                    }
+                    const cudaError_t memset_err = cudaMemset(dev, 0xFF, bytes);
+                    if (memset_err != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        (void) cudaFree(dev);
+                        (void) cudaGetLastError();
+                        GGML_LOG_WARN("%s: dev %d cpu_ids_dev cudaMemset(%zu B) failed for layer=%d role=%s (%s); "
+                                      "rolled back, table will run unmasked GPU path\n",
+                                      __func__, d, bytes, t.layer, t.role.c_str(),
+                                      cudaGetErrorString(memset_err));
+                        reset_cpu_ids_fields(t);
+                        continue;
+                    }
+                    try {
+                        init_pending.push_back({ &t, dev, cap, std::move(host_buf) });
+                    } catch (const std::bad_alloc &) {
+                        (void) cudaFree(dev);
+                        (void) cudaGetLastError();
+                        GGML_LOG_WARN("%s: dev %d cpu_ids_dev pending push_back failed for layer=%d role=%s; "
+                                      "rolled back, table will run unmasked GPU path\n",
+                                      __func__, d, t.layer, t.role.c_str());
+                        reset_cpu_ids_fields(t);
+                        continue;
+                    }
+                }
+                if (!init_pending.empty()) {
+                    const cudaError_t sync_err = cudaStreamSynchronize((cudaStream_t) nullptr);
+                    if (sync_err == cudaSuccess) {
+                        // Pure noexcept commit: all host_bufs are pre-allocated and swapped in.
+                        for (cpu_ids_init_pending_t & p : init_pending) {
+                            table_t & t = *p.table;
+                            t.cpu_ids_dev   = p.dev;
+                            t.cpu_ids_cap   = p.cap;
+                            t.cpu_ids_host.swap(p.host_buf);
+                            set_cpu_ids_dirty_locked(t, false);
+                            p.dev           = nullptr;
+                            p.table         = nullptr;
+                        }
                     } else {
                         (void) cudaGetLastError();
-                        t.cpu_ids_dev = nullptr;
+                        GGML_LOG_WARN("%s: dev %d cpu_ids_dev default-stream init sync failed (%s); "
+                                      "rolling back %zu table(s) to unmasked GPU path\n",
+                                      __func__, d, cudaGetErrorString(sync_err), init_pending.size());
+                        pending_guard.rollback_all();
                     }
                 }
             }
@@ -12835,11 +13713,15 @@ static int cpu_pool_table_max_jobs_locked(const table_t & t, int64_t n_tok) {
         nrows_s = row_b > 0 ? (int64_t) (t.expert_bytes / row_b) : 0;
     }
     const bool is_down = (t.sem.find("down") != std::string::npos);
+    const bool use_rdna4_out_buf =
+            (moe_cpu_pool_device_coop_route(t.device, t.wtype) == MOE_CPU_COOP_ROUTE_RDNA4_V1);
     // Conservative `shared_x_across_slots = false`: `nchannels_y` is not known at partition time,
     // so bounding by `X_BUF_BYTES / x_row_bytes` guarantees planner_cap <= publisher_cap for ALL
     // `nchannels_y >= 1` (including broadcast MUL_MAT_ID with `nchannels_y > 1`).
+    // Non-RDNA4_V1 routes strictly keep the legacy 8192-float single-wave planning cap.
     return moe_cpu_pool_max_jobs_for_shape(
-            ncols_s, nrows_s, n_tok, /*shared_x_across_slots=*/false, /*for_glu_pair_lane=*/!is_down);
+            ncols_s, nrows_s, n_tok, /*shared_x_across_slots=*/false, /*for_glu_pair_lane=*/!is_down,
+            /*gpu_glu_multiwave=*/false, /*rdna4_extended_out_buf=*/use_rdna4_out_buf);
 }
 
 // Shared Phase 1 CPU-miss partition helper (used by both moe_cache_update_host and devremap_submirror_repair_batch).
@@ -12862,9 +13744,41 @@ static bool cpu_pool_partition_table_locked(
     if (!moe_cpu_pool_qtype_supported(qt)) {
         return false;
     }
-    const int    max_cpu   = cpu_pool_table_max_jobs_locked(t, n_tok);
     const double pcie_frac = moe_cpu_pool_get_pcie_frac(t.device);
-    if (max_cpu <= 0 || pcie_frac >= 1.0 || !moe_cpu_pool_stream_ready(t.device, stream)) {
+    const bool   is_cap    = v8_stream_is_capturing(stream);
+    const bool   v8_l3_ok  = table_v8_l3_eligible_locked(t, is_cap);
+    if (pcie_frac >= 1.0) {
+        const bool settled = moe_cpu_pool_settled_dma_only(t.device);
+        if (!settled || ((t.cpu_pool_hit_sample_ctr++ & 63u) == 0u)) {
+            int64_t vram_hits     = 0;
+            int64_t l3_misses     = 0;
+            int64_t l2_miss_bytes = 0;
+            int64_t l3_miss_bytes = 0;
+            int64_t route_acc     = 0;
+            const int64_t eb      = (int64_t) t.expert_bytes;
+            for (int64_t i = 0; i < n; ++i) {
+                const int32_t e = raw_ids[i];
+                if (e >= 0 && e < t.n_experts) {
+                    ++route_acc;
+                    if (t.expert_slot.find(e) != t.expert_slot.end()) {
+                        ++vram_hits;
+                    } else if (table_expert_in_l2_cold_peek_locked(t, e)) {
+                        l2_miss_bytes += eb;
+                    } else {
+                        ++l3_misses;
+                        l3_miss_bytes += eb;
+                    }
+                }
+            }
+            if (route_acc > 0) {
+                (void) moe_cpu_pool_observe_routing_hits_ex(
+                        t.device, vram_hits, l3_misses, route_acc, l2_miss_bytes, l3_miss_bytes, n_tok);
+            }
+        }
+        return false;
+    }
+    const int max_cpu = cpu_pool_table_max_jobs_locked(t, n_tok);
+    if (max_cpu <= 0 || !moe_cpu_pool_stream_ready(t.device, stream)) {
         int64_t vram_hits = 0;
         int64_t route_acc = 0;
         for (int64_t i = 0; i < n; ++i) {
@@ -12877,13 +13791,13 @@ static bool cpu_pool_partition_table_locked(
             }
         }
         if (route_acc > 0) {
-            (void) moe_cpu_pool_observe_routing_hits(t.device, vram_hits, route_acc);
+            (void) moe_cpu_pool_observe_routing_hits_ex(
+                    t.device, vram_hits, 0, route_acc, 0, 0, n_tok);
         }
         return false;
     }
-    // wip/moe-cpu-overlap B2: never delegate rows on a table whose cold source the GPU cannot read
-    // (otherwise the timeout/fault GPU true fallback has no `cold_base` and the row stays 0.0f).
-    if (!table_gpu_cold_ready_locked(t)) {
+    // wip/moe-cpu-overlap B2 + v8: allow L3-eligible tables even without GPU cold_base.
+    if (!table_gpu_cold_ready_locked(t) && !v8_l3_ok) {
         static bool warned_no_cold_source = false;
         if (!warned_no_cold_source) {
             warned_no_cold_source = true;
@@ -12912,21 +13826,19 @@ static bool cpu_pool_partition_table_locked(
             }
         }
     }
-    // B2: on a pool-backed table (host master is pageable / not GPU-readable by raw expert id) only
-    // pool-resident cold misses may be delegated, so every delegated row has a resolvable GPU cold
-    // source; a pinned host-master table keeps the MOE_CPU_MISS_POOL_L2_ONLY policy.
+    // B2 + v8: on a pool-backed table, L2 misses delegate by pcie_frac while v8_l3_ok also allows L3 misses.
     const bool host_cold_ok = t.host_dev != nullptr && t.cold_safe && t.n_slices == 0;
     const bool ram_only = moe_cpu_pool_l2_only() ? !table_cold_ok(t) : !host_cold_ok;
     const moe_cpu_pool_partition_result pr = moe_cpu_pool_partition_misses(
             raw_v.data(), vram_v.data(), cold_v.data(), (int) n,
             /*cpu_enabled=*/true, qt, pcie_frac, max_cpu, tmp_gpu.data(), cpu_ids_out.data(),
-            ram_only);
+            ram_only, /*allow_l3=*/v8_l3_ok);
     // Feed per-device L1 hit-rate samples so AUTO mode enters dormancy if hit_rate >= 99%.
     // If this observation flips the device dormant (or sees a GPU-side doorbell fault), abort
     // the partition so this pass falls back cleanly to full-GPU remap with zero -1 masked slots.
     const int64_t route_acc = (int64_t) n - (int64_t) pr.n_neg_ids;
     const bool still_active = (route_acc > 0)
-        ? moe_cpu_pool_observe_routing_hits(t.device, (int64_t) pr.n_vram_hits, route_acc)
+        ? moe_cpu_pool_observe_routing_hits_ex(t.device, (int64_t) pr.n_vram_hits, 0, route_acc, 0, 0, n_tok)
         : moe_cpu_pool_device_active(t.device);
     if (!moe_cpu_pool_should_commit_partition_plan(still_active, /*device_faulted=*/false, pr.n_cpu_misses)) {
         *n_cpu_misses_out = 0;
@@ -13084,6 +13996,7 @@ static void devremap_batch_clear_locked();   // device remap: drop the pending s
 static void report_locked();                 // the whole exit census (defined with `moe_cache_report` below)
 static void span_ring_layout_invalidate_locked();
 static void span_ring_forget_locked(int device, const std::set<const void *> & dead_hosts, bool full_reset);
+static int  span_ring_retire_stream_locked(int phys, void * stream);
 
 
 
@@ -13160,6 +14073,56 @@ bool moe_cache_ready() {
 // `moe_cache_repair_copy` inside the capture, whose transient bounce ring and per-call host copies cannot
 // be baked into a replayed graph.  Decline capture and let this pass run directly so the repair happens
 // outside a capture.  Only promises already broken count -- a healthy promise is honoured in place.
+bool moe_cache_capture_safe(int device, const struct ggml_cgraph * cgraph) {
+    if (!moe_cache_has_pending_promises()) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unordered_set<const void *> broken;
+    for (const table_t & t : g_tables) {
+        if (t.device != device || t.taken_cpy == nullptr) {
+            continue;
+        }
+        const bool identity_ok = t.identity && t.arena != nullptr && t.slots >= t.n_experts;
+        const bool remap_ok    = t.arena != nullptr && t.slots > 0 && t.remap_dev != nullptr && t.remap_n_used > 0;
+        const bool servable    = g_enabled && !t.fill_failed && !(t.need_full && !identity_ok) &&
+                                 (identity_ok || remap_ok);
+        if (!servable) {
+            broken.insert(t.taken_cpy);
+        }
+    }
+    if (broken.empty() || cgraph == nullptr) {
+        return true;
+    }
+    for (int n = 0; n < cgraph->n_nodes; n++) {
+        const ggml_tensor * node = cgraph->nodes[n];
+        if (node == nullptr) {
+            continue;
+        }
+        for (int k = 0; k < GGML_MAX_SRC; k++) {
+            const ggml_tensor * s = node->src[k];
+            if (s != nullptr && broken.count((const void *) s) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// wip/umem-arena-guard: is this device's "VRAM" the same physical pool as host RAM?
+//
+// On an integrated GPU (an APU, e.g. gfx1151 / Strix Halo) `hipDeviceProp_t::totalGlobalMem` IS the
+// shared GTT window -- this box reports "Total VRAM: 124000 MiB" on a 128 GiB machine -- so the arena's
+// AUTO sizing ("free VRAM") reads the whole host pool, and the weights, the pinned host-expert master
+// and the arena all compete for one budget.  Measured (2026-10-19, 35B-A3B Q4_K_M, `-ncmoe 40`, no
+// explicit MIB): a 123 GiB box went to 121 GiB resident + 13 GiB of swap before the load finished.
+//
+// There is also nothing to win: an expert in the host master is already device-reachable through the
+// same physical memory, so a slot in the arena would hold a copy of bytes the device can read anyway.
+// The default is therefore OFF on a shared pool; the host-expert path (`-ncmoe`/`-cmoe`) is unaffected
+// and simply runs without the arena.  `MOE_EXPERT_CACHE_UNIFIED=1` re-enables it for platforms that do
+// partition the two pools (e.g. Windows, where an APU can be capped to a fixed VRAM carve-out), but
+// AUTO cannot size a shared pool, so that arm also requires an explicit `MOE_EXPERT_CACHE_MIB`.
 static bool moe_cache_shared_pool_device(int device) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return false;
@@ -13494,6 +14457,8 @@ static bool residency_audit_locked(int device) {
         }
         all += (int64_t) t.n_experts * (int64_t) t.expert_bytes;
     }
+    const int64_t cov_m = g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+    const int64_t all_m = g_res_host_mirror[device].load(std::memory_order_relaxed);
     if (cov != cov_m || all != all_m) {
         GGML_LOG_WARN("%s: dev=%d: the residency mirrors drifted from the table set (covered %.1f vs %.1f MiB, "
                       "host %.1f vs %.1f MiB) -- a `t.slots`/registration change is missing its accounting\n",
@@ -13512,29 +14477,29 @@ static int64_t * gather_read_counter(int device) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return nullptr;
     }
+    std::lock_guard<std::mutex> lock(g_gather_read_mutex);
     if (g_gather_read_dev[device] == nullptr) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_gather_read_dev[device] == nullptr) {
-            int64_t * d = nullptr;
-            int64_t * h = nullptr;
-            void    * e = nullptr;
-            if (cudaMalloc((void **) &d, sizeof(int64_t)) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return nullptr;
-            }
-            if (cudaMemset(d, 0, sizeof(int64_t)) != cudaSuccess ||
-                cudaMallocHost((void **) &h, sizeof(int64_t)) != cudaSuccess ||
-                cudaEventCreateWithFlags((cudaEvent_t *) &e, cudaEventDisableTiming) != cudaSuccess) {
-                (void) cudaGetLastError();
-                if (d != nullptr) { (void) cudaFree(d); }
-                if (h != nullptr) { (void) cudaFreeHost(h); }
-                return nullptr;
-            }
-            *h = 0;
-            g_gather_read_dev[device] = d;
-            g_gather_read_pin[device] = h;
-            g_gather_read_ev [device] = e;
+        int64_t * d = nullptr;
+        int64_t * h = nullptr;
+        if (cudaMalloc((void **) &d, sizeof(int64_t)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
         }
+        ggml_host_alloc_desc hdesc{};
+        hdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; hdesc.size = sizeof(int64_t); hdesc.alignment = 4096;
+        hdesc.portable = true; hdesc.mapped = true; hdesc.tag = "moe-gather-read-pin";
+        ggml_host_alloc_t halloc = ggml_host_alloc_new(&hdesc);
+        if (cudaMemset(d, 0, sizeof(int64_t)) != cudaSuccess || halloc == nullptr) {
+            (void) cudaGetLastError();
+            if (d != nullptr) { (void) cudaFree(d); }
+            if (halloc != nullptr) { ggml_host_alloc_free(halloc); }
+            return nullptr;
+        }
+        h = (int64_t *) ggml_host_alloc_host_ptr(halloc);
+        *h = 0;
+        g_gather_read_dev[device] = d;
+        g_gather_read_pin[device] = h;
+        g_gather_read_pin_alloc[device] = halloc;
     }
     return g_gather_read_dev[device];
 }
@@ -13544,17 +14509,17 @@ static void gather_read_mirror_async(int device, void * stream) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return;
     }
+    std::lock_guard<std::mutex> lock(g_gather_read_mutex);
     int64_t * d = g_gather_read_dev[device];
     int64_t * h = g_gather_read_pin[device];
-    void    * e = g_gather_read_ev [device];
-    if (d == nullptr || h == nullptr || e == nullptr) {
+    if (d == nullptr || h == nullptr || !g_gather_read_ev[device].ensure()) {
         return;
     }
     if (cudaMemcpyAsync(h, d, sizeof(int64_t), cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess) {
         (void) cudaGetLastError();
         return;
     }
-    if (cudaEventRecord((cudaEvent_t) e, (cudaStream_t) stream) != cudaSuccess) {
+    if (!g_gather_read_ev[device].record(stream)) {
         (void) cudaGetLastError();
     }
 }
@@ -13564,22 +14529,27 @@ static void gather_read_mirror_async(int device, void * stream) {
 // compared against a 1.5x threshold.
 int64_t moe_cache_gather_read(int device) {
     if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        std::lock_guard<std::mutex> lock(g_gather_read_mutex);
         int64_t * h = g_gather_read_pin[device];
-        void    * e = g_gather_read_ev [device];
-        if (h != nullptr && e != nullptr && cudaEventQuery((cudaEvent_t) e) == cudaSuccess) {
+        moe_cuda_event_t & ev = g_gather_read_ev[device];
+        if (h != nullptr && ev.ev != nullptr && ev.recorded && cudaEventQuery(ev.ev) == cudaSuccess) {
             const int64_t v = *h;
             if (v > g_gather_read_bytes) {
                 g_gather_read_bytes = v;
             }
         }
+        return g_gather_read_bytes + g_gather_read_host.load(std::memory_order_relaxed);
     }
-    return g_gather_read_bytes + g_gather_read_host;
+    return g_gather_read_bytes + g_gather_read_host.load(std::memory_order_relaxed);
 }
 
 int64_t moe_cache_resident_bytes(int device) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return 0;
     }
+    return g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+}
+
 bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t * gather_read) {
     if (gather_read != nullptr) {
         *gather_read = moe_cache_gather_read(device);
@@ -13593,6 +14563,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t 
     // how many bytes come over the link in the steady state.  That capacity IS the device's resident expert bytes
     // (`g_arena_dev_bytes`, kept O(1) by `arena_bytes_delta`), so no second mirror is needed.  Lock-free -- see the
     // mirrors' comment.
+    const int64_t cov = g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+    const int64_t all = g_res_host_mirror[device].load(std::memory_order_relaxed);
     if (covered != nullptr) { *covered = cov; }
     if (host != nullptr)    { *host    = all; }
     return all > 0;
@@ -14037,14 +15009,235 @@ static void reset_preflight_state_locked(int device) {
     }
 }
 
+// A backend context is about to destroy one of its streams. Retire only the cache events recorded
+// on that stream so other contexts on the same device keep their events and in-flight guards.
+void moe_cache_stream_destroyed(int device, void * stream) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
+        return;
+    }
+    device_guard dg(device);
+    const int phys = ggml_cuda_get_physical_device(device);
+    int retired_dr_map        = 0;
+    int retired_dr_lag        = 0;
+    int retired_gather        = 0;
+    int retired_bounce_shared = 0;
+    int retired_bounce_table  = 0;
+    int retired_span          = 0;
+    int retired_pool_slot     = 0;
+    int retired_cold          = 0;
+    int retired_sink          = 0;
+    int retired_split_cold    = 0;
+    bool retired_any          = false;
+    {
+        std::unique_lock<std::mutex> lock(g_mutex);
+        if (g_decode_io_inflight > 0) {
+            decode_io_sync()->cv.wait(lock, [] { return g_decode_io_inflight == 0; });
+        }
+        for (bounce_t & e : g_dev_bounce[device]) {
+            if (e.ev.retire(stream)) {
+                e.busy = false;
+                retired_bounce_shared++;
+                retired_any = true;
+            }
+        }
+        for (table_t & t : g_tables) {
+            if (t.device == device) {
+                for (bounce_t & e : t.bounce.own) {
+                    if (e.ev.retire(stream)) {
+                        e.busy = false;
+                        retired_bounce_table++;
+                        retired_any = true;
+                    }
+                }
+            }
+            if (t.dr_device == device) {
+                if (t.dr_map_ev.retire(stream)) {
+                    t.dr_map_ok = false;
+                    t.dr_map_submirror = false;
+                    retired_dr_map++;
+                    retired_any = true;
+                }
+                if (t.dr_lag_ev.retire(stream)) {
+                    retired_dr_lag++;
+                    retired_any = true;
+                    if (!t.dr_lag_flag) {
+                        t.dr_lag_n = 0;
+                        t.dr_lag_nused = 0;
+                        t.dr_lag_ntok = 0;
+                    }
+                }
+                if (wddm_remap_should_track_reader_event(g_wddm_remap_async_1tok)) {
+                    if (t.dr_remap_ev.retire(stream)) {
+                        retired_any = true;
+                    }
+                    if (t.dr_map_stream == stream) {
+                        if (t.dr_map_reader_lost || t.dr_map_upload_lost) {
+                            (void) cudaStreamSynchronize((cudaStream_t) stream);
+                            (void) cudaGetLastError();
+                            retired_any = true;
+                        }
+                        t.dr_map_stream = nullptr;
+                        t.dr_map_reader_lost = false;
+                        t.dr_map_upload_lost = false;
+                    }
+                }
+            }
+            if (t.dr_last_stream == stream) {
+                t.dr_last_stream = nullptr;
+                t.dr_last_ids = nullptr;
+            }
+            if (t.last_compute_stream == stream) {
+                t.last_compute_stream = nullptr;
+            }
+        }
+        // Span ring: MOE_HOST_POOL_SHARED_SPAN_RING puts all devices in row 0, so scan every row.
+        // `span_buf_t::ev_dev[]` is indexed by physical runtime device ordinal (`phys`).
+        retired_span = span_ring_retire_stream_locked(phys, stream);
+        if (retired_span > 0) {
+            retired_any = true;
+        }
+        // Process-wide L2 host pools: per-(slot, device) events and cold-stream fence events.
+        for (auto & kv : g_host_pools) {
+            host_pool_t & p = kv.second;
+            for (int s = 0; s < p.slots; s++) {
+                const size_t idx = (size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) device;
+                if (idx < p.slot_ev.size() && p.slot_ev[idx].retire(stream)) {
+                    retired_pool_slot++;
+                    retired_any = true;
+                }
+            }
+            int n_cf = p.cold_fence_count[device];
+            bool cold_stream_match = false;
+            for (int i = 0; i < n_cf; ) {
+                auto & cf = p.cold_fences[device][i];
+                if (cf.ev[0].retire(stream)) {
+                    retired_cold++;
+                    retired_any = true;
+                }
+                if (cf.ev[1].retire(stream)) {
+                    retired_cold++;
+                    retired_any = true;
+                }
+                if (cf.stream == stream) {
+                    // Destroy any orphan handle whose ensure() succeeded but record() failed
+                    // (skipped by retire() because recorded == false) without inflating retired_cold.
+                    if (cf.ev[0].ev != nullptr) {
+                        (void) cf.ev[0].destroy_now();
+                    }
+                    if (cf.ev[1].ev != nullptr) {
+                        (void) cf.ev[1].destroy_now();
+                    }
+                    cold_stream_match = true;
+                    for (int m = i + 1; m < n_cf; m++) {
+                        p.cold_fences[device][m - 1] = p.cold_fences[device][m];
+                    }
+                    --n_cf;
+                    p.cold_fences[device][n_cf] = host_pool_t::cold_stream_fence_t{};
+                    retired_any = true;
+                } else {
+                    ++i;
+                }
+            }
+            p.cold_fence_count[device] = n_cf;
+            const bool was_dirty = pool_has_cold_dirty_stream_locked(p, device, stream);
+            if (was_dirty || (cold_stream_match && p.cold_stream_dirty_overflow[device])) {
+                (void) cudaStreamSynchronize((cudaStream_t) stream);
+                retired_any = true;
+            }
+            if (was_dirty) {
+                pool_clear_cold_dirty_stream_locked(p, device, stream);
+                retired_any = true;
+            }
+        }
+        // Split-sink post-compute event ring on this device.
+        if (device < 32) {
+            sink_dev_split_state_t & st = g_sink_dev_state[device];
+            for (int s = 0; s < st.n_streams; ) {
+                sink_dev_stream_state_t & ss = st.streams[s];
+                for (int k = 0; k < MOE_SINK_POST_EV_RING; k++) {
+                    if (ss.ring[k].ev.retire(stream)) {
+                        ss.ring[k].valid = false;
+                        ss.ring[k].epoch = 0;
+                        retired_sink++;
+                        retired_any = true;
+                    }
+                }
+                if (ss.stream == stream) {
+                    (void) cudaStreamSynchronize((cudaStream_t) stream);
+                    ss.dirty = false;
+                    for (int m = s + 1; m < st.n_streams; m++) {
+                        st.streams[m - 1] = st.streams[m];
+                    }
+                    st.n_streams--;
+                    st.streams[st.n_streams] = sink_dev_stream_state_t{};
+                    if (st.n_streams == 0 && !st.dirty && st.stream_overflow == 0) {
+                        if (st.completed_epoch < st.epoch) {
+                            st.completed_epoch = st.epoch;
+                        }
+                        st.had_stream_sync = true;
+                    }
+                    retired_any = true;
+                } else {
+                    s++;
+                }
+            }
+        }
+        // Peer split-cold staging slots.
+        for (split_cold_slot_t & sc : g_split_cold) {
+            if (sc.ev[device].retire(stream)) {
+                retired_split_cold++;
+                retired_any = true;
+            }
+        }
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+        if (g_devremap_kick_ev[device].retire(stream)) {
+            retired_any = true;
+        }
+#endif
+    }
+    if (retired_any) {
+        (void) cudaGetLastError();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_gather_read_mutex);
+        if (g_gather_read_ev[device].retire(stream)) {
+            retired_gather++;
+            (void) cudaGetLastError();
+        }
+    }
+    const int retired_total = retired_dr_map + retired_dr_lag + retired_gather +
+        retired_bounce_shared + retired_bounce_table + retired_span +
+        retired_pool_slot + retired_cold + retired_sink + retired_split_cold;
+    if (retired_total > 0 && getenv("GGML_MOE_STAGE_DEBUG") != nullptr) {
+        GGML_LOG_DEBUG("%s: dev=%d stream=%p total=%d dr_map=%d dr_lag=%d gather=%d "
+                       "bounce_shared=%d bounce_table=%d span=%d pool_slot=%d "
+                       "cold=%d sink=%d split_cold=%d\n",
+                       __func__, device, stream, retired_total,
+                       retired_dr_map, retired_dr_lag, retired_gather,
+                       retired_bounce_shared, retired_bounce_table, retired_span,
+                       retired_pool_slot, retired_cold, retired_sink, retired_split_cold);
+    }
+}
+
 void moe_cache_forget_all(int device) {
     std::unique_lock<std::mutex> lock(g_mutex);
+    // Reset the bimodal prefill state with the tables: an aborted/teardown path that never reaches
+    // moe_cache_rearm() must not leave a later context's transport selector seeing a stale active mode.
+    g_bimodal_prefill = false;
+    g_bimodal_force_identity = false;
+    g_bimodal_active.store(false, std::memory_order_release);
     // P5-P2-3: wait out any in-flight unlocked parallel decode wave before tearing down pinned rings,
     // events or host pools.  `cv.wait` RELEASES `g_mutex` while waiting and re-acquires it on wake, so a
     // wave owner that needs `g_mutex` to publish, decrement `g_decode_io_inflight` and notify always makes
     // progress; the `pf_read_pool` workers it waits on never take `g_mutex`.  No lock-order cycle exists.
     // Deliberately no timeout: freeing buffers while a wave reads into them would be a use-after-free.
-    decode_io_sync()->cv.wait(lock, [] { return g_decode_io_inflight == 0; });
+    for (;;) {
+        v8_drain_deferred_promotes_locked();
+        if (g_decode_io_inflight == 0 && g_cpu_promote_inflight == 0) {
+            break;
+        }
+        decode_io_sync()->cv.wait_for(lock, std::chrono::milliseconds(1));
+    }
     // P5-P2-1 wave-abort sequence: bump `g_tables_gen` BEFORE the early return so even a forget call on an
     // empty table list aborts waves that were started before a concurrent forget/reload (every wave
     // re-validates table id + host + generation after each unlock and bails out when it changed), then wake
@@ -14114,11 +15307,10 @@ void moe_cache_forget_all(int device) {
         if (!t.bounce.empty()) {
             device_guard dg(t.device >= 0 ? t.device : 0);
             for (bounce_t & b : t.bounce) {
-                if (b.ev != nullptr) {
-                    (void) cudaEventDestroy(b.ev);
-                }
-                if (b.host != nullptr) {
-                    (void) cudaFreeHost(b.host);
+                (void) b.ev.destroy_now();
+                if (b.alloc != nullptr) {
+                    ggml_host_alloc_free(b.alloc);
+                    b.alloc = nullptr;
                     pinned_tier_release(t.host_bytes);   // a per-table entry is `host_bytes` long
                 }
             }
@@ -14215,6 +15407,15 @@ void moe_cache_forget_all(int device) {
         if (nid < 0) { it = g_dr_key_to_id.erase(it); } else { it->second = nid; ++it; }
     }
     devremap_batch_clear_locked();   // the pending sibling ids are g_tables indices too
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+        if ((device < 0 || d == device) && g_devremap_kick_ev[d].ev != nullptr) {
+            device_guard dg(d);
+            (void) g_devremap_kick_ev[d].destroy_now();
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     // TODO #388: the staged in-place views are keyed by a tensor pointer AND a g_tables index, and the model that
     // owned both has just gone: drop them wholesale rather than re-indexing (a live view here would name a ring
     // slot of a freed pass, and its id would index the table vector that just moved).
@@ -14260,6 +15461,7 @@ void moe_cache_forget_all(int device) {
         g_pool_ram_used                    = 0;
         g_pool_ram_scale                   = -1.0;
         g_pool_layout_reported             = false;
+        g_pool_layout_verdict              = pool_layout_verdict_t{};
     }
     g_sizing_min_s         = 0;
     g_sizing_med_s         = 0;
@@ -14658,6 +15860,232 @@ static int settle_slots_locked(int layer, const std::vector<int> & ids, int base
 }
 
 
+// ---------------------------------------------------------------------------------------------------------
+// --bimodal: complete-layer prefill arena.
+//
+// When a multi-batch prefill starts, evict every partial expert table from the arena and re-pack the
+// arena with as many COMPLETE layers (all experts of gate/up/down, identity-resident) as fit above the
+// live prefill band.  An identity table is taken over in place by `moe_cache_take_over` at any width, so
+// those layers cost zero H2D traffic on every later ubatch of the prompt.  The normal heat-seeded
+// partial layout is rebuilt at the prefill -> decode drop by `moe_cache_rearm` (which sees every table
+// stood down and runs its usual marginal-mass / heat-seed plan).
+// ---------------------------------------------------------------------------------------------------------
+
+bool moe_cache_bimodal_enter() {
+    g_write_seq++;
+    if (!g_enabled) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_sized || g_tables.empty() || g_gtt_arena) {
+        return false;
+    }
+    if (g_bimodal_prefill) {
+        return true;
+    }
+    moe_cache_sync_devices_locked();
+    for (table_t & t : g_tables) {
+        if (t.taken_cpy != nullptr) {
+            set_taken_cpy_locked(t, nullptr);
+        }
+    }
+
+    std::map<int, std::vector<int>> by_layer;
+    for (int i = 0; i < (int) g_tables.size(); ++i) {
+        const table_t & t = g_tables[i];
+        if (t.device >= 0 && t.layer >= 0 && t.layer < 512) {
+            by_layer[t.layer].push_back(i);
+        }
+    }
+
+    int n_kept_layers = 0;
+    int n_evicted_tables = 0;
+    std::vector<int> candidate_layers;
+    for (const auto & kv : by_layer) {
+        const int layer = kv.first;
+        const std::vector<int> & ids = kv.second;
+        bool skip_layer = false;
+        bool all_identity = true;
+        for (int i : ids) {
+            const table_t & t = g_tables[i];
+            if (table_pinned_head(t) || layer_pinned_head(layer)) {
+                skip_layer = true;
+                break;
+            }
+            if (!(t.identity && t.arena != nullptr && t.slots >= t.n_experts)) {
+                all_identity = false;
+            }
+        }
+        if (skip_layer) {
+            continue;
+        }
+        if (all_identity) {
+            n_kept_layers++;
+            continue;
+        }
+        // Evict every partial table of this layer (all devices: a tensor split has one table per device
+        // and a complete layer must be pinned on every device, since the Meta take-over/in-place hooks are
+        // all-or-nothing across the split) and hand its arena range back to the slab.
+        for (int i : ids) {
+            table_t & t = g_tables[i];
+            if (t.slots > 0 || t.arena != nullptr) {
+                free_table_buffers_locked(t);
+                n_evicted_tables++;
+            }
+            t.allocated = true;
+        }
+        if (layer >= 0 && layer < 512 && g_rearm_slots[layer] > 0) {
+            candidate_layers.push_back(layer);
+        }
+    }
+
+    struct bimodal_cand_t {
+        int                   layer;
+        std::map<int, size_t> need;   // per-device bytes (one key on a single GPU / layer split)
+        size_t                bytes;  // total across devices, used to maximise the layer count
+    };
+    std::vector<bimodal_cand_t> cands;
+    for (int layer : candidate_layers) {
+        const std::vector<int> & ids = by_layer[layer];
+        if (ids.empty()) {
+            continue;
+        }
+        std::map<int, size_t> need_by_dev;
+        bool   ok  = true;
+        size_t sum = 0;
+        for (int i : ids) {
+            const table_t & t = g_tables[i];
+            const int dev = t.device;
+            if (dev < 0 || t.n_experts <= 0 || t.expert_bytes == 0 || t.host == nullptr ||
+                ggml_cuda_slab_arena_total(dev) == 0) {
+                ok = false;
+                break;
+            }
+            const size_t unit = ggml_cuda_slab_arena_unit(dev);
+            const size_t head_pad = t.expert_bytes < 512 ? t.expert_bytes : 512;
+            const size_t raw      = (size_t) t.n_experts * t.expert_bytes + head_pad;
+            const size_t need     = unit > 0 ? unit * ((raw + unit - 1) / unit) : raw;
+            need_by_dev[dev] += need;
+            sum += need;
+        }
+        if (ok) {
+            cands.push_back({ layer, std::move(need_by_dev), sum });
+        }
+    }
+    // Ascending bytes maximises the number of complete layers that fit; tie-break on layer id.
+    std::stable_sort(cands.begin(), cands.end(), [](const bimodal_cand_t & a, const bimodal_cand_t & b) {
+        if (a.bytes != b.bytes) {
+            return a.bytes < b.bytes;
+        }
+        return a.layer < b.layer;
+    });
+
+    std::map<int, size_t> avail;
+    auto ensure_avail = [&](int dev) {
+        if (avail.count(dev) != 0) {
+            return;
+        }
+        const size_t seed_floor = ggml_cuda_slab_seed_floor(dev);
+        const size_t margin     = (size_t) 256 << 20;   // wide_aux grows above the reserved wide band
+        const size_t floor_off  = seed_floor > 0 ? seed_floor + margin : 0;
+        size_t by_arena = ggml_cuda_slab_arena_free_above(dev, floor_off);
+        // An explicit per-device/total budget (MOE_EXPERT_CACHE_MIB / _TOTAL) still bounds the arena on
+        // EACH device in bimodal mode: packing complete layers must not spend more than the operator's
+        // budget, or the wide prefill compute buffer it was meant to leave headroom for can be starved.
+        // Auto mode has g_size_request == SIZE_MAX and is bounded by the arena free space alone.
+        const size_t cap_req = (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) ? g_size_request[dev] : 0;
+        if (cap_req != 0 && cap_req != (size_t) -1) {
+            size_t used = 0;
+            for (const table_t & t : g_tables) {
+                if (t.device == dev && t.arena != nullptr && t.slots > 0) {
+                    used += (size_t) t.slots * t.expert_bytes;
+                }
+            }
+            const size_t by_budget = cap_req > used ? cap_req - used : 0;
+            if (by_budget < by_arena) {
+                by_arena = by_budget;
+            }
+        }
+        avail[dev] = by_arena;
+    };
+    for (const bimodal_cand_t & c : cands) {
+        for (const auto & kv : c.need) {
+            ensure_avail(kv.first);
+        }
+    }
+
+    const bool prev_force = g_bimodal_force_identity;
+    g_bimodal_force_identity = true;
+    int    n_full_layers  = 0;
+    int    n_full_tables  = 0;
+    size_t full_bytes     = 0;
+    for (const bimodal_cand_t & c : cands) {
+        bool fits = true;
+        for (const auto & kv : c.need) {
+            if (kv.second > avail[kv.first]) {
+                fits = false;
+                break;
+            }
+        }
+        if (!fits) {
+            continue;
+        }
+        const std::vector<int> & ids = by_layer[c.layer];
+        std::vector<int> alloc_ids = ids;
+        std::stable_sort(alloc_ids.begin(), alloc_ids.end(), [](int a, int b) {
+            return g_tables[a].expert_bytes > g_tables[b].expert_bytes;
+        });
+        bool ok = true;
+        for (int i : alloc_ids) {
+            table_t & t = g_tables[i];
+            alloc_table_locked(t, t.n_experts);
+            if (t.slots < t.n_experts || !t.identity || t.arena == nullptr) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            // Roll the whole layer back to stood down (uniform 0 slots) across every device and try a
+            // smaller layer.
+            for (int i : ids) {
+                table_t & t = g_tables[i];
+                if (t.slots > 0 || t.arena != nullptr) {
+                    free_table_buffers_locked(t);
+                }
+                t.allocated = true;
+            }
+            continue;
+        }
+        for (const auto & kv : c.need) {
+            avail[kv.first] -= kv.second;
+        }
+        n_full_layers++;
+        n_full_tables += (int) ids.size();
+        full_bytes += c.bytes;
+    }
+    g_bimodal_force_identity = prev_force;
+
+    g_bimodal_prefill = true;
+    g_bimodal_active.store(true, std::memory_order_release);
+    {
+        std::set<int> bdevs;
+        for (const table_t & t : g_tables) {
+            if (t.identity && t.arena != nullptr && t.slots >= t.n_experts && t.device >= 0) {
+                bdevs.insert(t.device);
+            }
+        }
+        GGML_LOG_INFO("%s: bimodal prefill arena: evicted %d partial table(s); kept %d existing complete layer(s), "
+                      "pinned %d complete layer(s) (%d tables, %.1f MiB, %d device(s)) as identity-resident for the prefill\n",
+                      __func__, n_evicted_tables, n_kept_layers, n_full_layers, n_full_tables,
+                      (double) full_bytes / 1048576.0, (int) bdevs.size());
+    }
+    return n_full_layers + n_kept_layers > 0;
+}
+
+bool moe_cache_bimodal_active() {
+    return g_bimodal_active.load(std::memory_order_acquire);
+}
+
 bool moe_cache_rearm() {
     g_write_seq++;
     if (!g_enabled) {
@@ -14666,6 +16094,31 @@ bool moe_cache_rearm() {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_sized || g_tables.empty()) {
         return false;
+    }
+
+    // --bimodal: leave bimodal prefill mode by releasing every complete-layer arena and marking
+    // the tables stood down, so the normal re-arm path below rebuilds the heat-seeded partial layout.
+    if (g_bimodal_prefill) {
+        g_bimodal_prefill       = false;
+        g_bimodal_active.store(false, std::memory_order_release);
+        g_bimodal_force_identity = false;
+        g_write_seq++;
+        int n_released = 0;
+        for (table_t & t : g_tables) {
+            if (table_pinned_head(t) || layer_pinned_head(t.layer)) {
+                continue;
+            }
+            if (t.taken_cpy != nullptr) {
+                set_taken_cpy_locked(t, nullptr);
+            }
+            if (t.slots > 0 || t.arena != nullptr) {
+                free_table_buffers_locked(t);
+                n_released++;
+            }
+            t.allocated = true;
+        }
+        GGML_LOG_INFO("%s: bimodal prefill OFF: released %d complete-layer arena table(s); rebuilding the "
+                      "heat-seeded arena\n", __func__, n_released);
     }
 
     // Which layers have stood-down tables?  A layer is re-armed as a unit: gate/up/down must stay
@@ -15635,6 +17088,47 @@ bool moe_cache_host_pool_requested() {
     return g_pool_requested;
 }
 
+// wip/host-expert-coverage step 3: the RESOLVED host-pool verdict for the server's /props field.  Returns
+// true when the backend answered (state is MIRROR / NEAR-MIRROR / COMPLEMENT when a pool was laid out, or
+// NONE when no host pool was built); false only when the backend has no such hook.  The fill mode is read
+// live, so an adaptive `--load-mode auto` ladder reports the arm serving now.
+bool moe_cache_host_pool_verdict(char * state, size_t state_len, int * slots, int * n_experts,
+                                 double * coverage_pct, char * fill_mode, size_t fill_len) {
+    ensure_env();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (state != nullptr && state_len > 0) {
+        state[0] = '\0';
+    }
+    if (fill_mode != nullptr && fill_len > 0) {
+        fill_mode[0] = '\0';
+    }
+    const bool valid = g_pool_layout_verdict.valid;
+    const int  sl    = valid ? g_pool_layout_verdict.slots     : 0;
+    const int  ne    = valid ? g_pool_layout_verdict.n_experts : 0;
+    if (slots != nullptr) {
+        *slots = sl;
+    }
+    if (n_experts != nullptr) {
+        *n_experts = ne;
+    }
+    if (coverage_pct != nullptr) {
+        *coverage_pct = ne > 0 ? 100.0 * (double) sl / (double) ne : 0.0;
+    }
+    if (state != nullptr && state_len > 0) {
+        const char * tok = !valid ? "NONE"
+                         : (sl >= ne ? "MIRROR"
+                         : ((int64_t) (ne - sl) * 25 < (int64_t) ne ? "NEAR-MIRROR" : "COMPLEMENT"));
+        snprintf(state, state_len, "%s", tok);
+    }
+    pool_fill_mode_desc_locked(fill_mode, fill_len);
+    return true;
+}
+
+bool moe_cache_host_pool_layout_reported() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_pool_layout_reported;
+}
+
 // wip/host-expert-tier: the persisted heat prior, opened by the model loader before it decides any
 // host-expert placement.  `moe_cache_set_host_source` opens it too, but only when the first tensor's DATA
 // is copied -- long after every buffer-type decision has been made, which would leave the pinned tier
@@ -16423,8 +17917,7 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
                     err = cudaMemcpyAsync((char *) dst + rel, buf, t.host_bytes, cudaMemcpyHostToDevice,
                                           (cudaStream_t) stream);
                     if (err == cudaSuccess) {
-                        (void) cudaEventRecord(t.bounce[(size_t) idx].ev, (cudaStream_t) stream);
-                        t.bounce[(size_t) idx].busy = true;
+                        bounce_record_locked(t.bounce[(size_t) idx], device, stream);
                     }
                 }
                 if (err == cudaSuccess && n_kernel > 0) {
@@ -16446,11 +17939,7 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
                                 const int32_t v = t.gprs_host[(size_t) e];
                                 if (v <= -2) {
                                     const int ps = -v - 2;
-                                    cudaEvent_t ev = pool_slot_event(*pool, ps, dev);
-                                    if (ev != nullptr &&
-                                        cudaEventRecord(ev, (cudaStream_t) stream) != cudaSuccess) {
-                                        (void) cudaGetLastError();
-                                    }
+                                    (void) pool_slot_record_locked(*pool, ps, dev, stream);
                                 }
                             }
                         }
@@ -16468,8 +17957,7 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
                     err = cudaMemcpyAsync((char *) dst + tail_off, buf, rem, cudaMemcpyHostToDevice,
                                           (cudaStream_t) stream);
                     if (err == cudaSuccess) {
-                        (void) cudaEventRecord(t.bounce[(size_t) idx].ev, (cudaStream_t) stream);
-                        t.bounce[(size_t) idx].busy = true;
+                        bounce_record_locked(t.bounce[(size_t) idx], device, stream);
                     }
                 }
                 if (err != cudaSuccess) {
@@ -16498,8 +17986,7 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
                 (void) cudaGetLastError();
                 return false;
             }
-            (void) cudaEventRecord(t.bounce[(size_t) idx].ev, (cudaStream_t) stream);
-            t.bounce[(size_t) idx].busy = true;
+            bounce_record_locked(t.bounce[(size_t) idx], device, stream);
             done += n;
         }
         return true;
@@ -16539,21 +18026,21 @@ bool moe_cache_source_pageable(const void * p) {
 // process, exactly like the pool and the bounce rings, and a teardown-time free is the one place pinned
 // allocations have already bitten this file.
 struct span_buf_t {
+    ggml_host_alloc_t alloc = nullptr;
     void *      raw       = nullptr;
     size_t      raw_bytes = 0;
     char *      host      = nullptr;   // `align`-aligned base inside `raw`
     size_t      cap       = 0;         // usable span bytes from `host`
     size_t      align     = 0;         // the alignment `host` was cut to
-    cudaEvent_t ev        = nullptr;
     bool        busy      = false;     // a device copy (or pending host read) still uses `host`
-    bool        reading   = false;     // background host read in flight: `ev` is NOT recorded yet
+    bool        reading   = false;     // background host read in flight: `ev_dev` is NOT recorded yet
     bool        compact   = false;     // P3a two-tier span ring: true = compact (<= compact_alloc), false = large/uniform
     // P3b: per-device reader events indexed by runtime (physical) device ordinal (`cudaGetDevice`),
     // plus `ev_mask` tracking every device whose H2D read out of `host` has not yet been confirmed complete.
-    int          ev_device = -1;
-    cudaEvent_t  ev_dev[GGML_CUDA_MAX_DEVICES]    = {};
-    cudaStream_t ev_stream[GGML_CUDA_MAX_DEVICES] = {};
-    uint32_t     ev_mask   = 0;
+    int              ev_device = -1;
+    moe_cuda_event_t ev_dev[GGML_CUDA_MAX_DEVICES];
+    cudaStream_t     ev_stream[GGML_CUDA_MAX_DEVICES] = {};
+    uint32_t         ev_mask   = 0;
     // P3b: read-only full-expert span tag in portable pinned `host` for cross-device peer reuse.
     const void * cache_host       = nullptr;
     int          cache_e0         = -1;
@@ -16635,29 +18122,25 @@ static bool span_buf_record_reader(span_buf_t & b, cudaStream_t st) {
         (void) cudaGetLastError();
         return false;
     }
-    if (b.ev_dev[cur] == nullptr &&
-        cudaEventCreateWithFlags(&b.ev_dev[cur], cudaEventDisableTiming) != cudaSuccess) {
-        (void) cudaGetLastError();
-        b.ev_dev[cur] = nullptr;
+    if (!b.ev_dev[cur].ensure()) {
         return false;
     }
     const uint32_t bit = 1u << (unsigned) cur;
-    if ((b.ev_mask & bit) != 0 && b.ev_stream[cur] != st) {
-        if (cudaStreamWaitEvent(st, b.ev_dev[cur], 0) != cudaSuccess) {
+    if ((b.ev_mask & bit) != 0 && b.ev_stream[cur] != st && b.ev_dev[cur].recorded) {
+        if (cudaStreamWaitEvent(st, b.ev_dev[cur].ev, 0) != cudaSuccess) {
             (void) cudaGetLastError();
-            if (cudaEventSynchronize(b.ev_dev[cur]) != cudaSuccess) {
+            if (cudaEventSynchronize(b.ev_dev[cur].ev) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }
         }
     }
-    if (cudaEventRecord(b.ev_dev[cur], st) != cudaSuccess) {
+    if (!b.ev_dev[cur].record((void *) st)) {
         (void) cudaGetLastError();
         return false;
     }
     b.ev_mask       |= bit;
     b.ev_stream[cur] = st;
-    b.ev             = b.ev_dev[cur];
     b.ev_device      = cur;
     b.busy           = true;
     return true;
@@ -16672,14 +18155,14 @@ static bool span_buf_poll_drained(span_buf_t & b) {
         const uint32_t bit = 1u << (unsigned) d;
         if ((mask & bit) == 0) { continue; }
         mask &= ~bit;
-        cudaEvent_t ev = b.ev_dev[d];
-        if (ev == nullptr) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
+        moe_cuda_event_t & ev = b.ev_dev[d];
+        if (ev.ev == nullptr || !ev.recorded) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
         span_raw_dev_guard dg(d);
         if (!dg.ok) { return false; }
 #if defined(GGML_USE_HIP)
-        const bool ready = (hipEventQuery((hipEvent_t) ev) == hipSuccess);
+        const bool ready = (hipEventQuery((hipEvent_t) ev.ev) == hipSuccess);
 #else
-        const bool ready = (cudaEventQuery(ev) == cudaSuccess);
+        const bool ready = (cudaEventQuery(ev.ev) == cudaSuccess);
 #endif
         if (ready) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; }
         else       { (void) cudaGetLastError(); }
@@ -16701,11 +18184,11 @@ static bool span_buf_drain_all_readers(span_buf_t & b, bool count_ring_wait) {
         const uint32_t bit = 1u << (unsigned) d;
         if ((mask & bit) == 0) { continue; }
         mask &= ~bit;
-        cudaEvent_t ev = b.ev_dev[d];
-        if (ev == nullptr) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
+        moe_cuda_event_t & ev = b.ev_dev[d];
+        if (ev.ev == nullptr || !ev.recorded) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
         const int64_t t_d = ggml_time_us();
         span_raw_dev_guard dg(d);
-        const bool ok = dg.ok && (cudaEventSynchronize(ev) == cudaSuccess);
+        const bool ok = dg.ok && (cudaEventSynchronize(ev.ev) == cudaSuccess);
         if (!ok) { (void) cudaGetLastError(); all_ok = false; }
         else     { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; }
         if (d != cur) { g_span_xdev_wait_us += ggml_time_us() - t_d; }
@@ -16736,13 +18219,12 @@ static void span_ring_forget_locked(int device, const std::set<const void *> & d
                 span_buf_invalidate_cache(b);
                 b.busy = false; b.reading = false;
                 if (b.raw == nullptr) { b.compact = false; }
-                b.ev_mask = 0; b.ev = nullptr; b.ev_device = -1;
+                b.ev_mask = 0; b.ev_device = -1;
                 for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
-                    if (b.ev_dev[d] != nullptr) {
+                    if (b.ev_dev[d].ev != nullptr) {
                         span_raw_dev_guard dg(d);
-                        if (dg.ok) { (void) cudaEventDestroy(b.ev_dev[d]); }
+                        if (dg.ok) { (void) b.ev_dev[d].destroy_now(); }
                         (void) cudaGetLastError();
-                        b.ev_dev[d] = nullptr;
                     }
                     b.ev_stream[d] = nullptr;
                 }
@@ -16751,15 +18233,14 @@ static void span_ring_forget_locked(int device, const std::set<const void *> & d
                     span_buf_invalidate_cache(b);
                 }
                 if (phys >= 0 && phys < GGML_CUDA_MAX_DEVICES) {
-                    if (b.ev_dev[phys] != nullptr) {
+                    if (b.ev_dev[phys].ev != nullptr) {
                         span_raw_dev_guard dg(phys);
-                        if (dg.ok) { (void) cudaEventDestroy(b.ev_dev[phys]); }
+                        if (dg.ok) { (void) b.ev_dev[phys].destroy_now(); }
                         (void) cudaGetLastError();
-                        b.ev_dev[phys] = nullptr;
                     }
                     b.ev_stream[phys] = nullptr;
                     b.ev_mask        &= ~(1u << (unsigned) phys);
-                    if (b.ev_device == phys) { b.ev = nullptr; b.ev_device = -1; }
+                    if (b.ev_device == phys) { b.ev_device = -1; }
                     if (b.ev_mask == 0 && !b.reading) { b.busy = false; }
                 }
             }
@@ -16767,7 +18248,39 @@ static void span_ring_forget_locked(int device, const std::set<const void *> & d
     }
 }
 
-// Point `b.ev` at the CURRENT device's event before `b` is handed out for a new disk read.
+// Retire any span-ring reader events recorded on `stream` for physical device `phys`.
+// Scans every row because MOE_HOST_POOL_SHARED_SPAN_RING stores all devices' buffers in row 0.
+static int span_ring_retire_stream_locked(int phys, void * stream) {
+    if (phys < 0 || phys >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
+        return 0;
+    }
+    span_raw_dev_guard rdg(phys);
+    if (!rdg.ok) {
+        return 0;
+    }
+    int retired = 0;
+    const uint32_t bit = 1u << (unsigned) phys;
+    for (int row = 0; row < GGML_CUDA_MAX_DEVICES; row++) {
+        const int used = g_span_used[row] < SPAN_RING_CAP ? g_span_used[row] : SPAN_RING_CAP;
+        for (int i = 0; i < used; i++) {
+            span_buf_t & b = g_span_buf[row][i];
+            if (b.ev_dev[phys].retire(stream)) {
+                b.ev_stream[phys] = nullptr;
+                b.ev_mask &= ~bit;
+                if (b.ev_device == phys) {
+                    b.ev_device = -1;
+                }
+                if (b.ev_mask == 0 && !b.reading) {
+                    b.busy = false;
+                }
+                retired++;
+            }
+        }
+    }
+    return retired;
+}
+
+// Ensure the CURRENT device's reader event exists before `b` is handed out for a new disk read.
 static bool span_buf_bind_ev(span_buf_t & b) {
     int cur = -1;
     if (cudaGetDevice(&cur) != cudaSuccess || cur < 0 || cur >= GGML_CUDA_MAX_DEVICES) {
@@ -16780,12 +18293,9 @@ static bool span_buf_bind_ev(span_buf_t & b) {
     if (b.ev_device >= 0 && b.ev_device != cur) {
         g_span_rebinds++;
     }
-    if (b.ev_dev[cur] == nullptr && cudaEventCreateWithFlags(&b.ev_dev[cur], cudaEventDisableTiming) != cudaSuccess) {
-        (void) cudaGetLastError();
-        b.ev_dev[cur] = nullptr;
+    if (!b.ev_dev[cur].ensure()) {
         return false;
     }
-    b.ev        = b.ev_dev[cur];
     b.ev_device = cur;
     return true;
 }
@@ -16955,30 +18465,37 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align,
         }
     }
 #endif
-    if (b.raw != nullptr) {
-        (void) cudaFreeHost(b.raw);
+    if (b.alloc != nullptr) {
+        ggml_host_alloc_free(b.alloc);
+        b.alloc = nullptr;
         pinned_tier_release(b.raw_bytes);   // was left counted: the census then held every freed regrowth
         b.raw       = nullptr;
         b.raw_bytes = 0;
         b.host      = nullptr;
         b.cap       = 0;
     }
-    void * mem = nullptr;
-    if (cudaHostAlloc(&mem, want, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || mem == nullptr) {
+    ggml_host_alloc_desc sdesc{};
+    sdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; sdesc.size = want; sdesc.alignment = 4096;
+    sdesc.portable = true; sdesc.mapped = true; sdesc.tag = "moe-span-ring";
+    ggml_host_alloc_t salloc = ggml_host_alloc_new(&sdesc);
+    void * mem = salloc != nullptr ? ggml_host_alloc_host_ptr(salloc) : nullptr;
+    if (salloc == nullptr || mem == nullptr) {
         (void) cudaGetLastError();
+        if (salloc != nullptr) { ggml_host_alloc_free(salloc); }
         g_span_off = true;
-        GGML_LOG_WARN("%s: the coalesced prefill read is OFF for this run (cudaHostAlloc of %zu B was "
+        GGML_LOG_WARN("%s: the coalesced prefill read is OFF for this run (unified pinned allocation of %zu B was "
                       "refused; %.1f MiB of the pinned tier was already allocated); the per-expert read path "
                       "serves it as before\n", __func__, want,
                       (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
         return nullptr;
     }
     if (!span_buf_bind_ev(b)) {
-        (void) cudaFreeHost(mem);
+        ggml_host_alloc_free(salloc);
         (void) cudaGetLastError();
         g_span_off = true;
         return nullptr;
     }
+    b.alloc     = salloc;
     b.raw       = mem;
     b.raw_bytes = want;
     b.host      = (char *) (((uintptr_t) mem + align - 1) & ~((uintptr_t) align - 1));
@@ -17457,8 +18974,7 @@ static bool stage_span_direct_pool_fill_locked(table_t & t, host_pool_t * pool, 
             *out_err = cerr;
             return true;
         }
-        cudaEvent_t ev = pool_slot_event(*pool, slot, device);
-        if (ev != nullptr) { (void) cudaEventRecord(ev, st); }
+        (void) pool_slot_record_locked(*pool, slot, device, (void *) st);
         served[(size_t) e] = 1;
     }
     return true;
@@ -18001,7 +19517,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
             if (err == cudaSuccess && !span_done.empty()) {
                 for (int e = 0; e < n_experts; e++) {
                     if (span_done[(size_t) e] != 0) {
-                        g_gather_read_host += (int64_t) expert_bytes;
+                        g_gather_read_host.fetch_add((int64_t) expert_bytes, std::memory_order_relaxed);
                     }
                 }
             }
@@ -18034,7 +19550,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
             }
             if (err == cudaSuccess) {
                 g_gather_fills++;
-                g_gather_read_host += (int64_t) expert_bytes;
+                g_gather_read_host.fetch_add((int64_t) expert_bytes, std::memory_order_relaxed);
             }
         }
         if (err != cudaSuccess) {
@@ -18216,7 +19732,7 @@ static int stage_bulk_form(int device) {
 
 bool moe_cache_stage_table(int device, const void * host_src, size_t offset, size_t width, size_t stride_src,
                            size_t n_copies, void * dst, void * compute_stream, void * copy_stream,
-                           void * order_event) {
+                           void * order_event, uint64_t * order_seq, bool * order_valid) {
     g_routed_op_seen = true;
     if (dst != nullptr && g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -18225,8 +19741,6 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
     if (!g_stage_cache || !g_enabled || host_src == nullptr || dst == nullptr || width == 0 || n_copies == 0) {
         return false;
     }
-    static uint64_t ordered_seq[GGML_CUDA_MAX_DEVICES]   = {};
-    static bool     ordered_valid[GGML_CUDA_MAX_DEVICES] = {};
     std::lock_guard<std::mutex> lock(g_mutex);
     bool matched = false;
     for (table_t & t : g_tables) {
@@ -18300,7 +19814,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
             if (compute_stream == nullptr || compute_stream == copy_stream) {
                 return true;
             }
-            if (!force && ordered_valid[device] && ordered_seq[device] == seq) {
+            if (!force && order_valid != nullptr && *order_valid && order_seq != nullptr && *order_seq == seq) {
                 return true;
             }
             if (order_event == nullptr ||
@@ -18309,8 +19823,12 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
                 (void) cudaGetLastError();
                 return false;
             }
-            ordered_seq[device]   = seq;
-            ordered_valid[device] = true;
+            if (order_seq != nullptr) {
+                *order_seq = seq;
+            }
+            if (order_valid != nullptr) {
+                *order_valid = true;
+            }
             return true;
         };
 
@@ -18975,6 +20493,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
 // Wait until `pending` reaches 0, working on the queue meanwhile (the caller is one of the readers).
 static void pf_read_wait(std::atomic<int> & pending) {
     pf_pool_t * P = pf_pool();
+    while (pending.load(std::memory_order_relaxed) != 0) {
         pf_job_t * job = nullptr;
         {
             std::lock_guard<std::mutex> lk(P->m);
@@ -18988,6 +20507,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
             continue;
         }
         std::unique_lock<std::mutex> lk(P->m);
+        if (pending.load(std::memory_order_relaxed) != 0) {
             P->done.wait_for(lk, std::chrono::milliseconds(1));
         }
     }
@@ -19354,6 +20874,9 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n) 
         pool_slot_cpu_clear_fence(p, slot);
         p.slot_expert[(size_t) slot] = e;
         p.slot_state[(size_t) slot]  = 0;
+        if ((size_t) slot < p.slot_need_cold_drain.size()) {
+            p.slot_need_cold_drain[(size_t) slot] = 0u;
+        }
         p.gen++;
         pool_read_job j;
         j.len = p.host_bytes;
@@ -19910,10 +21433,7 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
                     const int32_t v = t.gprs_host[(size_t) e];
                     if (v <= -2) {
                         const int ps = -v - 2;
-                        cudaEvent_t ev = pool_slot_event(*pool, ps, dev);
-                        if (ev != nullptr && cudaEventRecord(ev, st) != cudaSuccess) {
-                            (void) cudaGetLastError();
-                        }
+                        (void) pool_slot_record_locked(*pool, ps, dev, (void *) st);
                     }
                 }
             }
@@ -19940,10 +21460,7 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
                         copy_queued = (err == cudaSuccess);
                     }
                     if (err == cudaSuccess || copy_queued) {
-                        cudaEvent_t ev = pool_slot_event(*pool, ps, dev);
-                        if (ev != nullptr && cudaEventRecord(ev, st) != cudaSuccess) {
-                            (void) cudaGetLastError();
-                        }
+                        (void) pool_slot_record_locked(*pool, ps, dev, (void *) st);
                     }
                 }
             }
@@ -20802,17 +22319,21 @@ static int decode_bounce_try_reserve_locked(table_t & t, bool * out_shared) {
                 continue;
             }
             if (e.busy) {
+                if (e.ev.ev == nullptr || !e.ev.recorded) {
+                    e.busy = false;
+                } else {
 #if defined(GGML_USE_HIP)
-                const hipError_t qe = hipEventQuery((hipEvent_t) e.ev);
-                const bool ready = qe != hipErrorNotReady;
+                    const hipError_t qe = hipEventQuery((hipEvent_t) e.ev.ev);
+                    const bool ready = qe != hipErrorNotReady;
 #else
-                const bool ready = cudaEventQuery(e.ev) != cudaErrorNotReady;
+                    const bool ready = cudaEventQuery(e.ev.ev) != cudaErrorNotReady;
 #endif
-                (void) cudaGetLastError();
-                if (!ready) {
-                    continue;
+                    (void) cudaGetLastError();
+                    if (!ready) {
+                        continue;
+                    }
+                    e.busy = false;
                 }
-                e.busy = false;
             }
             if (e.host != nullptr && e.cap >= need) {
                 n_idle_fit++;
@@ -20841,17 +22362,21 @@ static int decode_bounce_try_reserve_locked(table_t & t, bool * out_shared) {
             continue;
         }
         if (e.busy) {
+            if (e.ev.ev == nullptr || !e.ev.recorded) {
+                e.busy = false;
+            } else {
 #if defined(GGML_USE_HIP)
-            const hipError_t qe = hipEventQuery((hipEvent_t) e.ev);
-            const bool ready = qe != hipErrorNotReady;
+                const hipError_t qe = hipEventQuery((hipEvent_t) e.ev.ev);
+                const bool ready = qe != hipErrorNotReady;
 #else
-            const bool ready = cudaEventQuery(e.ev) != cudaErrorNotReady;
+                const bool ready = cudaEventQuery(e.ev.ev) != cudaErrorNotReady;
 #endif
-            (void) cudaGetLastError();
-            if (!ready) {
-                continue;
+                (void) cudaGetLastError();
+                if (!ready) {
+                    continue;
+                }
+                e.busy = false;
             }
-            e.busy = false;
         }
         if (e.host != nullptr) {
             n_idle++;
@@ -21248,6 +22773,9 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
                     pool_slot_cpu_clear_fence(*pool, ps);
                     pool->slot_expert[(size_t) ps] = -1;
                     pool->slot_state[(size_t) ps]  = 0;
+                    if ((size_t) ps < pool->slot_need_cold_drain.size()) {
+                        pool->slot_need_cold_drain[(size_t) ps] = 0u;
+                    }
                     pool->gen++;
                     pool_probe_skipped = true;
                     continue;
@@ -21256,6 +22784,9 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
                     pool_slot_cpu_clear_fence(*pool, ps);
                     pool->slot_expert[(size_t) ps] = -1;
                     pool->slot_state[(size_t) ps]  = 0;
+                    if ((size_t) ps < pool->slot_need_cold_drain.size()) {
+                        pool->slot_need_cold_drain[(size_t) ps] = 0u;
+                    }
                     pool->gen++;
                     pool_base_skipped = true;
                     continue;
@@ -21761,6 +23292,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
     device_guard dg_fill(t.device);
     t.dr_lag_n = 0;   // this path runs the policy on the current routing; a pending device-remap lag is stale
     t.dr_lag_nused = 0;
+    t.dr_lag_ntok = 0;
     if (t.fill_failed) {
         // issue #274: this table's fills have failed, so it has no arena it can serve from.  Decline BEFORE
         // anything is remapped: a take-over here would skip the scheduler's `input_cpy` copy and the consumer
@@ -21819,6 +23351,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
     // `g_heat_prefill_ops` so a pre-prompt warmup pass does not consume the one-shot decision, and on the
     // pool so a run without `--host-experts pool` pays nothing.
     if (g_heat_on && g_pool_enabled && !g_pool_rank_done &&
+        g_heat_prefill_ops.load(std::memory_order_relaxed) > 0) {
         g_pool_rank_done = true;
         pool_rank_from_prefill_locked();
     }
@@ -21862,7 +23395,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
             // Slab-backed arenas go back to the slab's free list; `cudaFree` can unmap the slab.
             if (old_arena != nullptr) { free_arena_backing(old_device, old_arena, old_reserved, old_slots, t); }
             if (old_remap != nullptr) { (void) cudaFree(old_remap); }
-            if (t.cpu_ids_dev != nullptr) { (void) cudaFree(t.cpu_ids_dev); t.cpu_ids_dev = nullptr; t.cpu_ids_cap = 0; t.cpu_ids_dirty = false; }
+            if (t.cpu_ids_dev != nullptr) { (void) cudaFree(t.cpu_ids_dev); t.cpu_ids_dev = nullptr; t.cpu_ids_cap = 0; set_cpu_ids_dirty_locked(t, false); }
             if (t.prs_dev != nullptr) { (void) cudaFree(t.prs_dev); t.prs_dev = nullptr; }
             t.prs_n = 0; t.prs_gen = 0; t.prs_arena = nullptr; t.prs_slots = 0;
             free_l1_prs_buf_locked(t.l1_prs_copy);
@@ -22117,6 +23650,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
     const bool cpu_still_active = cpu_pool_used_here && moe_cpu_pool_device_active(t_post.device) &&
                                   moe_cpu_pool_stream_ready(t_post.device, stream);
     int n_active_cpu_misses = 0;
+    int n_active_l3_misses  = 0;
     for (int64_t tok = 0; tok < n_tok; tok++) {
         for (int64_t j = 0; j < n_used; j++) {
             const size_t  idx = (size_t) (tok * n_used + j);
@@ -22132,8 +23666,15 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
                 if (ps >= 0) {
                     pool_cold_touch_and_fence_locked(t_post, e, ps, stream);
                     cpu_ids_plan[idx] = moe_cpu_id_encode_pool(e, ps);
-                } else {
+                } else if (table_cold_ok(t_post)) {
                     cpu_ids_plan[idx] = e;
+                } else if (table_v8_l3_eligible_locked(t_post, v8_stream_is_capturing(stream))) {
+                    cpu_ids_plan[idx] = moe_cpu_id_encode_l3(e);
+                    ++n_active_l3_misses;
+                } else {
+                    cpu_ids_plan[idx] = -1;
+                    all = false;
+                    continue;
                 }
                 remap_post[idx] = -1;   // GPU skips -1; CPU computes concurrently via mapped doorbell
                 ++n_active_cpu_misses;
@@ -22177,11 +23718,12 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
         (void) cudaMemcpyAsync(t_post.cpu_ids_dev, t_post.cpu_ids_host.data(),
                                (size_t) n_total_ids * sizeof(int32_t),
                                cudaMemcpyHostToDevice, (cudaStream_t) stream);
-        t_post.cpu_ids_dirty = true;
+        set_cpu_ids_dirty_locked(t_post, true);
+        t_post.cpu_ids_has_l3 = (n_active_l3_misses > 0);
     } else if (t_post.cpu_ids_dev != nullptr && t_post.cpu_ids_dirty) {
         (void) cudaMemsetAsync(t_post.cpu_ids_dev, 0xFF, (size_t) t_post.cpu_ids_cap * sizeof(int32_t),
                                (cudaStream_t) stream);
-        t_post.cpu_ids_dirty = false;
+        set_cpu_ids_dirty_locked(t_post, false);
     }
     t_post.hook_experts.resize((size_t) n_used * n_tok);
     for (int64_t tok = 0; tok < n_tok; tok++) {
@@ -22382,6 +23924,11 @@ static int64_t g_devremap_submirror_hits = 0;
 static int64_t g_devremap_submirror_repairs = 0;
 static int64_t g_devremap_submirror_fallbacks = 0;
 static int64_t g_devremap_submirror_timeouts = 0;
+static int64_t g_devremap_async_1tok_bypass = 0;
+static int64_t g_devremap_stream_flush_merged = 0;
+static int64_t g_devremap_wddm_event_kicks = 0;
+static int64_t g_devremap_poll_ge1ms_waits = 0;
+static int64_t g_devremap_wddm_force_flushes = 0;
 
 struct devremap_batch_t {
     const void *         ids    = nullptr;
@@ -22412,6 +23959,24 @@ static inline void devremap_cpu_pause() {
 #endif
 }
 
+static inline void devremap_event_kick(cudaStream_t s, int device) {
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+    if (wddm_remap_should_event_kick(g_wddm_remap_event_kick) &&
+        device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        device_guard dg(device);
+        moe_cuda_event_t & kick_ev = g_devremap_kick_ev[device];
+        if (kick_ev.ensure() && kick_ev.record((void *) s)) {
+            g_devremap_wddm_event_kicks++;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#else
+    (void) s;
+    (void) device;
+#endif
+}
+
 static inline void devremap_stream_flush(cudaStream_t s) {
 #if defined(GGML_USE_HIP)
     const hipError_t qerr = hipStreamQuery(s);
@@ -22436,18 +24001,38 @@ static inline int32_t devremap_next_seq(table_t & t) {
 }
 
 
+static bool devremap_ensure_events_locked(table_t & t) {
+    device_guard dg(t.dr_device);
+    if (!t.dr_map_ev.ensure() || !t.dr_lag_ev.ensure()) {
+        return false;
+    }
+    if (wddm_remap_should_track_reader_event(g_wddm_remap_async_1tok) && !t.dr_remap_ev.ensure()) {
+        return false;
+    }
+    return true;
+}
+
 static bool devremap_alloc_locked(table_t & t) {
     device_guard dg(t.device);
     t.dr_device = t.device;
     t.dr_cap    = t.remap_cap;
     const size_t mb = (size_t) t.n_experts * sizeof(int32_t);
     const size_t lb = (size_t) (t.dr_cap + 1) * sizeof(int32_t);   // + the lag completion flag
+    ggml_host_alloc_desc mdesc{};
+    mdesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; mdesc.size = mb; mdesc.alignment = 4096;
+    mdesc.portable = true; mdesc.mapped = false; mdesc.tag = "moe-devremap-map";
+    ggml_host_alloc_desc ldesc{};
+    ldesc.scope = GGML_HOST_ALLOC_SCOPE_DEVICE; ldesc.size = lb; ldesc.alignment = 4096;
+    ldesc.portable = true; ldesc.mapped = true; ldesc.tag = "moe-devremap-lag";
+    t.dr_map_alloc = ggml_host_alloc_new(&mdesc);
+    t.dr_lag_alloc = ggml_host_alloc_new(&ldesc);
+    if (t.dr_map_alloc != nullptr) t.dr_map_host = (int32_t *) ggml_host_alloc_host_ptr(t.dr_map_alloc);
+    if (t.dr_lag_alloc != nullptr) {
+        t.dr_lag_host = (int32_t *) ggml_host_alloc_host_ptr(t.dr_lag_alloc);
+        t.dr_lag_dev  = (int32_t *) ggml_host_alloc_dev_ptr(t.dr_lag_alloc);
+    }
     if (cudaMalloc((void **) &t.dr_map_dev, mb) != cudaSuccess ||
-        cudaHostAlloc((void **) &t.dr_map_host, mb, cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostAlloc((void **) &t.dr_lag_host, lb, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void **) &t.dr_lag_dev, t.dr_lag_host, 0) != cudaSuccess ||
-        cudaEventCreateWithFlags(&t.dr_map_ev, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&t.dr_lag_ev, cudaEventDisableTiming) != cudaSuccess) {
+        t.dr_map_host == nullptr || t.dr_lag_host == nullptr || t.dr_lag_dev == nullptr) {
         (void) cudaGetLastError();
         devremap_free_locked(t);
         t.dr_failed = true;
@@ -22455,16 +24040,29 @@ static bool devremap_alloc_locked(table_t & t) {
                       __func__, t.layer, t.role.c_str());
         return false;
     }
-    t.dr_map_ok  = false;
-    t.dr_pool_ptr = nullptr;
+    if (!devremap_ensure_events_locked(t)) {
+        (void) cudaGetLastError();
+        devremap_free_locked(t);
+        t.dr_failed = true;
+        GGML_LOG_WARN("%s: device remap buffers failed for layer=%d role=%s: the eager path serves it\n",
+                      __func__, t.layer, t.role.c_str());
+        return false;
+    }
+    t.dr_map_ok          = false;
+    t.dr_map_submirror   = false;
+    t.dr_map_reader_lost = false;
+    t.dr_map_upload_lost = false;
+    t.dr_pool_ptr        = nullptr;
     t.dr_pool_gen = 0;
     t.dr_lag_n   = 0;
     t.dr_lag_nused = 0;
+    t.dr_lag_ntok = 0;
     t.dr_lag_host[t.dr_cap] = 0;
     t.dr_lag_seq  = 0;
     t.dr_lag_flag = false;
     t.dr_last_ids    = nullptr;
     t.dr_last_stream = nullptr;
+    t.dr_map_stream  = nullptr;
     return true;
 }
 
@@ -22484,19 +24082,17 @@ static bool devremap_cold_ok_locked(const table_t & t) {
 // for the first touch and an admitted expert is in its arena slot before the op that needs it (issue #653;
 // extended from pinned masters to covering host pools -- `-lme mirror`/`auto` is the default pool-backed
 // host tier and the async map cost the routed up kernel ~1.9x on the NemoChonk MXFP4 verify width).
-static bool devremap_partial_repair_locked(const table_t & t) {
-    if (table_cold_ok(t)) {
-        return t.slots < t.n_experts;   // pinned partial master (issue #653), unchanged
-    }
+static bool devremap_partial_repair_locked(const table_t & t, int64_t n_tok) {
     static const bool pool_repair = [] {
         const char * e = getenv("MOE_HOST_POOL_PARTIAL_REPAIR");
         return e == nullptr || e[0] == '\0' || atoi(e) != 0;
     }();
-    return pool_repair && devremap_cold_ok_locked(t) && t.slots < t.n_experts;
+    return wddm_remap_should_partial_repair(
+            table_cold_ok(t), t.dr_pool_ok, pool_repair, t.slots, t.n_experts, n_tok, g_wddm_remap_async_1tok);
 }
 
-static bool devremap_submirror_job_locked(const table_t & t) {
-    return !devremap_cold_ok_locked(t) || devremap_partial_repair_locked(t);
+static bool devremap_submirror_job_locked(const table_t & t, int64_t n_tok) {
+    return !devremap_cold_ok_locked(t) || devremap_partial_repair_locked(t, n_tok);
 }
 
 // Sub-mirror hit fast path: when neither a pinned master nor a covering host pool exists (or the table is
@@ -22504,14 +24100,14 @@ static bool devremap_submirror_job_locked(const table_t & t) {
 // when geometry matches) and a -1 miss sentinel.  On miss the host repairs from the current routing before
 // any GEMM executes, or falls back to the eager path on a bad id / timeout.
 static bool devremap_submirror_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok) {
-    return g_devremap_submirror && devremap_submirror_job_locked(t) &&
+    return g_devremap_submirror && devremap_submirror_job_locked(t, n_tok) &&
            n_used * n_tok <= 256 && t.slots >= (int) (n_used * n_tok);
 }
 
 // Constant for a table and shape once the cache is sized (a graph replay needs a constant take-over decision).
 static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok, int device) {
     return g_sized && !t.dr_failed && !t.fill_failed &&
-           ((devremap_cold_ok_locked(t) && !devremap_partial_repair_locked(t)) ||
+           ((devremap_cold_ok_locked(t) && !devremap_partial_repair_locked(t, n_tok)) ||
             devremap_submirror_ok_locked(t, n_used, n_tok)) &&
            t.n_slices == 0 && !t.identity &&
            !t.need_full &&   // issue #471: the map it builds encodes cold ids this table's type cannot resolve
@@ -22521,8 +24117,11 @@ static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok,
 }
 
 // The one-call-late policy and the map upload for one table.  False: decline (the eager path serves the input).
-static bool devremap_prep_locked(table_t & t, void * stream) {
+static bool devremap_prep_locked(table_t & t, void * stream, bool submirror) {
     if (t.dr_device < 0 && !devremap_alloc_locked(t)) {
+        return false;
+    }
+    if (!devremap_ensure_events_locked(t)) {
         return false;
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -22530,32 +24129,50 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
     if (t.dr_lag_n > 0) {
         const bool lag_ready = t.dr_lag_flag
             ? (__atomic_load_n(&t.dr_lag_host[t.dr_cap], __ATOMIC_ACQUIRE) & MOE_DEVREMAP_SEQ_MASK) == t.dr_lag_seq
-            : cudaEventQuery(t.dr_lag_ev) == cudaSuccess;
+            : t.dr_lag_ev.query();
         if (!lag_ready) {
             (void) cudaGetLastError();
             t.dr_lag_n = 0;
             t.dr_lag_nused = 0;
+            t.dr_lag_ntok = 0;
         }
     }
     if (t.dr_lag_n > 0) {
         const int n = (int) t.dr_lag_n;
         const int64_t lag_nused = t.dr_lag_nused;
+        const int64_t lag_ntok  = t.dr_lag_ntok > 0
+            ? t.dr_lag_ntok
+            : (lag_nused > 0 ? std::max<int64_t>(1, (int64_t) n / lag_nused) : 1);
         t.dr_lag_n = 0;
         t.dr_lag_nused = 0;
+        t.dr_lag_ntok = 0;
         if (t.cpu_ids_dev != nullptr && moe_cpu_pool_device_active(t.device)) {
-            int64_t lag_vram_hits = 0;
-            int64_t lag_valid     = 0;
-            for (int i = 0; i < n; i++) {
-                const int32_t e = t.dr_lag_host[i];
-                if (e >= 0 && e < t.n_experts) {
-                    ++lag_valid;
-                    if (t.expert_slot.find(e) != t.expert_slot.end()) {
-                        ++lag_vram_hits;
+            const bool settled = moe_cpu_pool_settled_dma_only(t.device);
+            if (!settled || ((t.cpu_pool_hit_sample_ctr++ & 63u) == 0u)) {
+                int64_t lag_vram_hits     = 0;
+                int64_t lag_l3_misses     = 0;
+                int64_t lag_l2_miss_bytes = 0;
+                int64_t lag_l3_miss_bytes = 0;
+                int64_t lag_valid         = 0;
+                const int64_t eb          = (int64_t) t.expert_bytes;
+                for (int i = 0; i < n; i++) {
+                    const int32_t e = t.dr_lag_host[i];
+                    if (e >= 0 && e < t.n_experts) {
+                        ++lag_valid;
+                        if (t.expert_slot.find(e) != t.expert_slot.end()) {
+                            ++lag_vram_hits;
+                        } else if (table_expert_in_l2_cold_peek_locked(t, e)) {
+                            lag_l2_miss_bytes += eb;
+                        } else {
+                            ++lag_l3_misses;
+                            lag_l3_miss_bytes += eb;
+                        }
                     }
                 }
-            }
-            if (lag_valid > 0) {
-                (void) moe_cpu_pool_observe_routing_hits(t.device, lag_vram_hits, lag_valid);
+                if (lag_valid > 0) {
+                    (void) moe_cpu_pool_observe_routing_hits_ex(
+                            t.device, lag_vram_hits, lag_l3_misses, lag_valid, lag_l2_miss_bytes, lag_l3_miss_bytes, lag_ntok);
+                }
             }
         }
         if (g_heat_on) {   // the decode-band tally the eager path keeps, one call late
@@ -22592,8 +24209,7 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
             decode_tok_note_locked(t, n / lag_nused);
         }
     }
-    // 2. The device map, re-uploaded only after a residency change.
-    const bool submirror = devremap_submirror_job_locked(t);
+    // 2. The device map, re-uploaded only after a residency or mode change.
     host_pool_t * sm_pool = nullptr;
     const void * cur_pool_ptr = nullptr;
     uint64_t     cur_pool_gen = 0;
@@ -22611,8 +24227,16 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
         }
     }
     const bool pool_dirty = submirror && (t.dr_pool_ptr != cur_pool_ptr || t.dr_pool_gen != cur_pool_gen);
-    if (t.slot_dirty || !t.dr_map_ok || pool_dirty) {
-        if (cudaEventQuery(t.dr_map_ev) != cudaSuccess) {   // the previous upload still reads the staging: decline
+    const bool track_reader = wddm_remap_should_track_reader_event(g_wddm_remap_async_1tok);
+    const bool same_map_stream = !track_reader || (t.dr_map_stream == nullptr || t.dr_map_stream == stream);
+    if (wddm_remap_map_needs_upload(t.slot_dirty, t.dr_map_ok, pool_dirty, t.dr_map_submirror, submirror)) {
+        const bool upload_ev_done = !t.dr_map_upload_lost && t.dr_map_ev.query();
+        const bool reader_ev_done = (!track_reader || same_map_stream)
+            ? true
+            : (!t.dr_map_reader_lost && t.dr_remap_ev.query());
+        if (!wddm_remap_can_overwrite_map(upload_ev_done, same_map_stream, reader_ev_done)) {
+            // Either the previous upload still reads staging, or a different stream's
+            // remap kernel may still be reading dr_map_dev: decline without touching metadata.
             (void) cudaGetLastError();
             return false;
         }
@@ -22692,11 +24316,38 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
             t.dr_map_ok = false;
             return false;
         }
-        (void) cudaEventRecord(t.dr_map_ev, s);
-        t.slot_dirty  = false;
-        t.dr_map_ok   = true;
-        t.dr_pool_ptr = cur_pool_ptr;
-        t.dr_pool_gen = cur_pool_gen;
+        if (wddm_remap_handle_upload_record_fail(g_wddm_remap_async_1tok)) {
+            if (t.dr_map_ev.record(stream)) {
+                t.dr_map_upload_lost = false;
+            } else {
+                (void) cudaGetLastError();
+                t.dr_map_upload_lost = true;
+                t.dr_map_ok          = false;
+                t.dr_map_submirror   = false;
+                t.dr_map_stream      = stream;
+                return false;
+            }
+        } else {
+            (void) t.dr_map_ev.record(stream);
+        }
+        t.slot_dirty       = false;
+        t.dr_map_ok        = true;
+        t.dr_map_submirror = submirror;
+        t.dr_pool_ptr      = cur_pool_ptr;
+        t.dr_pool_gen      = cur_pool_gen;
+        if (track_reader) {
+            t.dr_map_stream = stream;
+        }
+    } else if (track_reader && !same_map_stream) {
+        const bool upload_ev_done = !t.dr_map_upload_lost && t.dr_map_ev.query();
+        const bool reader_ev_done = !t.dr_map_reader_lost && t.dr_remap_ev.query();
+        if (!wddm_remap_can_reuse_map(upload_ev_done, same_map_stream, reader_ev_done)) {
+            // Keep dr_map_ev / dr_remap_ev tracking the active owner stream so a third
+            // stream cannot read dr_map_dev before an in-flight H2D (e.g. after a failed
+            // kernel launch) or an in-flight cross-stream reader has completed.
+            (void) cudaGetLastError();
+            return false;
+        }
     }
     return true;
 }
@@ -22823,6 +24474,7 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
         const bool cpu_still_active = cpu_used[j] && moe_cpu_pool_device_active(u.device) &&
                                       moe_cpu_pool_stream_ready(u.device, stream);
         int n_active_cpu_misses = 0;
+        int n_active_l3_misses  = 0;
         bool all_mapped = true;
         for (int64_t i = 0; i < n; i++) {
             const int32_t e = lag_snap[j][(size_t) i];
@@ -22837,8 +24489,15 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
                 if (ps >= 0) {
                     pool_cold_touch_and_fence_locked(u, e, ps, stream);
                     cpu_plan[j][(size_t) i] = moe_cpu_id_encode_pool(e, ps);
-                } else {
+                } else if (table_cold_ok(u)) {
                     cpu_plan[j][(size_t) i] = e;
+                } else if (table_v8_l3_eligible_locked(u, v8_stream_is_capturing(stream))) {
+                    cpu_plan[j][(size_t) i] = moe_cpu_id_encode_l3(e);
+                    ++n_active_l3_misses;
+                } else {
+                    cpu_plan[j][(size_t) i] = -1;
+                    all_mapped = false;
+                    continue;
                 }
                 remap[(size_t) i] = -1;   // GPU skips -1; CPU computes concurrently via mapped doorbell
                 ++n_active_cpu_misses;
@@ -22878,13 +24537,15 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
             (void) cudaMemcpyAsync(u.cpu_ids_dev, u.cpu_ids_host.data(),
                                    (size_t) n * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, (cudaStream_t) stream);
-            u.cpu_ids_dirty = true;
+            set_cpu_ids_dirty_locked(u, true);
+            u.cpu_ids_has_l3 = (n_active_l3_misses > 0);
         } else if (u.cpu_ids_dev != nullptr && u.cpu_ids_dirty) {
             (void) cudaMemsetAsync(u.cpu_ids_dev, 0xFF, (size_t) u.cpu_ids_cap * sizeof(int32_t), (cudaStream_t) stream);
-            u.cpu_ids_dirty = false;
+            set_cpu_ids_dirty_locked(u, false);
         }
         u.dr_lag_n      = 0;   // policy already ran synchronously for this call
         u.dr_lag_nused  = 0;
+        u.dr_lag_ntok   = 0;
         u.remap_n_used  = n_used;
         u.remap_n_tok   = n_tok;
         u.remap_prefill = false;
@@ -22946,12 +24607,13 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
             tb.remap_prefill = false;
             tb.dr_lag_n      = 0;
             tb.dr_lag_nused  = 0;
+            tb.dr_lag_ntok   = 0;
         }
         return false;
     };
     const int64_t n  = n_used * n_tok;
     const int64_t s1 = (int64_t) (ids->nb[1] / sizeof(int32_t));
-    const bool submirror = devremap_submirror_job_locked(t);
+    const bool submirror = devremap_submirror_job_locked(t, n_tok);
     const auto publish = [&](bool kernel_wrote_cpu) {
         if (id < 0 || id >= (int) g_tables.size()) {
             return false;
@@ -22959,17 +24621,19 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
         table_t & tb = g_tables[(size_t) id];
         tb.dr_lag_n       = n;
         tb.dr_lag_nused   = n_used;
+        tb.dr_lag_ntok    = n_tok;
         tb.remap_n_used   = n_used;
         tb.remap_n_tok    = n_tok;
         g_alias_to_id[weight_cpy] = id;
         tb.dr_last_ids    = ids->data;
         tb.dr_last_stream = stream;
         if (kernel_wrote_cpu) {
-            tb.cpu_ids_dirty = true;
+            set_cpu_ids_dirty_locked(tb, true);
+            tb.cpu_ids_has_l3 = false;
         } else if (tb.cpu_ids_dev != nullptr && tb.cpu_ids_dirty && stream != nullptr) {
             device_guard dg_clr(tb.device);
             (void) cudaMemsetAsync(tb.cpu_ids_dev, 0xFF, (size_t) tb.cpu_ids_cap * sizeof(int32_t), (cudaStream_t) stream);
-            tb.cpu_ids_dirty = false;
+            set_cpu_ids_dirty_locked(tb, false);
         }
         g_takeover++;
         set_taken_cpy_locked(tb, weight_cpy);   // TODO #335/#336: the scheduler skips `input_cpy` for this pass
@@ -23029,6 +24693,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
         }
         t.dr_lag_n       = 0;
         t.dr_lag_nused   = 0;
+        t.dr_lag_ntok    = 0;
         t.remap_n_used   = n_used;
         t.remap_n_tok    = n_tok;
         t.remap_prefill  = false;
@@ -23059,7 +24724,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
     }
     device_guard       dg(t.device);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (!devremap_prep_locked(t, stream)) {
+    if (!devremap_prep_locked(t, stream, submirror)) {
         return decline();
     }
     moe_devremap_jobs jobs = {};
@@ -23114,17 +24779,18 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
     if (g_devremap_batch && t.layer >= 0) {
         for (int k = 0; k < (int) g_tables.size() && n_jobs < MOE_DEVREMAP_MAX_JOBS; k++) {
             table_t & u = g_tables[k];
-            const bool u_sub = devremap_submirror_job_locked(u);
+            const bool u_sub = devremap_submirror_job_locked(u, n_tok);
             if (k == id || u.layer != t.layer || u.device != device || u.n_experts != t.n_experts ||
                 u_sub != submirror || u.dr_last_ids != ids->data || u.dr_last_stream != stream ||
                 !devremap_ok_locked(u, n_used, n_tok, device)) {
                 continue;
             }
-            if (!devremap_prep_locked(u, stream)) {
+            if (!devremap_prep_locked(u, stream, u_sub)) {
                 u.remap_n_used  = 0;
                 u.remap_prefill = false;
                 u.dr_lag_n      = 0;
                 u.dr_lag_nused  = 0;
+                u.dr_lag_ntok   = 0;
                 continue;   // its own call retries
             }
             add_job(u, k);
@@ -23144,10 +24810,30 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
     if (cudaGetLastError() != cudaSuccess) {
         return decline();
     }
+    if (wddm_remap_should_track_reader_event(g_wddm_remap_async_1tok)) {
+        for (int j = 0; j < n_jobs; j++) {
+            table_t & u = g_tables[job_id[j]];
+            if (u.dr_remap_ev.record(stream)) {
+                u.dr_map_reader_lost = false;
+            } else {
+                (void) cudaGetLastError();
+                u.dr_map_reader_lost = true;
+            }
+            u.dr_map_stream = stream;
+        }
+    }
     if (!submirror) {
+        if (g_wddm_remap_async_1tok && n_tok == 1) {
+            for (int j = 0; j < n_jobs; j++) {
+                const table_t & u = g_tables[job_id[j]];
+                if (devremap_cold_ok_locked(u) && u.slots < u.n_experts) {
+                    g_devremap_async_1tok_bypass++;
+                }
+            }
+        }
         if (!use_flag) {
             for (int j = 0; j < n_jobs; j++) {
-                (void) cudaEventRecord(g_tables[job_id[j]].dr_lag_ev, s);
+                (void) g_tables[job_id[j]].dr_lag_ev.record(stream);
             }
         }
         b.ids    = ids->data;
@@ -23174,11 +24860,19 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
         u.dr_last_ids    = ids->data;
         u.dr_last_stream = stream;
     }
-#if defined(_WIN32) && defined(GGML_USE_HIP)
-    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
-#endif
 #if defined(_WIN32)
-    devremap_stream_flush(s);
+#if defined(GGML_USE_HIP)
+    devremap_event_kick(s, device);
+#endif
+    bool stream_flushed = false;
+#if defined(GGML_USE_HIP)
+    stream_flushed = ggml_cuda_win32_flush_active_comm_ex(/*sync=*/1, device, stream);
+#endif
+    if (!stream_flushed) {
+        devremap_stream_flush(s);
+    } else {
+        g_devremap_stream_flush_merged++;
+    }
 #endif
     bool job_miss[MOE_DEVREMAP_MAX_JOBS] = {};
     bool job_bad[MOE_DEVREMAP_MAX_JOBS]  = {};
@@ -23195,14 +24889,24 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
             if ((++spins & 4095u) == 0u) {
                 const int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t_wait0).count();
-#if defined(_WIN32)
                 if (elapsed_ms > last_flush_ms) {
                     last_flush_ms = elapsed_ms;
-                    devremap_stream_flush(s);
-                }
-#else
-                (void) last_flush_ms;
+                    if (wddm_remap_should_count_ge1ms_wait(elapsed_ms)) {
+                        g_devremap_poll_ge1ms_waits++;
+                    }
+#if defined(_WIN32)
+#if defined(GGML_USE_HIP)
+                    if (wddm_remap_should_force_comm_flush(
+                            elapsed_ms, ggml_cuda_win32_comm_epoch_skip_enabled())) {
+                        const bool comm_flush_did_work = ggml_cuda_win32_flush_active_comm_force(/*sync=*/1);
+                        if (wddm_remap_should_count_force_comm_flush(comm_flush_did_work)) {
+                            g_devremap_wddm_force_flushes++;
+                        }
+                    }
 #endif
+                    devremap_stream_flush(s);
+#endif
+                }
                 if (elapsed_ms >= 5000) {
                     timed_out = true;
                     static bool warned_timeout = false;
@@ -23265,6 +24969,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
                     u.remap_prefill = false;
                     u.dr_lag_n      = 0;
                     u.dr_lag_nused  = 0;
+                    u.dr_lag_ntok   = 0;
                 }
                 b_post.missed.push_back(job_id[j]);
             }
@@ -23311,6 +25016,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
             u.remap_prefill = false;
             u.dr_lag_n      = 0;
             u.dr_lag_nused  = 0;
+            u.dr_lag_ntok   = 0;
             b.missed.push_back(job_id[j]);
         }
     }
@@ -23337,6 +25043,7 @@ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
         return false;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    v8_drain_deferred_promotes_locked();
     for (table_t & t : g_tables) {
         if (t.arena == arena && t.slots > 0 && t.host_dev == nullptr) {
             // MOE_HOST_POOL_COLD: a pool-backed table's cold region is the pinned pool, indexed by pool slot.
@@ -23379,6 +25086,7 @@ bool moe_cache_get_cpu_pool_table(const void * arena, struct moe_cpu_pool_table_
         return false;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    v8_drain_deferred_promotes_locked();
     for (table_t & t : g_tables) {
         if (t.arena != arena || t.slots <= 0) {
             continue;
@@ -23395,7 +25103,12 @@ bool moe_cache_get_cpu_pool_table(const void * arena, struct moe_cpu_pool_table_
         out->pool_slots      = 0;
         out->device          = t.device;
         out->wtype           = t.wtype;
-        out->up_pool_fence   = moe_cpu_pool_slot_fence{};
+        out->up_pool_fence      = moe_cpu_pool_slot_fence{};
+        out->n_slices           = (t.n_slices == 0) ? 1 : (t.n_slices > 1 ? t.n_slices : 2);
+        out->l3_eligible        = table_v8_l3_eligible_locked(t, /*is_capturing=*/false);
+        out->l3_promote_ctx     = nullptr;
+        out->l3_promote_reserve = nullptr;
+        out->l3_promote_finish  = nullptr;
         host_pool_t * p = table_pool_peek_locked(t);
         if (pool_cold_geometry_ok(t, p) && p->base != nullptr && p->slots > 0) {
             out->pool_base       = p->base;
@@ -23405,12 +25118,19 @@ bool moe_cache_get_cpu_pool_table(const void * arena, struct moe_cpu_pool_table_
             out->up_pool_fence.cpu_readers = p->cpu_readers.get();
             out->up_pool_fence.slot_expert = p->fence_slot_expert.get();
             out->up_pool_fence.n_slots     = p->slots;
+            if (out->l3_eligible && moe_cpu_pool_v8_promote_enabled()) {
+                out->l3_promote_ctx     = (void *) p;
+                out->l3_promote_reserve = v8_l3_promote_reserve_cb;
+                out->l3_promote_finish  = v8_l3_promote_finish_cb;
+            }
         }
         out->layout_ok   = (t.n_slices == 0 && t.host != nullptr);
         out->active      = !t.identity && out->layout_ok &&
                            t.cpu_ids_dev != nullptr && moe_cpu_pool_device_active(t.device) &&
                            !moe_cpu_pool_steady_dma_only(t.device) &&
                            moe_cpu_pool_qtype_supported(moe_cpu_pool_qtype_from_ggml(t.wtype));
+        out->cpu_ids_dirty  = t.cpu_ids_dirty;
+        out->cpu_ids_has_l3 = t.cpu_ids_has_l3;
         return true;
     }
     return false;
@@ -24332,8 +26052,12 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0, 
             if (up_cpu_on != gate_cpu_on) {
                 return false;
             }
-            if (!table_gpu_cold_ready_locked(g_tables[(size_t) up_id]) ||
-                !table_gpu_cold_ready_locked(g_tables[(size_t) gate_id])) {
+            const bool is_cap_fused = v8_stream_is_capturing(stream);
+            const bool up_ok   = table_gpu_cold_ready_locked(g_tables[(size_t) up_id]) ||
+                                 table_v8_l3_eligible_locked(g_tables[(size_t) up_id], is_cap_fused);
+            const bool gate_ok_v8 = table_gpu_cold_ready_locked(g_tables[(size_t) gate_id]) ||
+                                    table_v8_l3_eligible_locked(g_tables[(size_t) gate_id], is_cap_fused);
+            if (!up_ok || !gate_ok_v8) {
                 return false;
             }
             const bool up_host_ok   = ut.host != nullptr && ut.n_slices == 0 &&
@@ -24655,6 +26379,36 @@ static void report_locked() {
                       sm_total > 0 ? 100.0 * (double) (g_devremap_submirror_hits + g_devremap_submirror_repairs) / (double) sm_total : 0.0,
                       (long long) g_devremap_submirror_timeouts, g_devremap_submirror ? 1 : 0);
     }
+    const int64_t sm_served = g_devremap_submirror_hits + g_devremap_submirror_repairs + g_devremap_submirror_fallbacks;
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+    const bool print_wddm_opt = sm_served > 0 || g_devremap_wddm_event_kicks > 0 || g_devremap_poll_ge1ms_waits > 0 ||
+        g_devremap_wddm_force_flushes > 0 || g_devremap_async_1tok_bypass > 0 || g_devremap_stream_flush_merged > 0;
+#else
+    // The WDDM counters above are compiled only for Windows HIP; keep the non-Windows teardown
+    // output unchanged unless the cross-platform async_1tok arm actually ran.
+    const bool print_wddm_opt = g_devremap_async_1tok_bypass > 0;
+#endif
+    if (print_wddm_opt) {
+        const char * epoch_env = getenv("GGML_CUDA_WIN32_COMM_EPOCH_SKIP");
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+        const int event_kick_on = g_wddm_remap_event_kick ? 1 : 0;
+        const int epoch_skip_on = (epoch_env == nullptr || atoi(epoch_env) != 0) ? 1 : 0;
+#else
+        (void) epoch_env;
+        const int event_kick_on = 0;
+        const int epoch_skip_on = 0;
+#endif
+        GGML_LOG_INFO("%s: device remap WDDM opt: event_kicks=%lld poll_ge1ms_waits=%lld "
+                      "poll_force_comm_flushes=%lld async_1tok_bypass=%lld stream_flush_merged=%lld "
+                      "(event_kick=%d, async_1tok=%d, epoch_skip=%d)\n", __func__,
+                      (long long) g_devremap_wddm_event_kicks,
+                      (long long) g_devremap_poll_ge1ms_waits,
+                      (long long) g_devremap_wddm_force_flushes,
+                      (long long) g_devremap_async_1tok_bypass,
+                      (long long) g_devremap_stream_flush_merged,
+                      event_kick_on,
+                      g_wddm_remap_async_1tok ? 1 : 0, epoch_skip_on);
+    }
     // wip/apu-expert-gtt P4: the transport line is the TIER's too.  The gate used to be "the pool did fills",
     // which an APU never satisfies (no pool: pinning is refused on an integrated device), so the arm the tier
     // read through was invisible in the census.  Print it whenever a mode was set and the run read anything.
@@ -24753,6 +26507,12 @@ static void report_locked() {
                       (long long) g_gather_mask_calls, (long long) g_gather_fills);
     }
     if (g_pool_enabled) {
+        if (!g_pool_layout_reported) {
+            char fill_mode[96];
+            pool_fill_mode_desc_locked(fill_mode, sizeof(fill_mode));
+            GGML_LOG_WARN("%s: host pool layout (RESOLVED): NONE 0/0 slots (0.0 %% coverage) -- no host pool was "
+                          "built; fills: %s\n", __func__, fill_mode);
+        }
         const int64_t p_slots  = g_report_snap.p_slots;
         const int64_t p_hits   = g_report_snap.p_hits;
         const int64_t p_misses = g_report_snap.p_misses;
@@ -25267,12 +27027,25 @@ static void report_locked() {
         // One census op per (layer, role, device) table per token; integer division loses at most
         // (n_band_tables - 1) ops.  The denominator comes from the sizing snapshot, not from the live
         // table set (which the model teardown has already freed by the time this report runs).
+        const int64_t n_band_tables = g_band_n_tables.load(std::memory_order_relaxed);
+        const int64_t band_tokens = n_band_tables > 0 ? g_band_ops.load(std::memory_order_relaxed) / n_band_tables : 0;
+        // W3-2: `g_band_ops` is counted at op DISPATCH, which a replayed CUDA graph skips, so under graph replay it
+        // counts captures (measured ~20 over a whole run) and inflated MiB/token ~40x.  The decode policy's own
+        // census runs once per table per decode call whatever the graph does; prefer it whenever it saw anything.
+        const int64_t policy_tokens = g_decode_tok_tables > 0 ? g_decode_tok_sum / g_decode_tok_tables : 0;
+        const int64_t policy_calls  = g_decode_tok_tables > 0 ? g_decode_call_sum / g_decode_tok_tables : 0;
+        const int64_t tokens = policy_tokens > 0 ? policy_tokens : band_tokens;
         GGML_LOG_INFO("%s: expert access: hits=%lld fills=%lld colds=%lld (hit=%.2f%% fill=%.2f%% cold=%.2f%%)\n",
                       __func__, (long long) g_acc_hits, (long long) g_acc_fills, (long long) g_acc_colds,
                       100.0 * (double) g_acc_hits / (double) acc, 100.0 * (double) g_acc_fills / (double) acc,
                       100.0 * (double) g_acc_colds / (double) acc);
+        GGML_LOG_INFO("%s: expert H2D traffic: fills=%.1f MiB cold-reads=%.1f MiB total=%.1f MiB over ~%lld tokens = %.2f MiB/token"
+                      " [token source: %s; decode calls ~%lld; dispatch-census estimate ~%lld tokens]\n",
                       __func__, (double) g_fill_bytes / (1024 * 1024), (double) g_cold_bytes / (1024 * 1024),
                       (double) bytes / (1024 * 1024), (long long) tokens,
+                      tokens > 0 ? (double) bytes / (1024 * 1024) / (double) tokens : 0.0,
+                      policy_tokens > 0 ? "decode policy" : "dispatch census", (long long) policy_calls,
+                      (long long) band_tokens);
         if (tokens > 0) {
             GGML_LOG_INFO("%s: expert traffic per token: %.1f MiB/token = %.0f KiB/token (fills %.0f, cold %.0f)\n",
                           __func__, (double) bytes / 1048576.0 / (double) tokens,

@@ -1,3 +1,4 @@
+#include "q4k-strips.cuh"
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
@@ -649,9 +650,10 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         // BF16 keeps the F32 exponent range.  Gated on the ROUTE's own predicate so the kill switch and the
         // ROCBLAS_USE_HIPBLASLT=0 control restore the pre-r483 arithmetic here as well (mmq.cuh).
         if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc ||
-                (GGML_CUDA_CC_IS_RDNA4(cc) && fast_bf16_hardware_available(cc) &&
+                ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && fast_bf16_hardware_available(cc) &&
                  (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
-                 ggml_is_contiguously_allocated(src0) && ggml_cuda_rdna4_kquant_cublas())) {
+                 ggml_is_contiguously_allocated(src0) && ggml_cuda_rdna4_kquant_cublas() &&
+                 (GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_rdna3_5_kquant_cublas_shape(src0->ne[0], src1->ne[1])))) {
             compute_type = GGML_TYPE_BF16;
         }
         // FP8 weights without the native FP8 GEMM (all of HIP): the per-tensor weight scale is applied after this
@@ -917,7 +919,7 @@ bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor *
     if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
         return false;
     }
-    if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
+    if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0, x_up->ne[0], x_up->ne[1])) {
         return false;
     }
 
@@ -959,7 +961,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
     if (!use_mmvq && !dense_band_off && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && ggml_is_quantized(src0->type) && ne11 <= MMVQ_MOE_MAX_BATCH_SIZE && src0->ne[1] % 128 != 0) {
         use_mmvq = true;
     }
-    return !use_mmvq && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
+    return !use_mmvq && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0, src0->ne[0], src0->ne[1]);
 }
 
 // MMF reads an F32 src1 as float2 and F16/BF16 weights in pairs
@@ -1219,6 +1221,19 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return scale_folded;
     }
 
+    if (src0->type == GGML_TYPE_Q4_K_STRIPS) {
+        GGML_ASSERT(ggml_cuda_q4k_strips_supported(src0, src1, dst));
+        // the tiles of mmb.cu take over where they do for Q4_K, and above the token limit in any case;
+        // the dedicated strips kernels write F32 from an F32 activation only
+        if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                ne11 <= ggml_cuda_q4k_strips_max_tokens() &&
+                !ggml_cuda_mmb_supported_mm(src0, src1, dst, ctx.device, ctx.capturing)) {
+            ggml_cuda_mul_mat_q4k_strips(ctx, src0, src1, dst);
+        } else {
+            ggml_cuda_mul_mat_mmb(ctx, src0, src1, dst);
+        }
+        return false;
+    }
     if (src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_TQ2_0) {
         ggml_cuda_mul_mat_tq(ctx, src0, src1, dst);   // supports_op admits only what it takes (tq.cuh)
         return false;   // the TQ kernel reads its own quantized scale form; no weight-scale fold
@@ -1346,7 +1361,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0, src0->ne[0], src0->ne[1])) {
         MMB_T(ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr), 5);
         return scale_fold;
     }
@@ -1401,7 +1416,8 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
             ggml_cuda_should_use_mmvf(src0, src1, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
         return false;
     } else if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && mmvf_src1_ok(src0, src1) &&
-            GGML_CUDA_CC_IS_AMD(cc) && src0->ne[0] % 2 == 0) {
+            ((GGML_CUDA_CC_IS_AMD(cc) && src0->ne[0] % 2 == 0) ||
+             ggml_cuda_should_use_mmvf(src0, src1, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true))) {
         // the even-column test is upstream's MMVF requirement, and it must be modelled here too: this
         // predicate has to return true EXACTLY when ggml_cuda_mul_mat_id() falls through to the
         // sort/scatter fallback (the assert on that path checks it, and CUDA-graph capture depends on it).
@@ -1414,7 +1430,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         return false;
     }
 
-    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
+    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2], src0->ne[0], src0->ne[1])) {
         return false;
     }
 
@@ -1637,7 +1653,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 if (moe_cache_has_prefill_l1_staged()) {
                     moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
                 }
+                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+                return false;
             } else if (ggml_cuda_should_use_mmvf(src0, src1, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
+                if (moe_cache_has_prefill_l1_staged()) {
+                    moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
+                }
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
@@ -1675,7 +1696,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return false;
         }
 
-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02, src0->ne[0], src0->ne[1])) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
             return scale_fold;
         }
