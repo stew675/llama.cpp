@@ -136,6 +136,8 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
 bool ggml_cuda_mul_mat_tiny_k_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 int ggml_cuda_tiny_k_mode();
 // NemoChonk hyper-connection write (+ the read after it) in one kernel (mm.cu; matcher in ggml-cuda-try-fuse.cu)
+void ggml_cuda_hc_write(ggml_backend_cuda_context & ctx, const ggml_tensor * B, const ggml_tensor * A, ggml_tensor * add,
+        const ggml_tensor * c);
 
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 

@@ -247,6 +247,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        auto * upd = build_lora_mm(w, u);
+        streams = ggml_add(ctx0, upd, build_lora_mm(mix, streams));
     };
 
     for (int il = 0; il < n_layer; ++il) {
@@ -341,6 +343,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 
+// WIP NemoChonk prefill campaign (STEP 2): default-off filtered/streamed indexer + exact top-k
+// switch.  0 = dense ggml_lightning_indexer + ggml_top_k (reference); 1 = fused filtered op.
+// Never enabled by the delivery default.
 ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
