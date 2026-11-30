@@ -27,3 +27,7 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * user_data);
+
+// Called by the CUDA backend during graph capture.  No-op when no hook is
+// registered for `device` (the common case).
