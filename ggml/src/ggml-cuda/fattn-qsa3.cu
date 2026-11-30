@@ -897,7 +897,11 @@ struct qsa3_scratch {
     int    device = -1;
     bool   slab   = false;
 
-    qsa3_scratch(ggml_backend_cuda_context & c, size_t n_) : pool(c.pool()), n(n_), device(c.device) {
+    // `prev`: the block before this one was allocated, otherwise this one is not tried
+    qsa3_scratch(ggml_backend_cuda_context & c, size_t n_, bool prev = true) : pool(c.pool()), n(n_), device(c.device) {
+        if (!prev) {
+            return;
+        }
         if (n > 0 && ggml_cuda_slab_active(device)) {
             size_t gen = 0;
             void * p = ggml_cuda_slab_wide_aux_alloc(device, n * sizeof(T), &gen);
@@ -908,8 +912,7 @@ struct qsa3_scratch {
             }
         }
         if (n > 0) {
-            pool.alloc(n);
-            ptr = pool.get();
+            ptr = pool.try_alloc(n);
         }
     }
     ~qsa3_scratch() {
@@ -921,9 +924,10 @@ struct qsa3_scratch {
     qsa3_scratch & operator=(const qsa3_scratch &) = delete;
 
     T * get() const { return ptr; }
+    bool ok() const { return ptr != nullptr || n == 0; }
 };
 
-void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+bool ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q    = dst->src[0];
     const ggml_tensor * k    = dst->src[1];
     const ggml_tensor * ids  = dst->src[3];
@@ -944,10 +948,32 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int ngroups = (n_q + QSA3_G - 1) / QSA3_G;
     const int cap     = (QSA3_G * ns + 3) & ~3;
 
+    // did not fit at this length before: do not flush the pool for it again on every layer, retry it later
+    if (nk >= ctx.qsa3_nk_oom && ctx.qsa3_retry-- > 0) {
+        return false;
+    }
+
     // Fused pack: one pass per tensor from the natural [D, n_head_kv, n_kv] F16/BF16/Q8_0 view
     // into the F16 block layouts the WMMA attention kernel reads.
     qsa3_scratch<uint16_t> pk16(ctx, (size_t) 256 * nk * nh_kv);
-    qsa3_scratch<uint16_t> pv16(ctx, (size_t) 256 * nk * nh_kv);
+    qsa3_scratch<uint16_t> pv16(ctx, (size_t) 256 * nk * nh_kv, pk16.ok());
+    qsa3_scratch<uint32_t> ublk(ctx, (size_t) ngroups * cap, pv16.ok());
+    qsa3_scratch<uint16_t> umask(ctx, (size_t) ngroups * cap, ublk.ok());
+    qsa3_scratch<int>      ucount(ctx, (size_t) ngroups, umask.ok());
+    qsa3_scratch<int>      srow(ctx, (size_t) n_q * ns, ucount.ok());
+    qsa3_scratch<int>      sflag(ctx, (size_t) n_q, srow.ok());
+    if (!sflag.ok()) {
+        if (ctx.qsa3_nk_oom == INT_MAX) {
+            GGML_LOG_WARN("%s: device %d: no memory for the scratch at %d K/V cells, using the slower kernel without scratch for now\n",
+                          __func__, ctx.device, nk);
+        }
+        ctx.qsa3_nk_oom = std::min(ctx.qsa3_nk_oom, nk);
+        ctx.qsa3_retry  = 1024;
+        return false;
+    }
+    if (nk >= ctx.qsa3_nk_oom) {
+        ctx.qsa3_nk_oom = INT_MAX; // it fits again
+    }
     {
         const int q4 = nk >> 2;
         const int tk = nh_kv * q4 * 64;
@@ -979,11 +1005,6 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         CUDA_CHECK(cudaGetLastError());
     }
 
-    qsa3_scratch<uint32_t> ublk(ctx, (size_t) ngroups * cap);
-    qsa3_scratch<uint16_t> umask(ctx, (size_t) ngroups * cap);
-    qsa3_scratch<int>      ucount(ctx, (size_t) ngroups);
-    qsa3_scratch<int>      srow(ctx, (size_t) n_q * ns);
-    qsa3_scratch<int>      sflag(ctx, (size_t) n_q);
     {
         // rows-kernel dynamic smem: [ns] keys + the nk-bit presence bitmap + 256 scan offsets.
         // When that does not fit the 48 KiB budget (a very long cache) the kernel falls back to the
@@ -1031,4 +1052,5 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                 (float          *) dst->data, layout);
     }
     CUDA_CHECK(cudaGetLastError());
+    return true;
 }

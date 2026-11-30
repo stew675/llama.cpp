@@ -738,8 +738,8 @@ void ggml_cuda_flash_attn_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // prefill takes the packed-block WMMA kernel when the graph built the packs (fattn-qsa3.cu);
     // the W=1..8 decode/verify band never satisfies its q->ne[1] >= 128 gate, so it keeps the
     // VEC kernel below and width purity holds by construction.
-    if (ggml_cuda_flash_attn_qsa3_supported(ctx.device, dst)) {
-        ggml_cuda_flash_attn_qsa3(ctx, dst);
+    // It needs scratch for the whole K/V prefix; without the memory for it the VEC kernel, which needs none, runs instead.
+    if (ggml_cuda_flash_attn_qsa3_supported(ctx.device, dst) && ggml_cuda_flash_attn_qsa3(ctx, dst)) {
         return;
     }
 

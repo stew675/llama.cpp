@@ -137,6 +137,7 @@ void llama_kv_cache::cells_move(const std::vector<uint32_t> & src, uint32_t dst)
 
     v_cells[0].mv(src, dst);
 
+    kv_pool_invalidate(); // as in park_move
 }
 
 void llama_kv_cache::park_move(uint32_t src, uint32_t dst, uint32_t n) {
@@ -223,7 +224,10 @@ void llama_kv_cache::park_move(uint32_t src, uint32_t dst, uint32_t n) {
 
     // wip/kv-residency (TODO #118) B-A: a park moves cells in place (a copy, not a writer), so the pool's
     // residency claims no longer describe the mirror.
+    kv_pool_invalidate();
 }
+
+// the cells of seq_id in stream 0, when they form one run that holds no other sequence: [lo, hi); else lo == hi
 static std::pair<uint32_t, uint32_t> llama_kv_cache_seq_run(const llama_kv_cells & cells, llama_seq_id seq_id);
 
 void llama_kv_cache::park_compact() {
@@ -273,7 +277,9 @@ static std::pair<uint32_t, uint32_t> llama_kv_cache_seq_run(const llama_kv_cells
 }
 
 bool llama_kv_cache::seq_park(llama_seq_id seq_id) {
+    if (!can_park()) {
         return false;
+    }
 
     // wip/kv-residency (TODO #118): a park MOVES cells, and park_bound() is the top of the CACHE -- above the cell
     // watermark a growable/windowed region has mapped.  The move is `ggml_backend_tensor_copy` (the copy engine),
@@ -533,34 +539,11 @@ bool llama_kv_cache::can_park() const {
 // seq_rm's scan for one sequence, bounded by the parked region (patch-restructure T5: moved out of `seq_rm`).
 // Returns the lowest freed cell, or `cells.size()` when nothing was freed.
 uint32_t llama_kv_cache::seq_rm_scan(llama_kv_cells & cells, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
-    // This SUPERSEDES the R09 adoption of upstream #32380's `seq_rm(seq_id, p0, p1)` for this call site:
-    // that API walks the per-sequence index and has no notion of the parked region, so it would scan -- and
-    // could free -- the cells a parked idle slot owns.  Block 12's scan is bounded by `park_bound()`
-    // instead, which is both the correctness requirement (a parked cell belongs to no live sequence) and
-    // the point of the bound (issue #273: 245760 cells scanned per speculative step for a 10.5K sequence).
-    // A future upstream `seq_rm_below(seq_id, p0, p1, lim)` would be the fast form of the same thing.
-    uint32_t new_head = cells.size();
-
-    // only the used range can match: an empty cell's pos is -1 (bounds taken before the loop changes them).
-    // Parked sequences (seq_park) hold the cells from park_bound() up and no other sequence has a cell there, so a
-    // sequence that is not parked stops below the bound -- the range get_n_kv() decodes over.  Without that a parked
-    // idle slot at the top of the cache made every removal scan the whole cache (issue #273: 245760 cells scanned
-    // per speculative step while the live sequence held 10.5K).
+    // Walks the sequence's position index, so a removal costs the cells it removes, not the cells in use: a speculative
+    // step drops a few drafted tokens.  Parked sequences (seq_park) hold the cells from park_bound() up and no other
+    // sequence has a cell there, so a sequence that is not parked stops below the bound (issue #273).
     const bool below_park = !parked.empty() && parked.count(seq_id) == 0;
-    const uint32_t i_end = below_park ? cells.used_max_p1_below(park_bound()) : cells.used_max_p1();
-    for (uint32_t i = cells.used_min(); i < i_end; ++i) {
-        if (!cells.pos_in(i, p0, p1)) {
-            continue;
-        }
-
-        if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
-            if (new_head == cells.size()) {
-                new_head = i;
-            }
-        }
-    }
-
-    return new_head;
+    return cells.seq_rm(seq_id, p0, p1, below_park ? park_bound() : cells.size());
 }
 
 

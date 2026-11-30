@@ -62,6 +62,13 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
 // bytes are valid and cleared, so a caller can still run on a shorter extent).
 bool ggml_cuda_vmm_region_grow(ggml_cuda_vmm_region * r, size_t used_bytes);
 
+// Windowed KV: take the staging scratches (`stage_bytes`, one mapping) and the device's one-unit slide reserve
+// now, while the card has room, so a slide at the VRAM limit needs no new allocation.  Idempotent.
+bool ggml_cuda_vmm_region_prepare_window(ggml_cuda_vmm_region * r, size_t stage_bytes);
+
+// Retake the device's slide reserve if a retake after a slide at the VRAM limit failed.
+void ggml_cuda_vmm_region_reserve_retake(ggml_cuda_vmm_region * r);
+
 // wip/kv-residency (TODO #118) A2: map [off, off + bytes) from PINNED SYSTEM RAM instead of VRAM.
 //
 // This is what makes a *windowed* KV possible without touching a kernel: one VA reservation, the resident

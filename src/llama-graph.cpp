@@ -16,6 +16,7 @@
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache-dsv4.h"
+#include "llama-kv-region.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
@@ -2133,6 +2134,37 @@ static bool llm_graph_f32_act(const ggml_tensor * w, bool experts) {
            (w_data->buffer != nullptr && llm_graph_buffer_cpu_only(w_data->buffer));
 }
 
+// Whether the CUDA/HIP backend is the one acting on a tensor (the mmvf F32-weight + BF16-src1 arm is CUDA/HIP-only;
+// every other backend keeps the F32 input cast so its existing F32 path is unchanged).
+static bool llm_graph_dev_is_cuda(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return false;
+    }
+    const auto type = ggml_backend_dev_type(dev);
+    if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return false;
+    }
+    const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    return name != nullptr && (strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0);
+}
+
+// The INPUT cast decision: a dense F32 weight on CUDA/HIP reads a BF16 activation directly (mmvf F32 x BF16),
+// so it does not need the F32 copy.  The result type still follows llm_graph_f32_act (F32).
+static bool llm_graph_f32_input_act(const ggml_tensor * w, bool experts) {
+    if (!llm_graph_f32_act(w, experts)) {
+        return false;
+    }
+    if (experts || w->type != GGML_TYPE_F32) {
+        return true;
+    }
+    const ggml_tensor * w_data = w->view_src ? w->view_src : w;
+    if (w_data->buffer == nullptr || llm_graph_buffer_cpu_only(w_data->buffer)) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w_data->buffer));
+    return !llm_graph_dev_is_cuda(dev);
+}
+
 // for the matmuls that read F32 activations, if the op before them cannot write F32 (a norm writes the type of its input)
 ggml_tensor * llm_graph_context::build_f32_input(ggml_tensor * cur) const {
     if (cur->type != GGML_TYPE_BF16) {
@@ -2170,7 +2202,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
 
     const bool f32_act = llm_graph_f32_act(w, false);
-    if (f32_act) {
+    if (llm_graph_f32_input_act(w, false)) {
         cur_mm = build_f32_input(cur_mm);
     }
 
@@ -2266,7 +2298,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
 
     const bool f32_act = llm_graph_f32_act(w, true);
-    if (f32_act) {
+    if (llm_graph_f32_input_act(w, true)) {
         cur_mm = build_f32_input(cur_mm);
     }
 
@@ -4021,24 +4053,37 @@ static bool llama_nemochonk_decode_sparse_enabled() {
     return v;
 }
 
-// every device of the layer is RDNA4 (llama_hint_device_rdna4: any of them)
-static bool llama_dev_all_rdna4(ggml_backend_dev_t dev) {
+// every device of the layer is RDNA3 or RDNA4 (gfx1100+ / gfx1200+: AMD WMMA with a sparse MMA instance)
+static bool llama_hint_device_rdna_wmma(ggml_backend_dev_t dev) {
     if (dev == nullptr) {
         return false;
     }
-    if (!ggml_backend_dev_is_meta(dev)) {
-        return llama_hint_device_rdna4(dev);
-    }
-    const size_t n = ggml_backend_meta_dev_n_devs(dev);
-    if (n == 0) {
-        return false;
-    }
-    for (size_t i = 0; i < n; ++i) {
-        if (!llama_hint_device_rdna4(ggml_backend_meta_dev_simple_dev(dev, i))) {
+    if (ggml_backend_dev_is_meta(dev)) {
+        const size_t n = ggml_backend_meta_dev_n_devs(dev);
+        if (n == 0) {
             return false;
         }
+        for (size_t i = 0; i < n; ++i) {
+            if (!llama_hint_device_rdna_wmma(ggml_backend_meta_dev_simple_dev(dev, i))) {
+                return false;
+            }
+        }
+        return true;
     }
-    return true;
+    const char * desc = ggml_backend_dev_description(dev);
+    if (desc == nullptr) {
+        return false;
+    }
+    const char * p = strstr(desc, "gfx");
+    if (p == nullptr) {
+        return false;
+    }
+    const long gfx = strtol(p + 3, nullptr, 16);
+    return gfx >= 0x1100; // gfx11xx (RDNA3/3.5) and gfx12xx (RDNA4)
+}
+
+static bool llama_dev_all_rdna_wmma(ggml_backend_dev_t dev) {
+    return llama_hint_device_rdna_wmma(dev);
 }
 
 // Q8_0 K/V has a sparse tile kernel on RDNA4 only (GGML_CUDA_FA_TILE_Q8_SPARSE=0: off, the row list form instead)
@@ -4150,11 +4195,12 @@ ggml_tensor * llm_graph_context::build_attn(
                     n_tokens / k->ne[3] <= 8 &&
                     ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
                      (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && llama_nemochonk_tile_q8_sparse(model, il)));
-            // The direct top-k list is read by the RDNA4 head-256 sparse MMA kernel only
+            // The direct top-k list is read by the head-256 sparse MMA kernel only
             // (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse): ncols1 = ncols2 = 8 (GQA ratio a
             // multiple of 8), prefill width (n_tokens > 8), no ALiBi/softcap, mask present, at least
-            // 4096 cells and twice the list.  Any other kernel ignores the list and attends to every
-            // visible cell, so every shape that does not satisfy this builds the dense top-k mask.
+            // 4096 cells and twice the list.  On RDNA4 and RDNA3 (AMD WMMA) this is the direct path;
+            // any other kernel ignores the list and attends to every visible cell, so every shape
+            // that does not satisfy this builds the dense top-k mask.
             // Deliberately not mirrored: the CDNA/NVIDIA MMA and HIP tile sparse paths also read the
             // list when they run, but their eligibility is unvalidated here.
             const bool direct_sparse = cparams.flash_attn && cparams.offload_kqv &&
@@ -4163,7 +4209,7 @@ ggml_tensor * llm_graph_context::build_attn(
                     q_cur->ne[0] == 256 && v_cur->ne[0] == 256 &&
                     k->ne[1] > 0 && q_cur->ne[1] % (8*k->ne[1]) == 0 &&
                     mask != nullptr && mask->ne[0] == k->ne[2] && mask->ne[2] == 1 &&
-                    llama_dev_all_rdna4(model.dev_layer(il));
+                    llama_dev_all_rdna_wmma(model.dev_layer(il));
             const bool gather_host_kv =
                 cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
                 ggml_backend_sched_get_n_backends(sched) > 1 &&
@@ -4249,6 +4295,18 @@ ggml_tensor * llm_graph_context::build_attn(
         // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
         // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
         // cannot stage exports no proc address and the hook is null.
+        if (mctx_cur->kv_stage_active()) {
+            static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
+            // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
+            // through `view_src`), so the buffer comes from the root.
+            const ggml_tensor * k_root = k;
+            while (k_root->view_src != nullptr) {
+                k_root = k_root->view_src;
+            }
+            if (declare != nullptr && k_root->buffer != nullptr) {
+                declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
+            }
+        }
     }
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
