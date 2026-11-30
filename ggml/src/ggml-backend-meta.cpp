@@ -4,6 +4,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include "ggml-moe-weighted-reduction.h"
 
 #include <algorithm>
 #include <cassert>
@@ -162,7 +163,9 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
 // chunked async-upload pipeline (`upload_backend`) engages under `-sm tensor`.  Without this the loader
 // falls back to a pageable `read_buf` and issues a raw async H2D from anonymous memory, which the SDMA
 // engine can read directly and fault on (ROCm 7.14, gfx1201) -- the `--load-mode none` startup fault.
+struct ggml_backend_meta_event_context {
     std::vector<ggml_backend_event_t> simple_events;
+};
 
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
@@ -170,7 +173,9 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
     for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
         ggml_backend_event_t simple_ev = ggml_backend_event_new(simple_dev);
         if (simple_ev == nullptr) {
+            for (ggml_backend_event_t e : ev_ctx->simple_events) {
                 ggml_backend_event_free(e);
+            }
             delete ev_ctx;
             return nullptr;
         }
@@ -244,6 +249,7 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     if (op->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
+        [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_offload_op(simple_dev, op); });
 
 static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
@@ -270,9 +276,12 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
 // the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
 // `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
 // gather or take the serial upload.
+static void ggml_backend_meta_device_slab_stage_set(ggml_backend_dev_t dev, bool arm) {
     ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
+    for (ggml_backend_dev_t d : ctx->simple_devs) {
         ggml_backend_dev_slab_stage_set(d, arm);
     }
+}
 
 static size_t ggml_backend_meta_device_slab_stage_region(ggml_backend_dev_t dev) {
     // the LARGEST child region: the context only asks "is anything carved?" (to decide a layout drop), and any
@@ -414,6 +423,7 @@ size_t ggml_backend_meta_split_dev_bytes(const struct ggml_tensor * tensor,
         const struct ggml_backend_meta_split_state * split_state, size_t n_devs, size_t dev) {
     if (tensor == nullptr || split_state == nullptr || dev >= n_devs) {
         return 0;
+    }
     if (split_state->axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
         return ggml_nbytes(tensor);
     }
@@ -547,6 +557,7 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
     return margin_pct == SIZE_MAX ? 0 : margin_pct;
 }
 
+static size_t ggml_backend_meta_buffer_type_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
     // Same conservative aggregation as the margin above: the one meta allocation is split across the
     // constituents, so use a chunk size only when every constituent agrees on one.
     for (size_t i = 0; i < n_simple_bufts; i++) {

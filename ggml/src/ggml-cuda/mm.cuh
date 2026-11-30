@@ -79,6 +79,10 @@ struct ggml_cuda_mm_fusion_args_device {
     float * red_dst = nullptr;
     const float * red_w = nullptr;
     const float * red_scale = nullptr;
+    const float * red_wscale = nullptr;
+    const int32_t * red_ids = nullptr;
+    uint32_t red_ids_stride = 1;
+    bool red_wscale_per_expert = false;
     int * red_cnt = nullptr;
     // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
     bool red_contract = false;
