@@ -1201,7 +1201,9 @@ void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case(ggml_backend_cuda_context & ct
 }
 
 #define DECL_FATTN_TILE_GQA6_FOLD_CASE()                                  \
+    template void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<false>     \
         (ggml_backend_cuda_context & ctx, ggml_tensor * dst);             \
+    template void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<true >     \
         (ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 

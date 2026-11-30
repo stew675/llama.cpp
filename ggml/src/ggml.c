@@ -5694,8 +5694,35 @@ void ggml_flash_attn_ext_set_n_kv_max(
 }
 
 // V3: kq mask derived from compact per-cell/per-token state (see ggml.h)
+void ggml_flash_attn_ext_add_kq_derived(
+        struct ggml_tensor * a,
         struct ggml_tensor * cell_pos,
         struct ggml_tensor * tok_lo,
+        struct ggml_tensor * tok_hi) {
+    if (!cell_pos) {
+        a->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] = NULL;
+        a->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO]   = NULL;
+        a->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI]   = NULL;
+        return;
+    }
+
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    // src[5] is the kv_rows form (ggml_flash_attn_ext_rows); the derived form is the fork's top-of-range
+    // slots (GGML_FA_EXT_SRC_KQ_DERIVED_*, above the slots upstream owns and may append to)
+    GGML_ASSERT(a->src[5] == NULL);
+    GGML_ASSERT(a->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] == NULL);
+    GGML_ASSERT(tok_lo != NULL && tok_hi != NULL);
+    GGML_ASSERT(cell_pos->type == GGML_TYPE_I32 && tok_lo->type == GGML_TYPE_I32 && tok_hi->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(cell_pos) && ggml_is_contiguous(tok_lo) && ggml_is_contiguous(tok_hi));
+    // cell_pos indexes the K rows (the cache cells), tok_lo/tok_hi the mask rows (the query tokens)
+    GGML_ASSERT(cell_pos->ne[0] == a->src[1]->ne[1]);
+    GGML_ASSERT(tok_lo->ne[0]   == a->src[0]->ne[1]);
+    GGML_ASSERT(tok_hi->ne[0]   == a->src[0]->ne[1]);
+
+    a->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] = cell_pos;
+    a->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO]   = tok_lo;
+    a->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI]   = tok_hi;
+}
 
 void ggml_flash_attn_ext_set_sinks(
         struct ggml_tensor * a,
@@ -5876,7 +5903,10 @@ void ggml_hc_mix_set_planar(struct ggml_tensor * a) {
     ggml_set_op_params_i32(a, 2, 1);
 }
 
+void ggml_flash_attn_qsa_set_packed(
+        struct ggml_tensor * a,
         struct ggml_tensor * packed_keys,
+        struct ggml_tensor * packed_values) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_QSA);
 
     if (packed_keys == NULL || packed_values == NULL) {
@@ -5895,7 +5925,11 @@ void ggml_hc_mix_set_planar(struct ggml_tensor * a) {
 
     a->src[7] = packed_keys;
     a->src[8] = packed_values;
+}
 
+void ggml_flash_attn_qsa_set_kv_idx(
+        struct ggml_tensor * a,
+        struct ggml_tensor * kv_idx) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_QSA);
     if (kv_idx == NULL) {
         a->src[9] = NULL;
@@ -5906,11 +5940,16 @@ void ggml_hc_mix_set_planar(struct ggml_tensor * a) {
     GGML_ASSERT(kv_idx->ne[0] == idx->ne[0] && kv_idx->ne[1] == idx->ne[1] &&
                 kv_idx->ne[2] == idx->ne[2] && kv_idx->ne[3] == idx->ne[3]);
     a->src[9] = kv_idx;
+}
 
+void ggml_flash_attn_qsa_set_prec(
+        struct ggml_tensor * a,
+        enum ggml_prec       prec) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_QSA);
 
     int32_t prec_i32 = (int32_t) prec;
     ggml_set_op_params_i32(a, 2, prec_i32);
+}
 
 enum ggml_prec ggml_flash_attn_qsa_get_prec(
         const struct ggml_tensor * a) {
@@ -5988,9 +6027,13 @@ struct ggml_tensor * ggml_kv_pool_drop(
     return result;
 }
 
+void ggml_kv_pool_set_page(
+        struct ggml_tensor * a,
+        int                   page_cells) {
     GGML_ASSERT(a->op == GGML_OP_KV_POOL);
     GGML_ASSERT(page_cells > 0);
     ggml_set_op_params_i32(a, 0, page_cells);
+}
 
 // ggml_indexer_top_k
 

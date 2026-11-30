@@ -36,7 +36,11 @@ bool ggml_cuda_ar_allreduce(
 // to ~12 us on the late card).  The reduce kernel validates that the stage
 // actually ran and falls back to in-kernel staging otherwise, so prefill /
 // warmup / graphs-off are never broken.  Not for integration.
+typedef void (*ggml_cuda_ar_stage_fn)(int device, cudaStream_t stream,
                                       const float * data, int64_t count,
+                                      void * user_data);
+
+// Register (or clear, fn==nullptr) the stage hook for `device`.
 void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * user_data);
 
 // Called by the CUDA backend during graph capture.  No-op when no hook is

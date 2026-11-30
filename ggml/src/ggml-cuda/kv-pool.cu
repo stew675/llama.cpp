@@ -202,12 +202,14 @@ static __global__ void kv_pool_map_fill_kernel(
 // byte, at the moment the attention is about to read it.  Mismatches land in ctr[7] (reported by the
 // cache's stats line).  It separates "the pool holds the wrong bytes" from "the reader looks in the wrong
 // place"; never a timing arm.
+static __global__ void kv_pool_verify_kernel(
         const int      * __restrict__ ids,
         const int        n_ids,
         int            * __restrict__ ctr,
         const int      * __restrict__ tbl,
         const int        page_cells,
         const int        n_pages,
+        const int        n_cells) {
         const int    i    = (int) (u / wrow);
         const int c = ids[i];
         if (c < 0 || c >= n_cells) {
@@ -227,6 +229,7 @@ static __global__ void kv_pool_map_fill_kernel(
                         n, is_v ? "V" : "K", c, b, s, o, av, dv, i);
             }
         }
+}
 
 // ours: the drop form (ggml_kv_pool_drop).  The writer rule above re-fills a resident page only when the batch
 // that wrote it also RESOLVES (decode band).  A prefill chunk writes the mirror without a resolve -- e.g. the next
@@ -235,6 +238,8 @@ static __global__ void kv_pool_map_fill_kernel(
 // claim and fill them from the mirror.  The slot's inverse entry may keep naming the block: a later claim of that
 // slot only clears tbl[prev] when it still points at the slot (atomicCAS), so a stale inverse is harmless.
 template <typename T>
+static __global__ void kv_pool_drop_kernel(const T * __restrict__ wids, const int n_wids, int * __restrict__ tbl,
+        const int page_cells, const int n_blocks) {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n_wids) {
         return;
@@ -247,6 +252,7 @@ template <typename T>
     if (b < n_blocks) {
         tbl[b] = -1;
     }
+}
 
 static void ggml_cuda_kv_pool_drop(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * wids = dst->src[0];

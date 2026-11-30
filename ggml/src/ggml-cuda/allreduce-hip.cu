@@ -469,6 +469,7 @@ struct ggml_cuda_ar_host_mapping {
             host = nullptr;
             return rc;
         }
+        rc = hipHostGetDevicePointer(reinterpret_cast<void **>(&dev), host, 0);
         if (rc != hipSuccess) {
             CUDA_CHECK(hipHostFree(host));
             host = nullptr;
@@ -476,11 +477,13 @@ struct ggml_cuda_ar_host_mapping {
         }
         return rc;
 
+    void free() {
         if (host) {
             CUDA_CHECK(hipHostFree(host));
             host = nullptr;
             dev  = nullptr;
         }
+    }
 };
 
 struct ggml_cuda_ar_pipeline {
@@ -621,22 +624,29 @@ static __global__ void ggml_cuda_ar_add_kernel(
 // node.  The table is empty unless a pipeline was initialized in fused mode.
 // ---------------------------------------------------------------------------
 static ggml_cuda_ar_stage_fn  ggml_cuda_ar_stage_hook_fns[GGML_CUDA_MAX_DEVICES];
+static void *                 ggml_cuda_ar_stage_hook_data[GGML_CUDA_MAX_DEVICES];
+
 void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * user_data) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
     ggml_cuda_ar_stage_hook_fns[device]  = fn;
     ggml_cuda_ar_stage_hook_data[device] = user_data;
 }
 
+void ggml_cuda_ar_stage_hook_run(int device, cudaStream_t stream,
+                                 const float * data, int64_t count) {
     ggml_cuda_ar_stage_fn fn = ggml_cuda_ar_stage_hook_fns[device];
     if (fn == nullptr) {
         return;
     }
     fn(device, stream, data, count, ggml_cuda_ar_stage_hook_data[device]);
+}
 
 // Hook callback: launch the stage kernel on the capturing stream.  The
 // launch is recorded as the graph's last node; its args (wire/arrival/control
 // addresses, rank, n) are stable across calls, and the per-call slot/token
 // come from the control buffer at run time.
+static void ggml_cuda_ar_stage_hook_fn(int device, cudaStream_t stream,
+                                       const float * data, int64_t count, void * user_data) {
     auto * p = static_cast<ggml_cuda_ar_pipeline *>(user_data);
     int rank = -1;
     for (int i = 0; i < p->n_devices; ++i) {
@@ -663,6 +673,7 @@ void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * us
         p->n_devices,
         (int) count);
     CUDA_CHECK(hipGetLastError());
+}
 
 static uint64_t ggml_cuda_ar_env_u64(const char * name, uint64_t default_value) {
     const char * value = getenv(name);
@@ -807,9 +818,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         GGML_LOG_WARN("%s: per-call profiling enabled (GGML_CUDA_AR_PROFILE=1); "
                       "this is WIP tuning instrumentation\n", __func__);
             ggml_cuda_set_device(p->devices[i]);
+            if (hipMalloc(reinterpret_cast<void **>(&p->prof_spin[i]),
+                          GGML_CUDA_AR_PROF_MAX * 2 * sizeof(int64_t)) != hipSuccess ||
+                hipMalloc(reinterpret_cast<void **>(&p->prof_start[i]),
+                          GGML_CUDA_AR_PROF_MAX * sizeof(int64_t)) != hipSuccess) {
                 GGML_LOG_ERROR("%s: prof alloc failed for device %d\n", __func__, p->devices[i]);
                 ggml_cuda_ar_pipeline_free(p);
                 return nullptr;
+            }
     }
 
     // Per-device streams and event pools.
@@ -931,17 +947,24 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         return nullptr;
     }
 
+    if (ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P", 0) != 0 && n_devices == 2 && !p->fused) {
         bool ok = true;
             ggml_cuda_set_device(p->devices[i]);
             const hipError_t pe = hipDeviceEnablePeerAccess(ggml_cuda_get_physical_device(p->devices[1 - i]), 0);
             if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) {
                 ok = false;
             }
+            (void) hipGetLastError();
             ok = ok &&
+                 hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_wire[i]), host_wire_total, hipDeviceMallocFinegrained) == hipSuccess &&
+                 hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_arrival[i]), arrival_bytes, hipDeviceMallocFinegrained) == hipSuccess &&
                  hipMemset(p->p2p_arrival[i], 0, arrival_bytes) == hipSuccess;
         p->p2p = ok;
         GGML_LOG_WARN("%s: P2P push all-reduce (GGML_CUDA_AR_P2P=1): %s\n", __func__,
                       ok ? "on (wire + arrival in each device's fine-grained VRAM)" : "unavailable, staying on host staging");
+        (void) hipGetLastError();
+    }
+
     if (p->fused) {
         // Stage control: device-mapped so the stage kernel (baked into graphs)
         // and the reduce kernel share per-call slot/token/type state without
@@ -949,9 +972,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         // (call_count 0 -> slot 0, token 1; F32 input, BF16 wire).
         p->stage_control_host = { 0, 1, 1, 1 };
             ggml_cuda_set_device(p->devices[i]);
+            if (hipMalloc(reinterpret_cast<void **>(&p->stage_control_dev[i]),
+                          sizeof(ggml_cuda_ar_stage_control)) != hipSuccess ||
+                hipMalloc(reinterpret_cast<void **>(&p->stage_scratch[i]),
+                          GGML_CUDA_AR_MAX_BYTES / 2) != hipSuccess) {
                 GGML_LOG_ERROR("%s: alloc for stage state failed\n", __func__);
                 ggml_cuda_ar_pipeline_free(p);
                 return nullptr;
+            }
             if (hipMemcpy(p->stage_control_dev[i], &p->stage_control_host,
                           sizeof(ggml_cuda_ar_stage_control), hipMemcpyHostToDevice) != hipSuccess) {
                 GGML_LOG_ERROR("%s: failed to init stage control\n", __func__);
@@ -972,10 +1000,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
         }
+        if (hipMalloc(reinterpret_cast<void **>(&p->dev_tmp[i]), p->copy_bytes) != hipSuccess) {
             GGML_LOG_ERROR("%s: hipMalloc for copy scratch failed (%zu bytes) on device %d\n",
                            __func__, p->copy_bytes, p->devices[i]);
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
+        }
 
     GGML_LOG_INFO("%s: initialized HIP AllReduce pipeline: %zu GPUs, "
                   "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
@@ -994,6 +1024,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
 }
 
 void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+    if (p != nullptr) {
+        for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+            if (p->p2p_wire[i])    { (void) hipFree(p->p2p_wire[i]);    p->p2p_wire[i] = nullptr; }
+            if (p->p2p_arrival[i]) { (void) hipFree(p->p2p_arrival[i]); p->p2p_arrival[i] = nullptr; }
+        }
+    }
     if (!p) {
         return;
     }
@@ -1434,6 +1470,8 @@ bool ggml_cuda_ar_allreduce(
                 GGML_ASSERT(cuda_ctx->device == p->devices[i]);
                 ggml_cuda_set_device(p->devices[i]);
     ggml_cuda_pool_alloc<nv_bfloat16> bf16_tmp[GGML_CUDA_MAX_DEVICES];
+    void * copy_src_ptr[GGML_CUDA_MAX_DEVICES] = {};
+
     if (use_copy_engine && use_bf16) {
         to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
         for (int i = 0; i < n; ++i) {

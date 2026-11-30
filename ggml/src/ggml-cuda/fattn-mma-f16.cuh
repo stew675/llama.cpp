@@ -374,6 +374,7 @@ static __host__ fattn_mma_config ggml_cuda_fattn_mma_get_config(const int DKQ, c
 
 static constexpr __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config(const int DKQ, const int DV, const int ncols, const int ncols2 = 1,
         const bool band_wide = false) {
+    (void) ncols2;
 #if defined(AMPERE_MMA_AVAILABLE)
     return ggml_cuda_fattn_mma_get_config_ampere(DKQ, DV, ncols);
 #elif defined(TURING_MMA_AVAILABLE)
@@ -750,9 +751,11 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
         // 4: max  4*16= 64 bytes,  32 half
         // 5: max  2*16= 32 bytes,  16 half
         // 6: max  1*16= 16 bytes,   8 half
+        const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
     flash_attn_ext_f16_load_tile_impl<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, true>
+        const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
         flash_attn_ext_f16_load_tile_rows<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
@@ -1743,6 +1746,7 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 #endif // defined(TURING_MMA_AVAILABLE)
 
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, typename T_K, typename T_V>
+    bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup,
     bool band_fetch_ahead = false, bool band_wide = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,

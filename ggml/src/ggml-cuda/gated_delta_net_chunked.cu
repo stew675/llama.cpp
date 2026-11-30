@@ -100,6 +100,7 @@ struct gdn_chunked_scan_smem {
 // kkt_solve: gram once per (chunk, k-head, seq), A per v-head, KQ_gram per k-head.
 // ---------------------------------------------------------------------------------------------
 template <int S_v>
+__global__ static void __launch_bounds__(GDN_CHUNKED_NTHREADS)
 gdn_chunked_kkt_cuda(
         const float * __restrict__ k,
         const float * __restrict__ q,
@@ -289,6 +290,7 @@ gdn_chunked_kkt_cuda(
 // chunk_scan: state slice resident in LDS across the chunk loop; U / v_new / o / S' in one pass.
 // ---------------------------------------------------------------------------------------------
 template <int S_v>
+__global__ static void __launch_bounds__(GDN_CHUNKED_NTHREADS)
 gdn_chunked_scan_cuda(
         const float * __restrict__ q,
         const float * __restrict__ k,

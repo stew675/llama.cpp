@@ -2,6 +2,8 @@
 #include "common.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
+#include "fusion-predicates.cuh"   // ggml_cuda_sigmoid_mul_add_fusable (F2, shared with unary.cu)
+
 #include "mmb.cuh"
 #include "mmf.cuh"
 #include "convert.cuh"
@@ -542,6 +544,8 @@ static __global__ void mul_mat_vec_f_vb(
     // matrix (issue #404) at the first gfx908 compile (2026-12-01).  Expressing the invariant on vblock alone
     // keeps the fast path compiled for every arch (it is genuinely reachable only on RDNA4/wave32) and keeps the
     // wave32 requirement where it is enforced: the launch predicate, which reads the device.
+    static_assert(vblock % 32 == 0, "bad vblock (a 32-multiple: the RDNA4 fast path's virtual-thread count)");
+
     const int lane        = threadIdx.x % warp_size;
     const int channel_dst = blockIdx.y;
     const int sample_dst  = blockIdx.z;
@@ -1560,7 +1564,9 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
     ggml_tensor * sig  = cgraph->nodes[i + 1];
     ggml_tensor * mul  = cgraph->nodes[i + 2];
     ggml_tensor * add  = cgraph->nodes[i + 3];
+    if (sig->op != GGML_OP_UNARY || sig->src[0] != gate || !ggml_cuda_sigmoid_mul_add_fusable(sig, mul, add)) {
         return 0;
+    }
     const ggml_tensor * w = gate->src[0];
     const ggml_tensor * y = gate->src[1];
     const ggml_tensor * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];

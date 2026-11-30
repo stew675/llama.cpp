@@ -211,6 +211,7 @@ __device__ __forceinline__ void gdn_kkt_tile(int ti, int * mt, int * nt) {
 }
 
 template <int HG_RATIO>
+__global__ static void __launch_bounds__(GDN_BF16_KKT_NTHR)
 gdn_bf16_kkt_cuda(
         const float * __restrict__ k,       // [S_v, H_k, T, N] fp32
         const float * __restrict__ g,       // [1, H, T, N] fp32
@@ -410,6 +411,7 @@ struct gdn_bf16_scan_smem {
 #define GDN_BF16_NKB (GDN_BF16_BT * GDN_BF16_KD / (GDN_BF16_NTHR * GDN_BF16_PFW))
 #define GDN_BF16_NVB (GDN_BF16_BT * GDN_BF16_BV / (GDN_BF16_NTHR * GDN_BF16_PFW))
 
+__global__ static void __launch_bounds__(GDN_BF16_NTHR)
 gdn_bf16_scan_cuda(
         const float * __restrict__ q,       // [S_v, H_k, T, N] fp32
         const float * __restrict__ k,       // [S_v, H_k, T, N] fp32

@@ -1,6 +1,7 @@
 #include "gdn-conv.cuh"
 #include "unary.cuh"
 #include "mmvq.cuh"
+#include "ggml-cuda-gdn-arms.cuh"   // ggml_cuda_ssm_prescan_match_at (the pre-scan owns the node we step aside for)
 #include <cstdlib>
 #include <algorithm>
 #include <mutex>
@@ -550,6 +551,7 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
 // which writes the CONCAT inside the in-proj GEMV, is cheaper) and only where the decode-only ssm_prescan fusion would not
 // take the conv.  Uses data pointers: compute time only.  Every compute-time caller (CONCAT, SSM_CONV, the ssm_conv_in
 // stand-down, the snapshot and gather folds) goes through the two matchers above, so they all decide the same way.
+static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m) {
     if (m.T > 1) {
         return true;
     }
@@ -558,6 +560,11 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
         return false;
     }
     gdn_conv_norm_args na;
+    return gdn_conv_norm_match(cgraph, m, na) > 0 && !ggml_cuda_ssm_prescan_match_at(cgraph, m.conv_idx);
+}
+
+// Depthwise causal conv1d fusion entry point (GDN).  Returns the number of graph nodes to skip
+// when fused, 0 otherwise.  A/B / bisect kill switch: GGML_CUDA_DISABLE_CONV_FUSION=1.
 int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const bool disable_conv_fusion = [] { const char * e = getenv("GGML_CUDA_DISABLE_CONV_FUSION"); return e != nullptr && std::atoi(e); }();
     if (disable_conv_fusion) {

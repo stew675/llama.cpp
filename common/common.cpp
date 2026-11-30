@@ -1441,6 +1441,17 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
     common_init_result_ptr res(new common_init_result(params, model_only));
+    // A WINDOWED KV run gets the loader's anon+mlock staging path BY DEFAULT (wip/adaptive-kv-stream-comparison,
+    // PROGRESS.md §S3.9).  The staged transport's win is measured AWAY under a non-mapped --load-mode: `-lm
+    // dio`/`mlock`/`none` read 16.5 t/s where the mapped family reads 24.7 on the x16 box, and 9.4 against 14.3
+    // on the 3-GPU box (the same 0.66 ratio), because the difference is the LOADER's host staging and nothing the
+    // ring controls.  The loader is the only place it can be decided, and it has to be decided here: the request
+    // is known from the parsed params, and the model is loaded below (the fit's `auto` decision comes later and
+    // cannot reach the loader, which is why `auto` counts as a request).
+    //
+    // SCOPED TO A WINDOWED RUN ON PURPOSE.  With no window requested this sets nothing, so a non-windowed run
+    // loads through exactly the path that ships today and the wider host-allocation policy stays where it belongs
+    // (wip/host-memory-unification/).  An explicit LLAMA_LOAD_ANON_MLOCK=0/1 always wins in both directions.
 
     llama_model * model = res->model();
     if (model == NULL) {

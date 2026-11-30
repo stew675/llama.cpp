@@ -1421,14 +1421,45 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
     }
 }
 
+// The WMMA few-row kernel is enabled on RDNA3_5 ONLY.  It was tuned there and is validated there
+// (`MUL_MAT`, a launch census, greedy text identical to the pre-hop build, and up to 2.4x at 3..8 src1
+// columns).  Because it is a width-dependent kernel family inside the decode/verify band, it is a deliberate
+// exception to `GREEDY-PURITY.md` invariant 1 that D112 accepted for the arch it was tuned on
+// (`DIAGNOSTIC.md` section 34).
+//
+// RDNA3_0 and RDNA4 keep the pre-#32224 selection, and TWO facts decide that -- only the first of them was
+// known when this comment claimed the kernel was "WRONG on RDNA4":
+//   1. the delivery's MMVQ owns the low widths, so upstream's RDNA4/RDNA3_0 windows are a LOSS where they
+//      start: 1.07-1.52x SLOWER at n = 3..4, 0.43-0.80x at n = 8 (the one real win), level with MMQ at
+//      n = 9..16 -- measured on gfx1201 and gfx1100 (`benchmarks/2026-12-03-r406-few-row-wmma.md`, r416);
+//   2. the kernel is CORRECT on RDNA4: every case of a real model's shape space (m/k = n_embd, n = 3..16)
+//      passes in `test-backend-ops -o MUL_MAT` with the arm forced on for all four types (2936/2936 on
+//      gfx1201 and on gfx1100), and the 27B UD-Q4_K_XL greedy text is coherent.  The degenerating text the
+//      arm was blamed for was a defect of THIS delivery: `ggml_cuda_should_fuse_mul_mat_vec_q()` and
+//      `ggml_cuda_mul_mat_takes_mmq()` did not model the few-row takeover of a dense `MUL_MAT`, so a
+//      verify-band fusion elided a src1 producer (the GLU / gate / Q8_1 chain) that the few-row kernel reads
+//      from memory instead of computing -- an unwritten tensor, a degenerate run, and every op case still
+//      green (r416, `INVARIANTS.md` r416).  Both predicates consult this path now, so the arm is measurable
+//      without a source edit.
+//
+// GGML_CUDA_MMQ_FEW_WMMA overrides the policy in BOTH directions (a diagnostic, `DIAGNOSTIC.md` section 34):
+// "0" forces it off everywhere, a nonzero value forces it on for the other arches too, and unset (the shipped
+// default) is RDNA3_5 only.
 static bool mmq_few_use_wmma(const int cc) {
-    return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
     if (!GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4(cc)) {
+        return false;
     }
     static const int policy = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_FEW_WMMA");
+        return e == nullptr ? -1 : atoi(e);
     }();
     if (policy == 0) {
+        return false;
     }
+    if (policy > 0) {
+        return true;
+    }
+    return GGML_CUDA_CC_IS_RDNA3_5(cc);
 }
 
 static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {

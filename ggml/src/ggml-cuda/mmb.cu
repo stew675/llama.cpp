@@ -945,6 +945,7 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
 }
 
 template <int BM, int BN, int WTM, int WTN, int WTYPE, bool DBUF = false, bool DBUF2 = false>
+__global__ void __launch_bounds__(MMB_NT, 2)
 mmb_dense_kernel(const uint8_t * __restrict__ W, const uint16_t * __restrict__ Xh, float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32, const int M, const int K, const int T) {
     __shared__ __align__(16) uint16_t As[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
     __shared__ __align__(16) uint16_t Bs[(DBUF2 ? 2 : 1) * BN * MMB_LDS_STRIDE];
@@ -962,6 +963,7 @@ __device__ __forceinline__ float gm_sigmoid(const float x) { return 1.0f / (1.0f
 __device__ __forceinline__ float gm_bf2f(const uint16_t h) { return __uint_as_float(((uint32_t) h) << 16); }
 
 template <int HC>
+__global__ void __launch_bounds__(MMB_NT, 2)
         uint16_t * __restrict__ OutH, const bool store_f32,
     constexpr int CH = 32, BN = 128, BM = HC * CH;
     static_assert(BM <= MMB_NT, "one A row per thread");
@@ -1024,6 +1026,7 @@ template <int HC>
             }
             const float o = scale * s + bias;
 template <int BM, int BN, int WTM, int WTN, int WTYPE, bool DBUF = false, bool DBUF2 = false>
+__global__ void __launch_bounds__(MMB_NT, 2)
         uint16_t * __restrict__ Dh, const bool store_f32,
         const int32_t * __restrict__ ids_src, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ bounds,
     __shared__ __align__(16) uint16_t As[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
@@ -1160,6 +1163,7 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
     }
 
 template <int BM, int BN, int WTM, int WTN, int WTYPE, bool DBUF = false, bool DBUF2 = false>
+__global__ void __launch_bounds__(MMB_NT, 2)
         float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
         const int32_t * __restrict__ ids_src, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ bounds,
     __shared__ __align__(16) uint16_t Ag[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
@@ -1204,6 +1208,7 @@ __device__ __forceinline__ void mmb_split2(float x, uint16_t & hi, uint16_t & lo
 // accumulation and reduction as the F32 weight (the shared-expert gate M=1 and the BF16 hc inject M=4 of a GSQ
 // IQ3_S Flash-Next otherwise pad the 256-row dense tile).
 template<int MMAX, int TT, bool XBF16 = false, bool WBF16 = false>
+__global__ void __launch_bounds__(MMB_NT)
     constexpr int NWARPS = MMB_NT / 32;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int t0 = (blockIdx.x * NWARPS + w) * TT;
@@ -1258,6 +1263,8 @@ template<int MMAX, int TT, bool XBF16 = false, bool WBF16 = false>
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) s += __shfl_down(s, off);
 template <bool WBF16>
+static void mmb_tiny_m_launch(const void * W, const float * Xf, const bool xh, float * Df, const int M, const int K, const int T,
+                              const int tt, cudaStream_t stream) {
     constexpr int NWARPS = MMB_NT / 32;
     const bool wide = M > 4;   // M <= 4 fits TT accumulators with MMAX=4; above that, one token
     const int eff  = wide ? 1 : (tt >= 4 ? 4 : (tt == 2 ? 2 : 1));
@@ -1276,8 +1283,10 @@ template <bool WBF16>
         else     mmb_tiny_m_f32_kernel<4, 1, false, WBF16><<<tg, MMB_NT, 0, stream>>>(W, Xf, Df, M, K, T);
     }
     CUDA_CHECK(cudaGetLastError());
+}
 
 template <int BM, int BN, int WTM, int WTN, bool TWO>
+__global__ void __launch_bounds__(MMB_NT, 2)
     constexpr int BKs = 32, LS = BKs + 8, WAVES_M = BM / WTM, TM = WTM / 16, TN = WTN / 16;
     __shared__ __align__(16) uint16_t Ah[BM * LS], Al[BM * LS], Bh[BN * LS], Bl[BN * LS];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave % WAVES_M, wn = wave / WAVES_M;
@@ -1328,6 +1337,8 @@ template <int BM, int BN, int WTM, int WTN, bool TWO>
 #pragma unroll
         for (int j = 0; j < TN; ++j)
 #pragma unroll
+__global__ void mmb_build_desc2(const int32_t * __restrict__ bounds, uint32_t * __restrict__ desc_big, uint32_t * __restrict__ desc_small,
+        const int E, const int nbig_max, const int nsmall_max, const int BN_BIG, const int BN_SMALL, const int thresh) {
     __shared__ int sb[1024], ss[1024];
     const int e = threadIdx.x;
     for (int i = e; i < nbig_max;   i += blockDim.x) desc_big[i]   = UINT32_MAX;
@@ -1347,6 +1358,7 @@ template <int BM, int BN, int WTM, int WTN, bool TWO>
     const int bb = sb[e] - tb, bs = ss[e] - ts;
     for (int jt = 0; jt < tb; ++jt) { const int idx = bb + jt; if (idx < nbig_max)   desc_big[idx]   = (uint32_t)e | ((uint32_t)jt << 16); }
     for (int jt = 0; jt < ts; ++jt) { const int idx = bs + jt; if (idx < nsmall_max) desc_small[idx] = (uint32_t)e | ((uint32_t)jt << 16); }
+}
 
 static constexpr int MMB_SLOT_COUNT = 5;
 // All state the MMB BF16-activation machinery needs for one backend context: the per-graph activation
@@ -1357,6 +1369,7 @@ static constexpr int MMB_SLOT_COUNT = 5;
 // inside a backend compute, so a single "active context" pointer set by
 // ggml_backend_cuda_graph_optimize / _graph_compute selects the right state without threading ctx
 // through every call site.
+struct mmb_ctx_state {
     std::vector<mmb_cache_entry> cache;
     mmb_cache_entry slots[MMB_SLOT_COUNT] = {};
     std::unordered_set<const ggml_tensor *> bf16_only;
@@ -1370,6 +1383,8 @@ static constexpr int MMB_SLOT_COUNT = 5;
     // current, so re-optimizing the same graph (without an intervening compute, e.g. reserve then
     // alloc) clears as well.
     bool after_compute = true;
+    const void * first_split = nullptr;
+};
 static std::unordered_map<const ggml_backend_cuda_context *, mmb_ctx_state> g_mmb_state;
 static const ggml_backend_cuda_context * g_mmb_active_ctx = nullptr;
 static mmb_ctx_state & mmb_state() {
@@ -1552,6 +1567,9 @@ static const mmb_arch_cfg & mmb_cfg_for_device(int device) {
         const bool changed = cudaGetDevice(&prev) == cudaSuccess && prev != physical_device &&
                              cudaSetDevice(physical_device) == cudaSuccess;
         cfg[device] = mmb_cfg();
+        if (changed) {
+            (void) cudaSetDevice(prev);
+        }
         init[device] = true;
     }
     return cfg[device];
@@ -1677,6 +1695,8 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
         }
     }
     uint16_t * buf = mmb_cache_insert(ctx, src1, n);
+    { static const int lg = [] { const char * e = getenv("LLAMA_MMB_CVT_LOG"); return e ? atoi(e) : 0; }(); static unsigned cnt = 0;
+      if (lg && (int) cnt++ < (lg > 1 ? lg : 200)) fprintf(stderr, "MMB_CVT %s op=%s ne=[%lld,%lld,%lld,%lld] view_src=%s src0=%s(%s) n=%zu data=%p root=%p\n", src1->name, ggml_op_name(src1->op), (long long) src1->ne[0], (long long) src1->ne[1], (long long) src1->ne[2], (long long) src1->ne[3], src1->view_src ? src1->view_src->name : "-", src1->src[0] ? src1->src[0]->name : "-", src1->src[0] ? ggml_op_name(src1->src[0]->op) : "-", n, src1->data, (const void *) root); }
     mmb_cvt_f32_bf16<<<(unsigned)((n / 8 + 255) / 256), 256, 0, stream>>>((const float *) src1->data, buf, n);
     return buf;
 
@@ -1721,6 +1741,8 @@ __global__ void mmb_dq_iq4nl_bf16_kernel(const uint8_t * __restrict__ W, uint16_
         o[2*w] = mmb_pack2(l0, l1); o[2*w + 1] = mmb_pack2(l2, l3); o[8 + 2*w] = mmb_pack2(h0, h1); o[8 + 2*w + 1] = mmb_pack2(h2, h3);
     }
 }
+static std::unordered_map<const void *, uint16_t *> g_mmb_shadow;
+static std::map<std::pair<const void *, const void *>, uint16_t *> g_mmb_shadow_pair;   // concat(w0, w1) along rows -> BF16 copy
 int mmb_shadow_mode() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_SHADOW"); return e ? atoi(e) : mmb_cfg_for_device(d).shadow_mode; }); }
 bool   mmb_shadow()    { return mmb_shadow_mode() != 0; }
 bool   mmb_shadow_q6k(){ return mmb_shadow_mode() >= 1; }
@@ -1983,6 +2005,8 @@ static bool mmb_dense_type_ok(const ggml_type t) {
 // the per-arch tile (S10) can be selected without duplicating the type chain.
 // The `default` arm is WTYPE 2 (a BF16 weight, or the BF16 *shadow* copy of an IQ4_NL/Q6_K weight).
 template <int BM, int BN, int WTM, int WTN>
+static void mmb_dense_launch_t(const ggml_type t, dim3 grid, cudaStream_t stream, const uint8_t * W,
+        const uint16_t * xhp, float * D, uint16_t * Dh, const bool store_f32, const int M, const int K, const int T) {
     switch ((int) t) {
         case GGML_TYPE_IQ4_NL:  mmb_dense_kernel<BM,BN,WTM,WTN, 0><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
         case GGML_TYPE_Q8_0:    mmb_dense_kernel<BM,BN,WTM,WTN, 1><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
@@ -2005,6 +2029,7 @@ template <int BM, int BN, int WTM, int WTN>
         case GGML_TYPE_IQ2_XXS: mmb_dense_kernel<BM,BN,WTM,WTN,18><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
         default:                mmb_dense_kernel<BM,BN,WTM,WTN, 2><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
     }
+}
 // IQ3_XXS: its *routed* path is a win but its fused GLU / dense arm is a net loss on the UD-Q3_K_M
 // workload (see the mmb_iq3xxs_glu note above), so those two callers additionally require the env.
 static bool mmb_wtype_ok_glu(const ggml_type t) { return mmb_wtype_ok(t) && (t != GGML_TYPE_IQ3_XXS || mmb_iq3xxs_glu()); }
@@ -2114,6 +2139,8 @@ void ggml_cuda_mmb_release_all() {
     // the shadow weights are raw cudaMalloc, keyed by data pointer and held for the life of the
     // process. A model has finitely many weights so this never mattered, but a long-lived process
     // that sees many distinct tensors (test-backend-ops) keeps every one of them.
+    for (auto & e : g_mmb_shadow)      { if (e.second) { (void) cudaFree(e.second); } }
+    for (auto & e : g_mmb_shadow_pair) { if (e.second) { (void) cudaFree(e.second); } }
     g_mmb_shadow.clear();
     g_mmb_shadow_pair.clear();
     g_mmb_shadow_bytes = 0;
@@ -2407,7 +2434,9 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
     CUDA_CHECK(cudaGetLastError());
     return true;
 
+static void mmb_routed_kernel_dispatch(const ggml_tensor * w, dim3 gbig, dim3 gsmall, cudaStream_t stream,
         const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
+        const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int) {
     if (w->type == GGML_TYPE_Q4_K) {
         mmb_routed_kernel<128, 128, 32, 64, 3><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
         mmb_routed_kernel<128,  32, 32, 16, 3><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
@@ -2463,6 +2492,7 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
         mmb_routed_kernel<128, 128, 32, 64, 0><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
         mmb_routed_kernel<128,  32, 32, 16, 0><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
     }
+}
 
 void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
@@ -2514,7 +2544,9 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
     return ggml_cuda_mmb_supported_mmid(gw, src1, ids, glu->src[0]) && ggml_cuda_mmb_supported_mmid(uw, src1, ids, glu->src[1]);
 }
 
+static void mmb_routed_glu_kernel_dispatch(const ggml_tensor * gw, dim3 gbig, dim3 gsmall, cudaStream_t stream,
         const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
+        const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int) {
     if (gw->type == GGML_TYPE_Q4_K) {
         mmb_routed_glu_kernel<64, 128, 32, 32, 3><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
         mmb_routed_glu_kernel<64,  32, 16, 16, 3><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
@@ -2570,6 +2602,7 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
         mmb_routed_glu_kernel<64, 128, 32, 32, 0><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
         mmb_routed_glu_kernel<64,  32, 16, 16, 0><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
     }
+}
 
 void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu) {
     cudaStream_t stream = ctx.stream();
@@ -2611,6 +2644,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
         if (!mmb_shadow_q6k() || g_mmb_shadow.count(w->data) > 0) return;
         if (g_mmb_shadow_bytes + bytes > mmb_shadow_cap()) { fprintf(stderr, "MMB_SHADOW cap reached; %s stays Q6_K\n", w->name); return; }
         uint16_t * buf = nullptr;
+        if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { fprintf(stderr, "MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
         mmb_dq_q6k_bf16_kernel<<<(unsigned) ((n / 256 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->data, buf, n / 256);
         CUDA_CHECK(cudaGetLastError());
         g_mmb_shadow[w->data] = buf; g_mmb_shadow_bytes += bytes;
@@ -2623,6 +2657,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
     if (concat ? g_mmb_shadow_pair.count({w->src[0]->data, w->src[1]->data}) > 0 : g_mmb_shadow.count(w->data) > 0) return;
     if (g_mmb_shadow_bytes + bytes > mmb_shadow_cap()) { static bool warned = false; if (!warned) { fprintf(stderr, "MMB_SHADOW cap reached at %.1f MB; further weights stay IQ4_NL\n", g_mmb_shadow_bytes / 1048576.0); warned = true; } return; }
     uint16_t * buf = nullptr;
+    if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { fprintf(stderr, "MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
     if (concat) {
         mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n0 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[0]->data, buf, n0 / 32);
         mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n1 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[1]->data, buf + n0, n1 / 32);

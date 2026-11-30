@@ -2,6 +2,12 @@
 
 #include <stdint.h>
 
+static constexpr int concat_transposed_tile_y(int cc) {
+    return GGML_CUDA_CC_IS_RDNA3_5(cc) ? 16 : 8;
+}
+
+static_assert(concat_transposed_tile_y(GGML_CUDA_CC_RDNA3_5) == 16);
+static_assert(concat_transposed_tile_y(GGML_CUDA_CC_RDNA3) == 8);
 
 // contiguous kernels
 template <typename T, int dim>
@@ -100,6 +106,58 @@ static void concat_cont_cuda(const ggml_tensor * src0, const ggml_tensor * src1,
     }
     concat_cont<T, 2><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
                                                                  stride_x, stride_y, stride_dst);
+}
+
+// The routed-expert concat is a pure streaming transpose (each element read once, written once), so
+// its global LOADS use non-temporal hints to stop it thrashing the L2/MALL the surrounding GEMM
+// weight streams need.  LOADS ONLY: the dst stays cached for its immediate consumer, and a
+// non-temporal store here measured +41 ms (session 13/14, gfx1151, pp8192).
+template <typename T>
+static __global__ void concat_transposed_src1_dim0(
+        const char * src0, const char * src1, char * dst,
+        int64_t ne00, int64_t ne10, int64_t ne11,
+        uint64_t nb00, uint64_t nb01, uint64_t nb02,
+        uint64_t nb10, uint64_t nb11, uint64_t nb12,
+        uint64_t nb0, uint64_t nb1, uint64_t nb2) {
+    constexpr int tile = 32;
+    __shared__ T values[tile][tile + 1];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t channel0 = blockIdx.x * tile;
+    const int64_t token0 = blockIdx.y * tile;
+    const int64_t i2 = blockIdx.z;
+
+    ggml_cuda_pdl_sync();
+
+    for (int j = 0; j < tile; j += blockDim.y) {
+        const int64_t token = token0 + ty + j;
+        const int64_t channel = channel0 + tx;
+        if (token < ne10 && channel < ne11) {
+            values[ty + j][tx] = GGML_CUDA_NT_LOAD(reinterpret_cast<const T *>(src1 + i2 * nb12 + channel * nb11 + token * nb10));
+        }
+    }
+    __syncthreads();
+
+    for (int j = 0; j < tile; j += blockDim.y) {
+        const int64_t token = token0 + tx;
+        const int64_t channel = channel0 + ty + j;
+        if (token < ne10 && channel < ne11) {
+            *reinterpret_cast<T *>(dst + i2 * nb2 + channel * nb1 + (ne00 + token) * nb0) = values[tx][ty + j];
+        }
+    }
+
+    if (blockIdx.y == 0) {
+        for (int j = 0; j < tile; j += blockDim.y) {
+            const int64_t channel = channel0 + ty + j;
+            if (channel < ne11) {
+                for (int64_t state = tx; state < ne00; state += tile) {
+                    *reinterpret_cast<T *>(dst + i2 * nb2 + channel * nb1 + state * nb0) =
+                        GGML_CUDA_NT_LOAD(reinterpret_cast<const T *>(src0 + i2 * nb02 + channel * nb01 + state * nb00));
+                }
+            }
+        }
+    }
 }
 
 template <typename T, int dim>
@@ -233,13 +291,18 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
           uint64_t   nb0,
           uint64_t   nb1,
           uint64_t   nb2,
-          uint64_t   nb3) {
-    const int64_t i1 = blockIdx.x;
+          uint64_t   nb3,
+               int   nsplit) {
+    // gridDim.x == ne1*nsplit: nsplit blocks share a row (few rows: the verify-width conv tail), each taking every
+    // nsplit-th 256-element slice of it
+    const int64_t i1 = blockIdx.x / nsplit;
+    const int64_t i0_start = (int64_t) (blockIdx.x % nsplit)*blockDim.x + threadIdx.x;
+    const int64_t i0_step  = (int64_t) nsplit*blockDim.x;
 
     // gridDim.y and gridDim.z are capped at 65535, loop over the rest of ne2 and ne3
     for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
         for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
-            for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
+            for (int64_t i0 = i0_start; i0 < ne0; i0 += i0_step) {
                 concat_non_cont_copy_elem<T, dim>(
                     src0, src1, dst,
                     ne00, ne01, ne02, ne03,
@@ -254,6 +317,29 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
+    // The tiled transpose is bounds-checked per token, so the speculative verify band (2..8 tokens of the
+    // GDN conv input) takes it too: ~320 blocks instead of one mostly idle block per channel in
+    // concat_non_cont (13 -> ~3 us per layer).  A pure copy, so bit-identical.  GGML_CUDA_CONCAT_VERIFY=0: off.
+    static const bool concat_verify = [] { const char * e = getenv("GGML_CUDA_CONCAT_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+    const int64_t min_tokens = concat_verify ? 2 : 32;
+    if (dim == 0 && src1->ne[0] >= min_tokens && src0->ne[3] == 1 && src1->ne[3] == 1 && dst->ne[3] == 1 &&
+            src0->nb[0] == sizeof(T) && src0->nb[1] == src0->ne[0] * sizeof(T) &&
+            src1->nb[1] == sizeof(T) && src1->nb[0] == src1->ne[1] * sizeof(T) &&
+            dst->nb[0] == sizeof(T) && dst->nb[1] == dst->ne[0] * sizeof(T) &&
+            src0->ne[1] == src1->ne[1] && src0->ne[2] == src1->ne[2]) {
+        constexpr int tile = 32;
+        const int tile_y = concat_transposed_tile_y(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+        const dim3 block_dims(tile, tile_y, 1);
+        const dim3 block_nums((src1->ne[1] + tile - 1) / tile, (src1->ne[0] + tile - 1) / tile, src1->ne[2]);
+        concat_transposed_src1_dim0<T><<<block_nums, block_dims, 0, stream>>>(
+            (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+            src0->ne[0], src1->ne[0], src1->ne[1],
+            src0->nb[0], src0->nb[1], src0->nb[2],
+            src1->nb[0], src1->nb[1], src1->nb[2],
+            dst->nb[0], dst->nb[1], dst->nb[2]);
+        return;
+    }
+
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
         concat_cont_cuda<T>(src0, src1, dst, dim, stream);
     } else if (dim == 3 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
@@ -269,6 +355,13 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
         const bool use_flat = dst->ne[0] <= CUDA_CONCAT_BLOCK_SIZE / 2
             && total_elems > 0
             && total_elems <= INT32_MAX;
+        // fewer than 256 rows leave most CUs idle with one block per row (a [channels, 6] conv tail at the verify
+        // width: 6 blocks, ~7 us): split each row over up to 256 / rows blocks.  A copy, so bit-identical.
+        // GGML_CUDA_CONCAT_SPLIT=0: one block per row.
+        static const bool split = [] { const char * e = getenv("GGML_CUDA_CONCAT_SPLIT"); return e == nullptr || atoi(e) != 0; }();
+        const int64_t rows = dst->ne[1]*std::min<int64_t>(dst->ne[2], 65535)*std::min<int64_t>(dst->ne[3], 65535);
+        const int nsplit = split && rows > 0 && rows < 256 && !use_flat ?
+            (int) std::max<int64_t>(1, std::min<int64_t>((dst->ne[0] + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 256 / rows)) : 1;
 
         auto launch_kernel = [&](auto dim) {
             if (use_flat) {
@@ -285,7 +378,7 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                     (uint32_t) total_elems, ne0_fd, ne1_fd, ne2_fd,
                     dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
             } else {
-                dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
+                dim3 grid_dim(dst->ne[1]*nsplit, std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
                 concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
                     (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
                     src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
@@ -293,7 +386,7 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                     src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
                     src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
                     dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
-                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3], nsplit);
             }
         };
         switch (dim) {

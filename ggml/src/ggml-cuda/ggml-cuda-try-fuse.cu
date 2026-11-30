@@ -16,7 +16,10 @@ static bool ggml_cuda_should_fuse_mul_q8_1(const ggml_tensor * mul,
 
     if (mrope) {
         int sections[4];
+        const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+        if ((sections[0] <= 0 && sections[1] <= 0 && sections[2] <= 0) || sect_dims <= 0) {
             return false;
+        }
     }
 
             return false;
@@ -24,6 +27,8 @@ void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_
 }
 bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx) {
 }
+        const bool          is_clamp = denom->op == GGML_OP_CLAMP;
+        const bool          is_bias  = denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
             return true;
     const ggml_tensor * wf   = nd[4]->src[0];
     const ggml_tensor * wg   = nd[8]->src[0];

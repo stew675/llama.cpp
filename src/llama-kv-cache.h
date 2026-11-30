@@ -160,6 +160,15 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
+    bool has_kv_pool() const;
+    bool kv_pool_serves(uint32_t n_rows) const;
+    // the compact pool's K/V views (same 4-D layout as get_k/get_v, over the pool's cells)
+    ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_pool(ggml_context * ctx, int32_t il) const;
+    // the page-table resolve for one layer's selection: dst = the selected cells' POOL positions
+    ggml_tensor * build_kv_pool_resolve(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * wids, int32_t il) const;
+    // ours: unmap the pool pages of the cells a non-resolving batch wrote (see llama_kv_cache_context)
+    ggml_tensor * build_kv_pool_drop(ggml_context * ctx, ggml_tensor * wids, int32_t il) const;
 
     bool get_has_shift() const;
 
@@ -447,6 +456,19 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    bool has_kv_pool() const;
+    // the K/V views of the compact pool (same 4-D layout as get_k/get_v, n_kv = the pool's cells)
+    ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_pool(ggml_context * ctx, int32_t il) const;
+    // emit the page-table resolve for this layer's selection: dst = the selected cells' POOL positions.
+    // `ids` is the selection (cell ids, the shape indexer_top_k returns), `wids` the cells this batch just
+    // WROTE (the pages holding them are re-filled from the mirror), or nullptr.
+    ggml_tensor * build_kv_pool_resolve(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * wids, int32_t il) const;
+    bool kv_pool_serves(uint32_t n_rows) const;
+    // ours: unmap the pool pages of the cells `wids` (a batch that did not resolve through the pool) wrote; nullptr
+    // when there is nothing to do (no pool, LLAMA_KV_POOL_DROP=0)
+    ggml_tensor * build_kv_pool_drop(ggml_context * ctx, ggml_tensor * wids, int32_t il) const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -484,6 +506,8 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+
+    // V3 derived kq mask - see llama_kv_cache::kq_mask_derivable
     bool kq_mask_derivable(const llama_ubatch & ubatch) const;
 
     // see llama_kv_cache::get_prev_tokens()

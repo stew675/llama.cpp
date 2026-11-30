@@ -601,6 +601,10 @@ extern "C" {
     // enable/floor decision once the target context is created and before an auxiliary (MTP draft)
     // context exists, so a "disabled" cache cannot leave the draft sized for it.  No-op when no
     // host-resident expert weights are present or the backend has no cache.
+
+    // r143: the inverse of the preflight -- the model that registered host-resident expert tables is going
+    // away, so drop those tables before its host masters are freed.  Without it the cache's deferred arena
+    // sizing reads a freed master (a host memcpy SIGSEGV); called by `llama_model_free`.
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 
     LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);

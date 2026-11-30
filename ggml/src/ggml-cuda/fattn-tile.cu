@@ -65,6 +65,7 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
 // The delivery's r383 form switched on ggml_cuda_fattn_tile_type(K, V, cc) at run time and called the
 // ONE instantiation that type named; the typed form instantiates per (type_K, type_V) pair instead, so
 // the same host-side choice now selects a template argument.  That is why the launcher's need_f16_K /
+// need_f16_V and the allocator's scratch sizing can keep asking ggml_cuda_fattn_tile_type: it is still
 // the one function that says which type BOTH operands are converted to, so the instance it names is
 // always a DIAGONAL pair <type, type>.  (The instance set carries the whole 9x9 product -- the generator
 //

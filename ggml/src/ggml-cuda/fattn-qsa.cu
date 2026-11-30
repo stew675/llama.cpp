@@ -249,6 +249,8 @@ static __global__ void flash_attn_qsa(
                         const int cell = i / (D/32);
                         const int blk  = i % (D/32);
                         const int cell_g = qsa_kv_pos(tile0 + cell);
+                        const void * Kb = K + (int64_t) cell_g*nb11;
+                        const void * Vb = V + (int64_t) cell_g*nb21;
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
                             const int64_t e = blk*32 + 4*j; // element index within the row

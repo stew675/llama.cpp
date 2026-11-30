@@ -1710,6 +1710,8 @@ struct mmq_routed_src {
     int             last;        // n_experts - 1
 };
 
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q_routed_compact(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, const uint32_t * __restrict__ descriptors,
@@ -2078,6 +2080,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
     template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
 
 #define DECL_MMQ_CASE_GATE(type)                                                   \
+    template void mul_mat_q_case<type, GGML_PREC_Q8, false, true>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
 
 extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
@@ -2093,6 +2096,10 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q4_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q5_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q6_K);
 // -----------------------------------------
+// Fused gate+up+GLU MMQ: the explicit instantiations live in the per-type
+// template-instances/mmq-instance-*.cu files (see MMQ_GATE_TYPES in generate_cu_files.py).
+// Without these declarations mmq.cu implicitly instantiates all of them itself, which is
+// both redundant with the instance files and a large single-TU build cost.
 extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q3_K);
 extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q4_K);
 extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q5_K);

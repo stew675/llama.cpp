@@ -47,6 +47,16 @@ static ggml_tensor * build_attn_inp_kq_mask(
     ggml_set_input(res);
     ggml_set_name(res, "attn_inp_kq_mask");
 
+    // any of the three tensors can be left unallocated when the flash attention node that would read
+    // them is not part of the graph (an input the graph never consumes is never allocated) - the
+    // same guard the packed mask fill uses
+    // params.mctx is the *memory* context of the graph, which for many models wraps the attention
+    // cache (llama_memory_hybrid_context) instead of being the kv cache context this input was built
+    // from, so it must not be reinterpreted blindly.  A hybrid context's attention cache is the one
+    // build_inp_mem_hybrid() built this input from: without looking through it, every single-sequence
+    // batch of more than 8 tokens on a hybrid model (a long n-gram draft's verification, 9-16 rows)
+    // rebuilt its graph.  Any other wrapper (iSWA: base or SWA cache) still rejects the reuse.
+    // LLAMA_KQ_MASK_DERIVED_REUSE=0 rejects it for hybrid models too.
 
     return res;
 }
@@ -3252,6 +3262,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
+        const auto it = bias == nullptr ? kq_derived.find(kq_mask) : kq_derived.end();
         if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);

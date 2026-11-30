@@ -46,6 +46,7 @@ static __device__ __forceinline__ qsa3_frag_t qsa3_frag_row(const uint16_t * row
     const uint16_t * p = row + 4 * hi;
     return __builtin_bit_cast(qsa3_frag_t, (uint2[2]){*reinterpret_cast<const uint2 *>(p), *reinterpret_cast<const uint2 *>(p + 8)});
 #else
+    (void) hi;
     return __builtin_bit_cast(qsa3_frag_t, (uint4[2]){*reinterpret_cast<const uint4 *>(row), *reinterpret_cast<const uint4 *>(row + 8)});
 #endif
 }
@@ -775,6 +776,7 @@ struct qsa3_scratch {
     bool   slab   = false;
 
         if (n > 0 && ggml_cuda_slab_active(device)) {
+            void * p = ggml_cuda_slab_wide_aux_alloc(device, n * sizeof(T), &gen);
             if (p != nullptr) {
                 ptr  = (T *) p;
                 slab = true;

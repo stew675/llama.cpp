@@ -797,6 +797,7 @@ struct ggml_backend_meta_simple_tensor_container {
 
     // a rebuild: drop every tensor registered in this container and release the contexts grown past the first
     // one, so one large generation does not pin its peak for the rest of the run
+    void reset() {
             for (ggml_context_ptr & ctx : ctxs[j]) {
                 if (ctx != nullptr) {
                     ggml_reset(ctx.get());
@@ -806,6 +807,7 @@ struct ggml_backend_meta_simple_tensor_container {
                 ctxs[j].resize(1);
             }
             used[j] = 0;
+    }
 };
 
 // The external views of a buffer live in a rotating pair of containers that assumes ONE live graph: a rebuild
@@ -1686,6 +1688,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
                 continue;
             }
+            const bool sentinel = src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE && !names_device(src_ss[i]);
                 continue;
             }
             if (src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
@@ -3231,7 +3234,11 @@ struct ggml_backend_meta_context {
     // segmented upload may still be in flight on a model/weights buffer"; the synchronous arm drains it
     // first, which also restores the intended ordering (guard first, real bytes after).
     bool                        seg_upload_async_pending = false;
+    struct stage_chunk {
         ggml_backend_t backend = nullptr; // the simple backend that owns the slot
+        void *         slot    = nullptr; // that backend's ring slot for this upload
+        void *         orig    = nullptr; // the simple tensor's data, restored after the launch
+    };
     struct stage_entry {
         ggml_tensor * tensor = nullptr;   // the split input (a tensor of this backend)
         int            slot   = 0;
@@ -3709,6 +3716,7 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * 
         }
         // The ring slot request comes from the shared split-size rule, so the slab hole (sized from the
         // same rule, `llama_model::max_host_expert_slice_bytes`) always holds it.
+        void * slot_ptr = simple_backend->iface.stage_buffer(simple_backend, slot, copy_bytes);
         if (slot_ptr == nullptr) {
             return false;
         }
@@ -3782,7 +3790,9 @@ static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
 // allocator) never runs for graphs owned by this backend. Walk the graph for
 // the same structural patterns here so the gallocr keeps the sources alive
 // until the fused kernel's destination is written.
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend,
                                              struct ggml_cgraph * cgraph,
+                                             struct ggml_backend_graph_optimize_params * params) {
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
     backend_ctx->opt_has_eval_callback = params != nullptr && params->has_eval_callback;
 
@@ -3826,6 +3836,7 @@ static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
         }
         i += match.node_count - 1;
     }
+}
 
 // RAII: once a split's child graphs have been launched their kernels hold the staged slot pointers,
 // so the simple tensors can be pointed back at their real data and the slots freed -- on every exit
@@ -4308,6 +4319,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         // consumer reading through its BF16 activation cache are always on the same device.
         {
             struct ggml_backend_graph_optimize_params mark_params = {
+                /* .add_alloc_dep     = */ [](void *, ggml_tensor *, ggml_tensor *) {},
+                // No scratch reservation in the MARKING pass: allocation has already happened, so a marks-only
+                // child must not add deps (see ggml-backend-impl.h).  NULL rather than a stub, so a child that
+                // asks anyway fails its own NULL check instead of silently reserving memory.  (The
+                // alloc-deps pass forwards the scheduler's real params, `add_scratch` included.)
                 /* .add_scratch       = */ nullptr,
                 /* .user_data         = */ nullptr,
                 /* .has_eval_callback = */ backend_ctx->opt_has_eval_callback,
@@ -5003,6 +5019,8 @@ static bool ggml_backend_meta_moe_cache_pool_backed(ggml_backend_t backend, cons
 // wip/flash-next-prefill: the transport selector's input, summed over the children.  A tensor split
 // keeps each device's shard in that device's own arena, so the per-device sums are the aggregate coverage --
 // and the exposure the selector computes from them is the bytes the whole split would pull over N links.
+static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_t * covered, int64_t * host,
+                                                  int64_t * gather_read) {
     GGML_ASSERT(ggml_backend_is_meta(backend));
     if (covered != nullptr) { *covered = 0; }
     if (host != nullptr)    { *host    = 0; }
@@ -5016,6 +5034,7 @@ static bool ggml_backend_meta_moe_cache_pool_backed(ggml_backend_t backend, cons
     if (covered != nullptr) { *covered = cov; }
     if (host != nullptr)    { *host    = all; }
     if (gather_read != nullptr) { *gather_read = rd; }
+}
 
         const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids,
     GGML_UNUSED(slice_off);

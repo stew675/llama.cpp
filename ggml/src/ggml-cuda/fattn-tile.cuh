@@ -1554,6 +1554,11 @@ static __global__ void flash_attn_tile(
 template <bool use_logit_softcap>
 void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+extern template void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<false>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<true >(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// Default ON (the delivery's default-on policy): `GGML_HIP_FA_TILE_GQA6_FOLD=0` is the kill switch, read
+// once per process.  DIAGNOSTIC.md §8 is the catalogue entry.
 static inline bool ggml_cuda_fattn_tile_gqa6_fold_enabled() {
     static const bool enabled = [] {
         const char * env = getenv("GGML_HIP_FA_TILE_GQA6_FOLD");
@@ -1562,10 +1567,13 @@ static inline bool ggml_cuda_fattn_tile_gqa6_fold_enabled() {
     return enabled;
 }
 
+static inline void ggml_cuda_fattn_tile_gqa6_fold_census(const int cc, const int n_q) {
     static const bool logged = [cc, n_q] {
         GGML_LOG_INFO("%s: padded GQA-6 tile fold ON (cc 0x%x, n_q %d, ncols1 1 / ncols2 8)\n", __func__, cc, n_q);
         return true;
     }();
+    (void) logged;
+}
 
 template <int DKQ, int DV, int ncols2, bool use_logit_softcap, ggml_type type_K, ggml_type type_V, bool bias_indexed, bool use_kv_rows>
 static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1574,6 +1582,20 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     const ggml_tensor * V = dst->src[2];
 
     // Per operand: a K (or V) whose type is not the instance's own is converted to it by the launcher.
+    const bool need_f16_K = K->type != type_K;
+    const bool need_f16_V = V->type != type_V;
+
+    // The instance's own native read type, per operand.  FATTN_KV_NATIVE_NONE = the launcher stages.
+    // Passing it to launch_fattn is what keeps the launcher from skipping the staging of a q8_0/q4_0
+    // operand this F16 instantiation would then read as F16 (mixed K/V pairs, test-backend-ops
+    // FLASH_ATTN_EXT).  bf16 is read natively via the kernel's own T_K/T_V (its `kv_q8` type is NONE),
+    // but the launcher must still be told not to stage it.
+    //
+    // Both halves of the pair are counted only when they agree, because launch_fattn takes ONE
+    // kv_native_kernel override for the whole launch: a diagonal instance (the only pair the host
+    // dispatch selects) passes its own code, and a mixed instance -- reachable only at
+    // GGML_CUDA_FA_QUANTS=all, and never selected by ggml_cuda_fattn_tile_type -- passes NONE so the
+    // launcher keeps the classic F16 conversion for both operands.
     constexpr int kv_native_cap_K =
         type_K == GGML_TYPE_BF16 ? FATTN_KV_NATIVE_BF16 : ggml_cuda_fattn_native_type_from_kernel<type_K>();
     constexpr int kv_native_cap_V =
@@ -1759,6 +1781,7 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
         if (K->type == GGML_TYPE_Q8_0 && dst->src[2]->type == GGML_TYPE_Q8_0 &&
                 GGML_CUDA_CC_IS_RDNA3_0(device_cc) && ggml_cuda_fattn_tile_gqa6_fold_enabled() && use_gqa_opt &&
                 Q->ne[1] <= 8 && gqa_ratio == 6) {
+            ggml_cuda_fattn_tile_gqa6_fold_census(device_cc, Q->ne[1]);
             ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<use_logit_softcap>(ctx, dst);
             return;
         }

@@ -2136,11 +2136,13 @@ static __global__ void flash_attn_q_to_half2(
 // T_K_stride / T_V_stride are upstream 94a1e4b72's: the strides are passed divided by the element size
 // of the type the kernel reads, so a typed instance carries its own scale.  force_split (the delivery's)
 // is last, defaulted, and pinned only by the padded GQA-6 tile fold.
+template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride, bool force_split = false>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
     const int kv_native_cap_K = FATTN_KV_NATIVE_PER_OPERAND, const int kv_native_cap_V = FATTN_KV_NATIVE_PER_OPERAND,
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
     const bool q_h2 = false,
     // wip/fa-stage-chunking (TODO #114): the driven kernel supports the per-row PARTIAL contract, so
     // GGML_CUDA_FA_STAGE_CHUNK may launch this op one KV chunk at a time.  Only the MMA prefill kernel
@@ -2688,6 +2690,7 @@ void launch_fattn(
     // registers and LDS against the WGP instead.
     if (GGML_CUDA_CC_IS_RDNA2(cc) && warp_size == 32) {
         hipFuncAttributes attr;
+        CUDA_CHECK(hipFuncGetAttributes(&attr, (const void *) fattn_kernel));
         const int nthreads        = block_dim.x * block_dim.y * block_dim.z;
         const int waves_per_block = (nthreads + warp_size - 1) / warp_size;
         const int vgprs           = std::max(8, (attr.numRegs + 7) / 8 * 8);
@@ -3162,6 +3165,8 @@ void launch_fattn(
             const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
             const size_t  q8_1_size   = rs->ne[3]*rs->ne[2] * rs->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
             bool cached = false;
+            void * y = ctx.q8_1_cache_get(had, ctx.curr_stream_no, q8_1_size, ne10, rs->ne[1], rs->ne[2], rs->ne[3],
+                                          rs->nb[1]/ts, rs->nb[2]/ts, rs->nb[3]/ts, cached);
             if (!cached) {
                 q8      = (block_q8_1 *) y;
                 had_dst = (float *) had->data;
@@ -3172,6 +3177,8 @@ void launch_fattn(
                 q8_ne10 % MATRIX_ROW_PADDING == 0) {
             const int64_t q8_rows = KQV->ne[2]*KQV->ne[3];
             bool found = false;
+            void * p = ctx.q8_1_cache_get(KQV, ctx.curr_stream_no, q8_rows*q8_ne10/QK8_1*sizeof(block_q8_1),
+                                          q8_ne10, KQV->ne[2], KQV->ne[3], 1, q8_ne10, q8_ne10*KQV->ne[2], q8_rows*q8_ne10, found);
             q8 = found ? nullptr : (block_q8_1 *) p;
         }
 

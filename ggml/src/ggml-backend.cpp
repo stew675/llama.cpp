@@ -1591,6 +1591,7 @@ struct ggml_backend_sched {
     // 0..pipe_n_buf-1, with one done/free event pair each; the count comes from `sched_pipe_choose_bufs` and is
     // fixed for the process.
     bool    pipe_on;
+    void *  pipe_base[GGML_SCHED_PIPE_MAX_BUFS];   // the buffers (backend stage slots 0..n-1)
     int     pipe_backend[GGML_SCHED_PIPE_MAX_BUFS];// which backend owns each buffer (device-local!)
     int     pipe_n_ent[GGML_SCHED_PIPE_MAX_BUFS];  // entries laid out in each buffer
     int     pipe_cur;                              // buffer being consumed by the current split
@@ -3061,13 +3062,12 @@ static bool sched_pipe_issue(ggml_backend_sched_t sched, struct ggml_backend_sch
         }
         sched->pipe_size = need;
     }
-    // The previous consumer of this buffer must have finished reading it.  The free event lives in the array of the
-    // backend that OWNED the buffer at that time, which on a layer split is not necessarily this filler's backend
-    // (each backend keeps its own stage slots, and the record below still names the old owner at the moment it is
-    // recorded).
-    const int prev_owner = (sched->pipe_held && sched->pipe_base[buf] != nullptr) ? sched->pipe_backend[buf]
-                                                                                 : split->backend_id;
-    backend->iface.stage_wait(backend, sched_stage_ev(sched, prev_owner, buf, false));
+    // The previous consumer of THIS backend's slot must have finished reading it.  Each backend has its own slot
+    // memory, and every split records its own backend's free event for the slot it was assigned (see the record after
+    // the compute), so this backend's event covers its last reader -- also when the other device's fill was refused
+    // and the chain through the other device's events is broken (a serial-path consumer never waits on a copy stream).
+    backend->iface.stage_wait(backend, sched_stage_ev(sched, split->backend_id, buf, false));
+    void * base = backend->iface.stage_buffer(backend, buf, sched->pipe_size);
     if (base == NULL) {
         if (getenv("GGML_SCHED_STAGE_SELECT_DEBUG") != nullptr) {
             static int warned = 0;

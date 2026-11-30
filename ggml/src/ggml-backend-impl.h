@@ -221,6 +221,7 @@ extern "C" {
         // wait for an event on on a different stream
         void (*event_wait)  (ggml_backend_t backend, ggml_backend_event_t event);
 
+        void   (*stage_wait)  (ggml_backend_t backend, ggml_backend_event_t ev);
         float  (*stage_h2d_gbps)(ggml_backend_t backend);
 
         // (optional) op-offload H2D staging owned by the split's backend.  The four hooks above
@@ -318,6 +319,7 @@ extern "C" {
         // -- so an unimplemented, declining or failing hook can only be slower, never wrong.  APPENDED so the
         // other backends' positional initializers stay valid (NULL).
         bool (*moe_cache_prefill_stream)(ggml_backend_t backend, const struct ggml_tensor * weight,
+                                         const struct ggml_tensor * weight_cpy, const void * used,
                                          int64_t n_expert, int64_t n_tok);
 
         // wip/flash-next-prefill: release a staging slot's memory back to where it came from (the slab's transient
@@ -325,6 +327,23 @@ extern "C" {
         // prefill -> decode transition -- a graph with no host-weight staging at all -- so the pipeline buffers hand
         // their VRAM back to the slab, and therefore to the ARENA, for decode-only operation.  APPENDED so the other
         // backends' positional initializers stay valid (NULL = the backend keeps its slots).
+        void (*stage_release)(ggml_backend_t backend, int slot);
+
+        // (optional) wip/flash-next-prefill: how much of this backend's host-resident expert set the device could
+        // actually KEEP (`covered` = slots the arena/cache can hold, `host` = one copy of the set), in bytes.  The
+        // transport selector needs one number: the bytes the device gather would have to pull over the link per
+        // prefill ubatch, `(host - covered)`.  It is the same figure the MoE census prints as "resident <x> MiB
+        // total" against the host set.  A backend that never caches reports covered = 0 (a pinned master: every
+        // byte is a host read, so the staging path wins).  NULL = unknown, and the selector keeps the gather.
+        //
+        // `gather_read` (issue #368) is the CUMULATIVE host bytes the device gather has actually moved, so a caller
+        // snapshots it and takes deltas for the per-ubatch read.  It is the MEASUREMENT the coverage model above can
+        // only guess at: coverage is the capacity the arena keeps, while what the gather moves is what the routing
+        // misses, and on a shape whose routing is concentrated the two differ by an order of magnitude.
+        // APPENDED (not grouped with the other `moe_cache_*` hooks, where it belongs by name) because this struct's
+        // positional initializers are the ABI contract: a member inserted in the MIDDLE silently shifts every row
+        // after it in a backend that does not list it, and `ggml_backend_cpu_i` / `ggml_backend_rpc_interface` do
+        // not.
     };
 
     struct ggml_backend {
@@ -400,6 +419,22 @@ extern "C" {
         // released and the narrow one re-reserved, so the stood-down tables can be re-allocated (the
         // survivors were never freed).  Returns true when anything was re-armed.  Appended like the
         // fields above, so every backend that does not set it is zero-initialized.
+        void (*slab_stage_set)(ggml_backend_dev_t dev, bool arm);
+
+        // (optional) wip/slab-ring-region: pin the always-resident narrow (decode/verify) work size, so
+        // the allocator can place the transport region above it.  Appended like the fields above.
+        void (*slab_compute_narrow2)(ggml_backend_dev_t dev, bool enable);
+
+        // (optional) wip/host-expert-dio-cache: enable the bounded pinned host pool and register the
+        // on-disk source of a host-resident expert tensor.  Routed through the device API so libllama
+        // does not forward-declare a ggml-cuda symbol (issue #130).  Appended like the fields above,
+        // so every backend that does not set them is zero-initialized.
+        void (*slab_compute_plain)(ggml_backend_dev_t dev, bool enable);
+
+        // (optional) wip/slab-ring-region (issue #164): the size of the reserved transport region (the staging
+        // pipeline's buffers), or 0 when the slab has none carved.  `llama_context` uses it to skip the narrow ->
+        // wide compute-buffer drop when there is no region to arm (the drop would only churn the layout).  Appended
+        // like the fields above, so every backend that does not set it is zero-initialized.
         bool (*slab_enabled)(ggml_backend_dev_t dev);
 
         // (optional) issue #164: the transport DEPTH (how many pipeline buffers the region is sized for), or 0
@@ -421,6 +456,16 @@ extern "C" {
         // in `fill_slot_from_host` (measured: Flash-Next GSQ, 2 GPU `-sm layer -ts 59,41 -ncmoe 24`, the
         // second llama-bench test, which reloads the model because its params differ).  APPENDED at the very
         // end for the positional-initializer reason above; zero-initialized for backends that do not set it.
+        void (*moe_cache_forget)(ggml_backend_dev_t dev);
+
+        // (optional) wip/host-expert-tier: the persisted per-expert heat prior, exposed so the model loader
+        // can fill the pinned host-master tier in DESCENDING HOTNESS (the budget is usually smaller than the
+        // host expert set, so which tensors get pinned decides whether the tier is worth its bytes).  `open`
+        // is called once, with the model path, before any placement decision; `score` returns the prior's
+        // sum for one tensor, or -1 when the sidecar has no record of it.  APPENDED at the very end for the
+        // positional-initializer reason above; zero-initialized for backends that do not set them, so a
+        // backend that does not answer simply leaves the loader in its own tensor order.
+        void    (*moe_heat_open)(ggml_backend_dev_t dev, const char * model_path);
 
         // (optional) wip/apu-expert-gtt P3c follow-up: SIZE_MAX when no GTT store is open on this device (the
         // caller sizes its own), otherwise the largest run the LIVE store can still hand out.  A second model in

@@ -29,10 +29,19 @@ struct vmm_mapping {
     bool     reported = false;
 };
 
+struct ggml_cuda_vmm_region {
     int      device  = -1;
     int      phys    = -1;
+    void *   base    = nullptr;
     std::vector<vmm_mapping> maps;
     // pinned staging for a remap (grow-only, one unit's worth is enough for the sliding window)
+    void *   stage       = nullptr;
+    void *   dev_stage       = nullptr;
+    void *   probe_host       = nullptr;
+    void *   probe_dev        = nullptr;
+};
+
+namespace {
 
 __global__ void vmm_copy_kernel(uint4 * __restrict__ dst, const uint4 * __restrict__ src, size_t n4) {
         dst[i] = src[i];
@@ -45,6 +54,7 @@ __global__ void vmm_copy_kernel(uint4 * __restrict__ dst, const uint4 * __restri
 static bool vmm_device_copy(void * dst, const void * src, size_t bytes) {
     vmm_copy_kernel<<<512, 256>>>((uint4 *) dst, (const uint4 *) src, bytes / 16);
     if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
         return false;
     }
     return true;
@@ -84,6 +94,7 @@ size_t vmm_granularity_min(int device) {
     prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id   = ggml_cuda_get_physical_device(device);
+        (void) cudaGetLastError();
     return cache[device] = g;
 }
 
@@ -93,11 +104,24 @@ size_t vmm_granularity_min(int device) {
     }
 namespace {
 
+struct vmm_quarantine_hold {
+    void * p = nullptr;
+
         if (cudaMalloc(&p, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
             p = nullptr;
             return false;
         }
         return true;
+    ~vmm_quarantine_hold() {
+        if (p != nullptr) {
+            (void) cudaFree(p);
+        }
+    }
+};
+
+// Diagnostic switches for the region path: they are read ONCE per process (issue #273's getenv audit) --
+// vmm_map/vmm_unmap/vmm_remap run per batch when a KV window is active.
 static bool vmm_trace_on() {
     static const bool on = getenv("LLAMA_KV_REGION_TRACE") != nullptr;
     return on;
@@ -149,10 +173,13 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host 
 
     CUmemGenericAllocationHandle handle = 0;
     if (cuMemCreate(&handle, bytes, &prop, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
         return false;
     }
     const CUdeviceptr addr = (CUdeviceptr) ((uintptr_t) r->base + addr_off);
     if (cuMemMap(addr, bytes, 0, handle, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cuMemRelease(handle);
         return false;
     }
 
@@ -161,9 +188,13 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host 
     own.location.id   = r->phys;
     own.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     if (cuMemSetAccess(addr, bytes, &own, 1) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cuMemUnmap(addr, bytes);
+        (void) cuMemRelease(handle);
         return false;
     }
     const int n_dev = ggml_backend_cuda_get_device_count();
+    for (int d = 0; d < n_dev; d++) {
         const int p = ggml_cuda_get_physical_device(d);
         if (p == r->phys) {
             continue;
@@ -172,6 +203,11 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host 
         peer.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         peer.location.id   = p;
         peer.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (cuMemSetAccess(addr, bytes, &peer, 1) != cudaSuccess) {
+            (void) cudaGetLastError();   // owner access stands; copies from that peer stage via host
+        }
+    }
+    (void) cuMemRelease(handle);   // the mapping keeps the physical alive
     if (vmm_trace_on()) {
         fprintf(stderr, "MMAP   addr=%8.3f MiB bytes=%7.3f host=%d\n", addr_off / 1048576.0, bytes / 1048576.0, (int) host);
         fflush(stderr);
@@ -179,6 +215,7 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host 
     return true;
 }
 
+void vmm_unmap(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes) {
     if (bytes == 0) {
         return;
     }
@@ -187,6 +224,13 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host 
         fprintf(stderr, "MUNMAP addr=%8.3f MiB bytes=%7.3f\n", addr_off / 1048576.0, bytes / 1048576.0);
         fflush(stderr);
     }
+    if (cuMemUnmap(addr, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+}
+
+}  // namespace
+
 ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, size_t unit, char * err, size_t errsz) {
     auto fail = [&](const char * why) -> ggml_cuda_vmm_region * {
         if (err != nullptr && errsz > 0) {
@@ -216,8 +260,11 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
     r->maps.reserve(1024);
 
     CUdeviceptr base = 0;
+        (void) cudaGetLastError();
         delete r;
         return fail("cuMemAddressReserve refused the VA reservation");
+    r->base = (void *) base;
+
     if (err != nullptr && errsz > 0) {
         err[0] = '\0';
     }
@@ -315,6 +362,7 @@ bool ggml_cuda_vmm_region_map_span(ggml_cuda_vmm_region * r, size_t off, size_t 
         }
         // A fresh mapping can contain stale bytes (measured), so clear exactly what was just mapped.
         if (cudaMemset((char *) r->base + a, 0, n) != cudaSuccess) {
+            (void) cudaGetLastError();
             return false;
         }
         a += n;
@@ -325,7 +373,10 @@ bool ggml_cuda_vmm_region_map_span(ggml_cuda_vmm_region * r, size_t off, size_t 
 // Grow the pinned scratch to hold `bytes` (the staged bytes of one mapping).
 static bool vmm_ensure_stage(ggml_cuda_vmm_region * r, size_t bytes) {
     if (bytes > r->stage_bytes) {
+        if (r->stage != nullptr) { (void) cudaFreeHost(r->stage); r->stage = nullptr; r->stage_bytes = 0; }
+        void * st = nullptr;
         if (cudaMallocHost(&st, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
             return false;
         }
         r->stage = st;
@@ -337,7 +388,10 @@ static bool vmm_ensure_stage(ggml_cuda_vmm_region * r, size_t bytes) {
 // Grow the device scratch (the staging copy's device-side leg).
 static bool vmm_ensure_dev_stage(ggml_cuda_vmm_region * r, size_t bytes) {
     if (bytes > r->dev_stage_bytes) {
+        if (r->dev_stage != nullptr) { (void) cudaFree(r->dev_stage); r->dev_stage = nullptr; r->dev_stage_bytes = 0; }
+        void * d = nullptr;
         if (cudaMalloc(&d, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
             return false;
         }
         r->dev_stage = d;
@@ -356,6 +410,7 @@ static bool vmm_detach(ggml_cuda_vmm_region * r, const vmm_mapping & m) {
     }
     // nothing may be in flight while the VA is unmapped (the VA stays valid for graphs, the *physical* does not)
     if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
         return false;
     }
     // mapping -> device scratch -> host stage.  A direct copy whose SOURCE is a host-location mapping is not
@@ -365,8 +420,10 @@ static bool vmm_detach(ggml_cuda_vmm_region * r, const vmm_mapping & m) {
     }
     if (!vmm_device_copy(r->dev_stage, (const char *) r->base + m.off, m.bytes) ||
         cudaMemcpy(r->stage, r->dev_stage, m.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
         return false;
     }
+    vmm_unmap(r, m.off, m.bytes);
     const bool   was_host = m.host;
     r->maps.erase(std::find_if(r->maps.begin(), r->maps.end(),
             [off](const vmm_mapping & e) { return e.off == off; }));
@@ -390,12 +447,14 @@ static bool vmm_attach(ggml_cuda_vmm_region * r, size_t off, size_t bytes, bool 
     }
     if (cudaMemcpy(r->dev_stage, (const char *) r->stage + stage_off, bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
         !vmm_device_copy((char *) r->base + off, r->dev_stage, bytes)) {
+        (void) cudaGetLastError();
         return false;
     }
     // The restore must be COMPLETE before any kernel touches the mapping.  The compute graph is enqueued on
     // the backend's own stream, and a copy that is only ordered on the legacy default stream is not ordered
     // against it -- so a batch could read a mapping whose staged bytes are still in flight.
     if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
         return false;
     }
     vmm_insert(r, off, bytes, host);   // re-insert
@@ -427,20 +486,28 @@ static bool vmm_attach(ggml_cuda_vmm_region * r, size_t off, size_t bytes, bool 
 // re-check it later, so a mutation of the spill can be caught and localised.
 static bool vmm_fingerprint(ggml_cuda_vmm_region * r, size_t off, size_t bytes, uint64_t * h, size_t * nz) {
     if (bytes > r->probe_bytes) {
+        if (r->probe_host != nullptr) { (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr; }
+        if (r->probe_dev  != nullptr) { (void) cudaFree(r->probe_dev);      r->probe_dev  = nullptr; }
         r->probe_bytes = 0;
+        if (cudaMallocHost(&r->probe_host, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
         if (cudaMalloc(&r->probe_dev, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr;
             return false;
         }
         r->probe_bytes = bytes;
     }
     if (!vmm_device_copy(r->probe_dev, (const char *) r->base + off, bytes) ||
             cudaMemcpy(r->probe_host, r->probe_dev, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
         return false;
     }
     // Cross-check: does the COPY ENGINE see the same bytes as a device kernel?  A disagreement would mean the
     // instrument (not the mapping) is wrong, which is exactly the trap that made the sliding-window debug
     // verify blind before.
+    if (vmm_debug_on()) {
         std::vector<unsigned char> ce(bytes);
+        if (cudaMemcpy(ce.data(), (const char *) r->base + off, bytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
             const unsigned char * k = (const unsigned char *) r->probe_host;
                 if (k[i] != ce[i]) { if (first == bytes) { first = i; } nb++; }
             if (first != bytes) {
@@ -448,6 +515,10 @@ static bool vmm_fingerprint(ggml_cuda_vmm_region * r, size_t off, size_t bytes, 
                         "(kernel=%02x ce=%02x)\n", off / 1048576.0, nb, bytes, first, k[first], ce[first]);
                 fflush(stderr);
             }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     const unsigned char * p = (const unsigned char *) r->probe_host;
     uint64_t hv = 1469598103934665603ull;
         hv = (hv ^ p[i]) * 1099511628211ull;
@@ -503,8 +574,16 @@ bool vmm_remap(ggml_cuda_vmm_region * r, const vmm_mapping & m, bool host) {
     // so the flip was never the fault; it is kept as the regression test for the copy paths.
     std::vector<char> pre;
     bool pre_ok = false;
+    if (dbg && !saved.host) {
         pre.resize(saved.bytes);
+        if (cudaDeviceSynchronize() == cudaSuccess &&
+                cudaMemcpy(pre.data(), (const char *) r->base + saved.off, saved.bytes,
+                    cudaMemcpyDeviceToHost) == cudaSuccess) {
             pre_ok = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     if (!vmm_detach(r, saved)) {
         return false;
     }
@@ -527,10 +606,18 @@ bool vmm_remap(ggml_cuda_vmm_region * r, const vmm_mapping & m, bool host) {
         // CANARY (§3.7.6): overwrite the just-flipped mapping with a known non-zero pattern, so a later change
         // to it is proof that SOMETHING WROTE there, as opposed to a read returning stale bytes.  This is what
         // separated "the spill was written over" from "the reader saw stale bytes" in the hazard hunt.
+        if (vmm_canary_on()) {
+            if (vmm_ensure_dev_stage(r, saved.bytes)) {
                 std::vector<unsigned char> ab(saved.bytes, 0xAB);
+                if (cudaMemcpy(r->dev_stage, ab.data(), saved.bytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+                    (void) vmm_device_copy((char *) r->base + saved.off, r->dev_stage, saved.bytes);
+                }
+            }
+        }
         for (vmm_mapping & e : r->maps) {
             if (e.off == saved.off) {
                 e.h_flip = 0; e.nz_flip = 0; e.reported = false;
+                (void) vmm_fingerprint(r, e.off, e.bytes, &e.h_flip, &e.nz_flip);
                 break;
             }
         }
@@ -599,6 +686,7 @@ bool ggml_cuda_vmm_region_ensure_span(ggml_cuda_vmm_region * r, size_t off, size
             fflush(stderr);
         }
         if (cudaMemset((char *) r->base + a, 0, n) != cudaSuccess) {
+            (void) cudaGetLastError();
             return false;
         }
         a += n;
@@ -648,6 +736,7 @@ void ggml_cuda_vmm_region_clear(ggml_cuda_vmm_region * r, uint8_t value) {
     vmm_bind_device(r->device);
     for (const vmm_mapping & m : r->maps) {
         if (cudaMemset((char *) r->base + m.off, value, m.bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
             return;
         }
     }
@@ -677,6 +766,7 @@ bool ggml_cuda_vmm_region_dump(ggml_cuda_vmm_region * r, const char * path) {
             }
             if (!vmm_device_copy(r->dev_stage, (const char *) r->base + m.off + o, n) ||
                     cudaMemcpy(r->stage, r->dev_stage, n, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                (void) cudaGetLastError();
                 fclose(f);
                 return false;
             }
@@ -696,19 +786,34 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
         return;
     }
     vmm_bind_device(r->device);   // `cuMemUnmap`/`cuMemAddressFree` are driver calls (issue #275)
+    if (const char * dump = getenv("LLAMA_KV_REGION_DUMP")) {
+        if (dump[0] != '\0') {
             fflush(stderr);
+            (void) ggml_cuda_vmm_region_dump(r, dump);
+        }
+    }
+    // One unmap per mapping, each of a whole mapping -- never a sub-range (which the driver refuses,
+    // VMM-PROBE T5).  Mixed backing's small boundary mappings are unmapped exactly like the bulk ones.
     for (const vmm_mapping & m : r->maps) {
+        vmm_unmap(r, m.off, m.bytes);
     }
     r->maps.clear();
     r->mapped = 0;
     r->mapped_host = 0;
     if (r->stage != nullptr) {
+        (void) cudaFreeHost(r->stage);
         r->stage = nullptr;
         r->stage_bytes = 0;
     }
     if (r->dev_stage != nullptr) {
+        (void) cudaFree(r->dev_stage);
         r->dev_stage = nullptr;
         r->dev_stage_bytes = 0;
+    }
+    if (r->probe_host != nullptr) { (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr; }
+    if (r->probe_dev  != nullptr) { (void) cudaFree(r->probe_dev);      r->probe_dev  = nullptr; }
+    if (r->base != nullptr) {
+            (void) cudaGetLastError();
     }
     delete r;
 }
@@ -767,12 +872,15 @@ __global__ void st_check_kernel(const uint32_t * __restrict__ p, size_t n, uint3
 }
 
 bool st_units_are(const ggml_cuda_vmm_region * r, size_t n_units, uint32_t v, int * d_bad, const char * what) {
+    (void) cudaMemset(d_bad, 0, sizeof(int));
     st_check_kernel<<<256, 256>>>((const uint32_t *) ggml_cuda_vmm_region_base(r), n, v, d_bad);
     if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
         GGML_LOG_ERROR("%s: %s: check kernel failed\n", __func__, what);
         return false;
     }
     int bad = 0;
+    (void) cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
     if (bad != 0) {
         GGML_LOG_ERROR("%s: %s: %d mismatching words (expected 0x%x)\n", __func__, what, bad, v);
         return false;
@@ -795,6 +903,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
     bool ok = true;
     int * d_bad = nullptr;
     if (cudaMalloc(&d_bad, sizeof(int)) != cudaSuccess) {
+        (void) cudaGetLastError();
         ggml_cuda_vmm_region_free(r);
         GGML_LOG_ERROR("%s: device %d: scratch alloc failed\n", __func__, device);
         return false;
@@ -823,8 +932,11 @@ bool ggml_cuda_vmm_region_selftest(int device) {
     check(ggml_cuda_vmm_region_mapped(r) == 3 * unit, "watermark is three units");
     if (ok) {
         check(st_units_are(r, 1, 0x5a5a5a5au, d_bad, "unit 0 preserved across a grow"), "unit 0 preserved across a grow");
+        (void) cudaMemset(d_bad, 0, sizeof(int));
         st_check_kernel<<<256, 256>>>((const uint32_t *) ((char *) ggml_cuda_vmm_region_base(r) + unit), two_units, 0u, d_bad);
         int bad = -1;
+        (void) cudaDeviceSynchronize();
+        (void) cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
         check(bad == 0, "newly mapped units 1..2 are cleared");
     }
 
@@ -849,9 +961,12 @@ bool ggml_cuda_vmm_region_selftest(int device) {
     check(ggml_cuda_vmm_region_grow_span(r, 4 * unit, unit), "a repeated span grow is a no-op");
     if (ok) {
         check(st_units_are(r, 1, 0x5a5a5a5au, d_bad, "prefix unit 0 is unchanged by a span grow"), "prefix unit 0 unchanged");
+        (void) cudaMemset(d_bad, 0, sizeof(int));
         st_check_kernel<<<256, 256>>>((const uint32_t *) ((char *) ggml_cuda_vmm_region_base(r) + 4 * unit), unit / 4,
                 0xa5a5a5a5u, d_bad);
         int bad = -1;
+        (void) cudaDeviceSynchronize();
+        (void) cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
         check(bad == 0, "the spanning unit's data survives a repeated grow");
     }
     // a range that starts mid-unit rounds outwards, and a range past the reservation is refused
@@ -871,9 +986,12 @@ bool ggml_cuda_vmm_region_selftest(int device) {
             check(ggml_cuda_vmm_region_mapped_host(r) == unit, "the host-backed byte count");
             st_fill_kernel<<<256, 256>>>((uint32_t *) ((char *) ggml_cuda_vmm_region_base(r) + off), unit / 4, 0x3c3c3c3cu);
             check(cudaDeviceSynchronize() == cudaSuccess, "the device writes the host-backed span");
+            (void) cudaMemset(d_bad, 0, sizeof(int));
             st_check_kernel<<<256, 256>>>((const uint32_t *) ((char *) ggml_cuda_vmm_region_base(r) + off), unit / 4,
                     0x3c3c3c3cu, d_bad);
             int bad = -1;
+            (void) cudaDeviceSynchronize();
+            (void) cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
             check(bad == 0, "the device reads back what it wrote to the host-backed span");
             // a host span must not disturb its VRAM neighbour
             if (ok) { check(st_units_are(r, 1, 0x5a5a5a5au, d_bad, "VRAM unit 0 after the host span"), "VRAM unit 0 intact"); }
@@ -907,9 +1025,12 @@ bool ggml_cuda_vmm_region_selftest(int device) {
             check(ggml_cuda_vmm_region_mapped_host(w) == 0, "window: nothing is host after flipping back");
 
             // every byte survives both flips, in every unit
+                (void) cudaMemset(d_bad, 0, sizeof(int));
                 st_check_kernel<<<256, 256>>>((const uint32_t *) ((char *) ggml_cuda_vmm_region_base(w) + at),
                         u2 / 4, 0x12345678u, d_bad);
                 int bad = -1;
+                (void) cudaDeviceSynchronize();
+                (void) cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
                 check(bad == 0, "window: every byte survives a flip");
 
             // a request that straddles a mapping (a caller bug -- a windowed KV always lands on the unit grid)
@@ -925,9 +1046,12 @@ bool ggml_cuda_vmm_region_selftest(int device) {
             check(ggml_cuda_vmm_region_mapped_host(w) == 2 * u2, "window: both whole mappings are host");
             check(ggml_cuda_vmm_region_ensure_span(w, 0, 2 * u2, false), "window: flip them back");
             check(ggml_cuda_vmm_region_mapped_host(w) == 0, "window: nothing is host after flipping back");
+                (void) cudaMemset(d_bad, 0, sizeof(int));
                 st_check_kernel<<<256, 256>>>((const uint32_t *) ((char *) ggml_cuda_vmm_region_base(w) + at),
                         u2 / 4, 0x12345678u, d_bad);
                 int bad = -1;
+                (void) cudaDeviceSynchronize();
+                (void) cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
                 check(bad == 0, "window: a refused request moves no byte");
             ggml_cuda_vmm_region_free(w);
         }
@@ -954,9 +1078,12 @@ bool ggml_cuda_vmm_region_selftest(int device) {
                 // the real flip path: ensure_span -> vmm_remap -> vmm_detach/attach -> vmm_map (which takes the hold)
                 int bad_here = 0;
                 for (int v = 0; v <= t; v++) {
+                    (void) cudaMemset(d_bad, 0, sizeof(int));
                     st_check_kernel<<<256, 256>>>(
                             hz_win / 4, 0x1000u + (uint32_t) v, d_bad);
                     int bad = -1;
+                    (void) cudaDeviceSynchronize();
+                    (void) cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
                     bad_here += bad;
                 }
                 check(bad_here == 0, "hazard: every already-flipped window still holds its bytes");
@@ -967,6 +1094,18 @@ bool ggml_cuda_vmm_region_selftest(int device) {
 
     // and it must survive its own teardown (with holes in the mapped set)
     ggml_cuda_vmm_region_free(r);
+    (void) cudaFree(d_bad);
+
+    // The VERDICT is WARN/ERROR, never INFO (issue #275 follow-up).  An INFO line is invisible at every
+    // default: `common_log_get_verbosity()` maps GGML_LOG_LEVEL_INFO to TRACE, so the release gate that asks
+    // for this diagnostic got no verdict at all -- and a FAIL was as quiet as a PASS was.  A FAIL is now an
+    // ERROR (always printed, by `llama-cli` too: it lowers the threshold to error-only for its interactive
+    // UI), a PASS is a WARN and needs `-lv 2` there, which `ENVIRONMENT.md` block 15 states.
+    // Both verdicts name the QUARANTINE state (r236): the hold is a driver workaround, so "the selftest must
+    // FAIL without it" is a property of the DRIVER, not of the delivery -- it is true on gfx1201 + ROCm 10.1 and
+    // false on gfx1151, where the hazard shape verifies with the hold off.  Naming the state on the verdict line
+    // is what lets `gate-kv-residency.sh` grade the two arms mechanically (hold on / hold off, and whether the
+    // hazard case ran at all) instead of assuming one driver's behaviour is universal.
     const char * qhold = vmm_quarantine_enabled() ? "on" : "off";
     if (ok) {
         GGML_LOG_WARN("%s: device %d: PASS (reserved %zu MiB in %zu x %zu MiB units, prefix + span growth, "

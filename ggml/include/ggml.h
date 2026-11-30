@@ -2410,6 +2410,7 @@ extern "C" {
     // with cell_pos == INT32_MIN marking a cell that is always dropped (empty or foreign).
     // cell_pos is I32[n_kv], tok_lo/tok_hi are I32[n_tps] - the same row order the mask would use.
     GGML_API void ggml_flash_attn_ext_add_kq_derived(
+            struct ggml_tensor * a,
             struct ggml_tensor * cell_pos,
             struct ggml_tensor * tok_lo,
             struct ggml_tensor * tok_hi);
@@ -2438,8 +2439,13 @@ extern "C" {
     GGML_API void ggml_hc_mix_set_planar(struct ggml_tensor * a);
 
     GGML_API void ggml_flash_attn_qsa_set_packed(
+            struct ggml_tensor * a,
             struct ggml_tensor * packed_keys,
             struct ggml_tensor * packed_values);
+
+    GGML_API void ggml_flash_attn_qsa_set_prec(
+            struct ggml_tensor * a,
+            enum ggml_prec       prec);
 
     GGML_API enum ggml_prec ggml_flash_attn_qsa_get_prec(
             const struct ggml_tensor * a);
@@ -2449,6 +2455,7 @@ extern "C" {
     // the original cell number.  `kv_idx` has idx's shape and type; NULL = K/V at idx (the shipped
     // behaviour, byte-identical).
     GGML_API void ggml_flash_attn_qsa_set_kv_idx(
+            struct ggml_tensor * a,
             struct ggml_tensor * kv_idx);
 
     // wip/kv-residency (TODO #118) B-A step 2: resolve a QSA selection through a page table.
@@ -2491,6 +2498,7 @@ extern "C" {
 
     // the page size in cells (one QSA indexer block); stored in the op params
     GGML_API void ggml_kv_pool_set_page(
+            struct ggml_tensor * a,
             int                   page_cells);
 
     // fused expand + mask + top-k for the indexer: value[c] = score[cell_blk[c]] + additive[c]

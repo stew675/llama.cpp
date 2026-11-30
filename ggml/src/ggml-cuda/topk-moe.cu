@@ -857,11 +857,13 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
     return block_size_best == TOPK_MOE_ROWS_PER_BLOCK * 32;
 }
 
+void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
                                   const ggml_tensor *             router,
                                   ggml_tensor *                   weights,
                                   ggml_tensor *                   ids,
                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
                                   const ggml_tensor *             scale,
+                                  const ggml_cuda_topk_moe_args & args) {
     GGML_ASSERT(weights->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
     const ggml_tensor * x = router->src[0];
     const int n_experts = x->ne[1];
@@ -891,3 +893,4 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
         case 256: launch(std::integral_constant<int, 256>{}); break;
         default: GGML_ABORT("fatal error");
     }
+}
