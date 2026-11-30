@@ -40,6 +40,7 @@
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/gdn-conv.cuh"
 #include "ggml-cuda/gdn-conv-store.cuh"
+#include "ggml-cuda/ple-conv.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
@@ -51,6 +52,7 @@
 #include "ggml-cuda/mmvq-wmma.cuh"
 #include "ggml-cuda/mmf32.cuh"
 #include "ggml-cuda/norm.cuh"
+#include "ggml-cuda/norm-gated.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -300,6 +302,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
         return false;
     }
     if (cudaMemGetInfo(&f, &t) != cudaSuccess) {
+        (void) cudaGetLastError();
         return false;   // fail-soft: never invert a working run on a driver hiccup
     }
     if (f >= size + floor) {
@@ -329,6 +332,9 @@ static void ggml_cuda_oom_warn(int device, size_t size) {
     }
     warned[device] = true;
     const bool measured = cudaMemGetInfo(&f, &t) == cudaSuccess;
+    if (!measured) {
+        (void) cudaGetLastError();
+    }
     GGML_LOG_WARN("%s: a %.2f MiB device allocation failed on device %d: %.2f MiB free of %.2f MiB, run "
                   "low-water mark %.2f MiB.  Lower -c / -ub / -ngl or use a smaller quant; "
                   "GGML_CUDA_MIN_FREE_MIB=<MiB> refuses earlier with a message like this one, and "
@@ -346,6 +352,7 @@ void ggml_cuda_free_min_sample(int device, size_t free_b) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return;
     }
+        (void) g_free_min[device].compare_exchange_strong(first, free_b, std::memory_order_relaxed);
         g_free_min_set[device].store(true, std::memory_order_relaxed);
     while (free_b < prev &&
            !g_free_min[device].compare_exchange_weak(prev, free_b, std::memory_order_relaxed)) {
@@ -389,6 +396,18 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     } else {
         err = cudaMalloc(ptr, size);
     }
+        (void) cudaGetLastError();
+        // OPEN 2 slab: with the movable-boundary slab the arena's physical is MAPPED INTO the slab, so
+        // freeing a table returns its bytes to the slab's free list -- never to the driver -- and ROCm
+        // will not unmap a sub-range of the slab's single mapping.  Churning the cache here cannot make
+        // the retry succeed and only throws away residency, so say what actually helps instead: whatever
+        // this allocation needs must have been reserved OUTSIDE the slab at creation time.
+        // Issue #136 (item D): guard on the predicate that chose the arena backing (`use_slab` is the
+        // global `ggml_cuda_slab_enabled()`), not the failing device's own slab.  When the slab is armed
+        // the arena's physical is mapped into it on every device, so freeing tables cannot return bytes to
+        // the driver and the stand-down loop below only throws residency away.  (`ggml_cuda_slab_active`
+        // let a device whose slab failed to initialise enter that loop even though every table is
+        // slab-backed.)
         if (ggml_cuda_slab_enabled()) {
             return err;
         }
@@ -401,7 +420,12 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
         // losing game; the policy belongs here.  Every allocator that already has its own recovery (the
         // workspace pool flushes its cached blocks) keeps it -- this simply adds the arena to the pool of
         // things that can be given back.  Nothing changes when the cache is off.
+            (void) cudaGetLastError();
+            (void) cudaGetLastError();
+        if (size >= ((size_t) 16 << 20)) {
                 ggml_cuda_free_min_sample(device, fb);
+                (void) cudaGetLastError();
+        }
     }
     return err;
 }
@@ -895,6 +919,10 @@ void ggml_cuda_graph_mem_freed(int device) {
     if (floor == 0 || size < ((size_t) 1 << 20)) {
         return false;
     }
+    if (cudaMemGetInfo(&f, &t) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
 static bool ggml_cuda_graph_capture_active();
 
 // wip/slab-transient-absorption: physical retained by the workspace pools, per device.  `pool_leg` keeps
@@ -1091,6 +1119,10 @@ struct ggml_cuda_pool_trace_entry {
     std::string trace;
 };
 
+struct ggml_cuda_pool_trace_map {
+    std::map<void *, ggml_cuda_pool_trace_entry> m;
+};
+
 static ggml_cuda_pool_trace_map & ggml_cuda_pool_trace() {
     static thread_local ggml_cuda_pool_trace_map t;
     return t;
@@ -1121,6 +1153,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     // (3028 t/s) by withholding 2.5 GiB more from the arena -- the alternative to fixing it here.
     bool wide_routing = true;
     static const int MAX_WIDE = 64;
+        void * ptr  = nullptr;
     ggml_cuda_wide_block wide_blocks[MAX_WIDE];
     int n_wide = 0;
 
@@ -1201,6 +1234,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             // abort with the sizes (the bare driver string named none of them).
             const hipError_t cerr = cuMemCreate(&handle, reserve_size, &prop, 0);
             if (cerr != hipSuccess) {
+                (void) cudaGetLastError();
                 if (band != nullptr) {
                     return band;
                 }
@@ -1295,6 +1329,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         *actual_size = size;
         pool_used += size;
 #if !defined(_WIN32)
+            void * bt[16];
             const int  n = backtrace(bt, 16);
             char ** syms = backtrace_symbols(bt, n);
             std::string trace;
@@ -1338,7 +1373,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         //
         // Diagnose BEFORE the assert: `pool_used` alone says "wrong", not "what".  stderr (not the log) because
         // this runs on the abort path, from destructors, where the log callback may already be gone.
+        if (ptr != (void *) ((char *)(pool_addr) + off_expect)) {
 #if !defined(_WIN32)
+            if (ggml_cuda_pool_trace_on()) {
                 auto & tr = ggml_cuda_pool_trace().m;
                     const auto it = tr.find(p);
                     if (it == tr.end()) {
@@ -1346,8 +1383,11 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                         return;
                     }
                 show("the block being freed", ptr);
+                show("the block ON TOP (must be freed first)", (void *) ((char *)(pool_addr) + off_expect));
+            }
 #endif
             fflush(stderr);
+        }
 #if !defined(_WIN32)
         if (ggml_cuda_pool_trace_on()) {
             ggml_cuda_pool_trace().m.erase(ptr);
@@ -1601,6 +1641,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     // Release the splice-gather ring before its streams go away: the events were recorded on them.
     for (auto & s : splice_pin_ring) {
+        if (s.ev != nullptr) { (void) cudaEventSynchronize(s.ev); CUDA_CHECK(cudaEventDestroy(s.ev)); }
         if (s.buf != nullptr) { CUDA_CHECK(hipHostFree(s.buf)); }
     }
     splice_pin_ring.clear();
@@ -1915,28 +1956,36 @@ static ggml_cuda_async_input_origin & ggml_cuda_async_input_origin_locked(ggml_c
 // synchronous path for this copy.
 static bool ggml_cuda_async_input_arm_locked(ggml_cuda_async_input_dev & d, ggml_cuda_async_input_origin & o) {
     if (d.ring == nullptr) {
+        if (cudaMallocHost((void **) &d.ring, GGML_CUDA_ASYNC_INPUT_RING) != cudaSuccess) {
+            (void) cudaGetLastError();
             d.ring = nullptr;
             return false;
+        }
         d.cap = GGML_CUDA_ASYNC_INPUT_RING;
         if (g_async_input_batch) {
+            void * dp = nullptr;
             if (cudaHostGetDevicePointer(&dp, d.ring, 0) == cudaSuccess) {
                 d.ring_dev = (char *) dp;
                 GGML_LOG_INFO("%s: device ring: batched graph-input uploads on (GGML_CUDA_ASYNC_INPUT_BATCH=0 disables)\n", __func__);
             } else {
+                (void) cudaGetLastError();
                 d.ring_dev = nullptr;
             }
         }
     }
     if (o.ev == nullptr && cudaEventCreateWithFlags(&o.ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
         o.ev = nullptr;
         return false;
     }
     if (o.done_ev == nullptr && cudaEventCreateWithFlags(&o.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
         o.done_ev = nullptr;
         return false;
     }
     if (g_async_input_batch && o.flush_ev == nullptr &&
         cudaEventCreateWithFlags(&o.flush_ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
         o.flush_ev = nullptr;
     }
     return true;
@@ -2069,6 +2118,7 @@ struct ggml_cuda_async_input_done_guard {
         std::lock_guard<std::mutex> lock(d.mtx);
         ggml_cuda_async_input_origin & o = ggml_cuda_async_input_origin_locked(d, device);
         if (o.done_ev == nullptr && cudaEventCreateWithFlags(&o.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
             o.done_ev = nullptr;
             return;
         }
@@ -2158,6 +2208,7 @@ static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream) {
                     device, ggml_cuda_ain_tid(ggml_cuda_async_input_origin_key()), ggml_cuda_ain_tid(self),
 static char * ggml_cuda_pin_chunk(int device, std::unique_lock<std::mutex> & lock) {
     static std::mutex mutex[GGML_CUDA_MAX_DEVICES];
+    static void *     buf[GGML_CUDA_MAX_DEVICES] = {};
     static bool       failed[GGML_CUDA_MAX_DEVICES] = {};
     lock = std::unique_lock<std::mutex>(mutex[device]);
     return (char *) buf[device];
@@ -2180,6 +2231,10 @@ static size_t ggml_cuda_bounce_min() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
 static bool ggml_cuda_host_ptr_pageable(const void * ptr) {
     cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void) cudaGetLastError();   // an unregistered host pointer is an error on some runtimes
+        return true;
+    }
     return attr.type != cudaMemoryTypeHost && attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged;
 }
 #else
@@ -2241,15 +2296,18 @@ static const bool ggml_cuda_stage_pin_on = [] {
 
 static char * ggml_cuda_stage_pin(int device, size_t need, std::unique_lock<std::mutex> & lock) {
     static std::mutex mutex[GGML_CUDA_MAX_DEVICES];
+    static void *     buf[GGML_CUDA_MAX_DEVICES] = {};
     lock = std::unique_lock<std::mutex>(mutex[device]);
     if (cap[device] >= need) {
         return (char *) buf[device];
     }
     if (buf[device] != nullptr) {
+        (void) cudaFreeHost(buf[device]);
         buf[device] = nullptr;
         cap[device] = 0;
     }
     if (cudaMallocHost(&buf[device], need) != cudaSuccess) {
+        (void) cudaGetLastError();
         buf[device] = nullptr;
         return nullptr;
     }
@@ -2264,6 +2322,10 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_async_input_drain(ctx->device);
     if (n_copies > 1) {
+        void * pin = nullptr;
+        // Reuse the per-device staging buffer for the repeated same-size uploads a model load makes
+        // (see ggml_cuda_stage_pin); a one-shot allocation is the fallback and the path for a size
+        // beyond the retention cap.
         std::unique_lock<std::mutex> lock;
         if (ggml_cuda_stage_pin_on && need <= ggml_cuda_stage_pin_max) {
             pin = ggml_cuda_stage_pin(ctx->device, need, lock);
@@ -2666,6 +2728,7 @@ struct ggml_backend_cuda_comm_context {
 #endif // GGML_USE_NCCL
 
     ~ggml_backend_cuda_comm_context() {
+            (void) cudaGetLastError();
 #ifdef GGML_USE_NCCL
         for (ncclComm_t comm : comms) {
             NCCL_CHECK(ncclCommDestroy(comm));
@@ -2706,6 +2769,7 @@ static void ggml_backend_cuda_comm_nccl_failed(ggml_backend_cuda_comm_context * 
         return;
     }
     comm_ctx->nccl_failed = true;
+        (void) cudaGetLastError(); // clear the sticky error from the failed dispatch
     if (comm_ctx->ar_pipeline != nullptr) {
         comm_ctx->try_allreduce = ggml_backend_cuda_comm_try_allreduce_internal;
     }
@@ -3071,11 +3135,14 @@ static __device__ __forceinline__ void ggml_cuda_ce_q8_store(float v, block_q8_0
 }
 
 // phase 0: fp32 -> q8_0 of the rotated block
+static __global__ void ggml_cuda_ce_q8_quant(const float * __restrict__ x, block_q8_0 * __restrict__ y,
+                                             int64_t nblocks) {
     const int     lane = threadIdx.x % 32;
     for (int64_t b = (int64_t) blockIdx.x * GGML_CUDA_CE_Q8_GROUPS + threadIdx.x / 32; b < nblocks;
          b += (int64_t) gridDim.x * GGML_CUDA_CE_Q8_GROUPS) {
         ggml_cuda_ce_q8_store(ggml_cuda_ce_fwht32(x[b * QK8_0 + lane], lane), &y[b], lane);
     }
+}
 
 // phase 1b: own fp32 chunk (may be null = this rank holds no contribution) + every peer's dequantized
 // slice -> one reduced q8_0 chunk, in the rotated domain (the peer slices already are).
@@ -3083,7 +3150,9 @@ struct ggml_cuda_ce_q8_peers {
     const block_q8_0 * p[GGML_CUDA_CE_Q8_RANKS];
 };
 
+static __global__ void ggml_cuda_ce_q8_sum_requant(const float * __restrict__ own,
                                                    ggml_cuda_ce_q8_peers peers, int npeers,
+                                                   block_q8_0 * __restrict__ dst, int64_t nblocks) {
     const int lane = threadIdx.x % 32;
     for (int64_t b = (int64_t) blockIdx.x * GGML_CUDA_CE_Q8_GROUPS + threadIdx.x / 32; b < nblocks;
          b += (int64_t) gridDim.x * GGML_CUDA_CE_Q8_GROUPS) {
@@ -3096,14 +3165,18 @@ struct ggml_cuda_ce_q8_peers {
         }
         ggml_cuda_ce_q8_store(v, &dst[b], lane);
     }
+}
 
 // phase 2b: q8_0 -> fp32, rotated back
+static __global__ void ggml_cuda_ce_q8_dequant(const block_q8_0 * __restrict__ x, float * __restrict__ y,
+                                               int64_t nblocks) {
     const int lane = threadIdx.x % 32;
     for (int64_t b = (int64_t) blockIdx.x * GGML_CUDA_CE_Q8_GROUPS + threadIdx.x / 32; b < nblocks;
          b += (int64_t) gridDim.x * GGML_CUDA_CE_Q8_GROUPS) {
         float v = __half2float(x[b].d) * (float) x[b].qs[lane];
         y[b * QK8_0 + lane] = ggml_cuda_ce_fwht32(v, lane);
     }
+}
 
 // 2-rank single-exchange phase 2: own q8_0 + peer q8_0 -> fp32, rotated back.
 // One quantization rounding per element instead of two (roughly halving KLD), one peer transfer per
@@ -3113,10 +3186,13 @@ static inline unsigned ggml_cuda_ce_q8_grid(int64_t nblocks) {
     return (unsigned) std::max<int64_t>(1, std::min<int64_t>(g, 4096));
 }
 
+static __global__ void ggml_cuda_ce_add_bf16(const nv_bfloat16 * __restrict__ a,
                                              const nv_bfloat16 * __restrict__ b,
+                                             nv_bfloat16 * __restrict__ o, long n) {
     for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
         o[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
     }
+}
 
 // Single-exchange form for 2 ranks (the `ce` arm's fast path).  ITS IMPLEMENTATION IS NOT HERE ANY MORE: it moved
 // to `allreduce-hip.cu` (`ggml_cuda_ar_ce_single_raw`, TODO #461), because the cross-architecture collective
@@ -3170,12 +3246,16 @@ enum ggml_cuda_ce_for { GGML_CUDA_CE_FOR_ALLREDUCE, GGML_CUDA_CE_FOR_REDUCE_SCAT
         // the END, and only if every rank got all three buffers.  Issue #136 (item C): every allocation
         // goes through `ggml_cuda_device_malloc` (the fail-soft choke point) instead of a bare cudaMalloc,
         // so an OOM retires the partial attempt and returns false instead of aborting the process.
+        std::vector<void *> new_buf (nb, nullptr);
+        std::vector<void *> new_tmp (nb, nullptr);
+        std::vector<void *> new_tmp2(nb, nullptr);
         bool ok = true;
             const int dev = (int) comm_ctx->dev_ids[i];
             ok = ggml_cuda_device_malloc(&new_buf [i], need, dev) == cudaSuccess &&
                  ggml_cuda_device_malloc(&new_tmp [i], need, dev) == cudaSuccess &&
                  ggml_cuda_device_malloc(&new_tmp2[i], need, dev) == cudaSuccess;
             if (!ok) {
+                (void) cudaGetLastError();
                 comm_ctx->ce_grow_disabled = true;
                     const int d = (int) comm_ctx->dev_ids[j];
                     if (new_buf [j] != nullptr) comm_ctx->ce_old.push_back({ d, new_buf [j] });
@@ -6088,6 +6168,7 @@ static bool ggml_backend_buft_is_cuda_host_expert(ggml_backend_buffer_type_t buf
 // bisection.
 static bool ggml_cuda_moe_host_offload() {
     static const bool on = [] {
+        const char * e = getenv("GGML_MOE_HOST_OFFLOAD");
         return e == nullptr || atoi(e) != 0;
     }();
     return on;
@@ -6101,10 +6182,12 @@ static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const gg
     // consumer can read the compact arena.  ONLY within the decode band: above it the cache is not
     // involved, and forcing offload there took the >8-token batched decode off its normal path
     // (measured: `llama-batched-bench -npl 16` 137 -> 52 t/s with the cache merely enabled).
+    if (ggml_cuda_moe_host_offload() && op->op == GGML_OP_MUL_MAT_ID) {
         const ggml_tensor * w = op->src[0];
         if (w != nullptr && w->buffer != nullptr && ggml_backend_buft_is_cuda_host_expert(w->buffer->buft)) {
             return true;
         }
+    }
 
     return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 }
@@ -6730,9 +6813,23 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_fattn_stage_bound") == 0) {
+        return (void *) ggml_backend_cuda_fattn_stage_bound;
+    }
+    if (strcmp(name, "ggml_backend_cuda_fattn_stage_used") == 0) {
+        return (void *) ggml_backend_cuda_fattn_stage_used;
+    }
+    if (strcmp(name, "ggml_backend_cuda_h2d_stage_bound") == 0) {
+        return (void *) ggml_backend_cuda_h2d_stage_bound;
+    }
+    if (strcmp(name, "ggml_backend_cuda_h2d_stage_used") == 0) {
+        return (void *) ggml_backend_cuda_h2d_stage_used;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
+    // issue #453 / S2: the rank's own compute stream, so a collective served from another per-arch library is
+    // ordered by stream order instead of by four driver calls per rank per collective.
     }
     if (strcmp(name, "ggml_backend_comm_free") == 0) {
         return (void *)ggml_backend_cuda_comm_free;
@@ -6740,11 +6837,27 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
     }
+    if (strcmp(name, "ggml_backend_comm_reduce_scatter_tensor") == 0) {
+        return (void *)ggml_backend_cuda_comm_reduce_scatter_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_all_gather_tensor") == 0) {
+        return (void *)ggml_backend_cuda_comm_all_gather_tensor;
+    }
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+    if (strcmp(name, "ggml_backend_comm_flush") == 0) {
+        return (void *)ggml_backend_cuda_comm_flush;
+    }
+#endif // defined(_WIN32) && defined(GGML_USE_HIP)
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
         return (void *)ggml_backend_cuda_comm_init_rank;
     }
 #endif // GGML_USE_NCCL
+    // block 07 (r290): the verify-band WMMA iu8 floor (`--wmma-verify N`, opt-in, 0 = off).  Reached through
+    // the registry so libllama/common need no CUDA symbol and no new cross-backend interface member.
+    if (strcmp(name, "ggml_cuda_mmvq_wmma_set_min_cols") == 0) {
+        return (void *) ggml_cuda_mmvq_wmma_set_min_cols;
+    }
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
     }
@@ -6859,8 +6972,15 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
 
     // wip/moe-expert-cache Phase 1a: parse the env, allocate/report the arena (no-op if disabled).
         static bool vmm_st_done = false;
+        if (!vmm_st_done) {
             vmm_st_done = true;
             const char * e = getenv("GGML_CUDA_VMM_REGION_SELFTEST");
+            if (e != nullptr && atoi(e) != 0) {
+                (void) ggml_cuda_vmm_region_available(device);
+                (void) ggml_cuda_vmm_region_selftest(device);
+            }
+        }
+
     ggml_backend_t cuda_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cuda_guid(),
         /* .iface   = */ ggml_backend_cuda_interface,

@@ -179,7 +179,9 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
     for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
         ggml_backend_event_t simple_ev = ggml_backend_event_new(simple_dev);
         if (simple_ev == nullptr) {
+            for (ggml_backend_event_t e : ev_ctx->simple_events) {
                 ggml_backend_event_free(e);
+            }
             delete ev_ctx;
             return nullptr;
         }
@@ -1599,7 +1601,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         const bool kv_mirrored = src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
                 src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
         GGML_ASSERT(kv_split || kv_mirrored);
-        GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_0);
         return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
     };
 
@@ -3703,6 +3704,7 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * 
         }
         // The ring slot request comes from the shared split-size rule, so the slab hole (sized from the
         // same rule, `llama_model::max_host_expert_slice_bytes`) always holds it.
+        void * slot_ptr = simple_backend->iface.stage_buffer(simple_backend, slot, copy_bytes);
         if (slot_ptr == nullptr) {
             return false;
         }
@@ -3776,7 +3778,9 @@ static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
 // allocator) never runs for graphs owned by this backend. Walk the graph for
 // the same structural patterns here so the gallocr keeps the sources alive
 // until the fused kernel's destination is written.
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend,
                                              struct ggml_cgraph * cgraph,
+                                             struct ggml_backend_graph_optimize_params * params) {
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
     backend_ctx->opt_has_eval_callback = params != nullptr && params->has_eval_callback;
 
@@ -3820,6 +3824,7 @@ static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
         }
         i += match.node_count - 1;
     }
+}
 
 // RAII: once a split's child graphs have been launched their kernels hold the staged slot pointers,
 // so the simple tensors can be pointed back at their real data and the slots freed -- on every exit
@@ -4268,6 +4273,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         // consumer reading through its BF16 activation cache are always on the same device.
         {
             struct ggml_backend_graph_optimize_params mark_params = {
+                /* .add_alloc_dep     = */ [](void *, ggml_tensor *, ggml_tensor *) {},
+                // No scratch reservation in the MARKING pass: allocation has already happened, so a marks-only
+                // child must not add deps (see ggml-backend-impl.h).  NULL rather than a stub, so a child that
+                // asks anyway fails its own NULL check instead of silently reserving memory.  (The
+                // alloc-deps pass forwards the scheduler's real params, `add_scratch` included.)
                 /* .add_scratch       = */ nullptr,
                 /* .user_data         = */ nullptr,
                 /* .has_eval_callback = */ backend_ctx->opt_has_eval_callback,
@@ -4961,6 +4971,8 @@ static bool ggml_backend_meta_moe_cache_pool_backed(ggml_backend_t backend, cons
 // wip/flash-next-prefill: the transport selector's input, summed over the children.  A tensor split
 // keeps each device's shard in that device's own arena, so the per-device sums are the aggregate coverage --
 // and the exposure the selector computes from them is the bytes the whole split would pull over N links.
+static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_t * covered, int64_t * host,
+                                                  int64_t * gather_read) {
     GGML_ASSERT(ggml_backend_is_meta(backend));
     if (covered != nullptr) { *covered = 0; }
     if (host != nullptr)    { *host    = 0; }
@@ -4974,6 +4986,7 @@ static bool ggml_backend_meta_moe_cache_pool_backed(ggml_backend_t backend, cons
     if (covered != nullptr) { *covered = cov; }
     if (host != nullptr)    { *host    = all; }
     if (gather_read != nullptr) { *gather_read = rd; }
+}
 
         const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids,
     GGML_UNUSED(slice_off);

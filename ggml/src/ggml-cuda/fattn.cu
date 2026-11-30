@@ -600,6 +600,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // mask, so ncols2 is the largest power of two that DIVIDES the group; everywhere else it is the
     // smallest power of two above the ratio, which is what the delivery's former chain of >4/>2/>1
     // tests computed.  Both are capped by head size (upstream 786da8594).
+    const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
             ncols2 *= 2;
         }
@@ -1556,12 +1557,16 @@ void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
             s.fb_capture++;
             return nullptr;
         }
+        if (ggml_cuda_device_malloc((void **) &s.buf, FATTN_KQ_BLOCKS_REUSE_WORDS*sizeof(uint32_t), ctx.device) != cudaSuccess) {
+            // a cache must never abort a run that would otherwise work: decline and build into the pool
+            (void) cudaGetLastError();
             s.buf = nullptr;
             if (s.fb_nomem++ == 0) {
                 GGML_LOG_WARN("%s: device %d: no 64 KiB for the shared FA KV-group bitmap; building it per layer\n",
                               __func__, ctx.device);
             }
             return nullptr;
+        }
     }
     s.eval   = s.n_eval;
     s.mask   = mask;

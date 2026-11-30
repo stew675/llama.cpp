@@ -2158,6 +2158,9 @@ struct ggml_tensor * ggml_dup_inplace(
         struct ggml_tensor  * a) {
     return ggml_dup_impl(ctx, a, true);
 }
+
+// ggml_all_gather
+
 struct ggml_tensor * ggml_all_gather(
         struct ggml_context * ctx,
         struct ggml_tensor  * a) {
@@ -5743,9 +5746,33 @@ void ggml_flash_attn_ext_set_n_kv_max(
 
 // V3: kq mask derived from compact per-cell/per-token state (see ggml.h)
 void ggml_flash_attn_ext_add_kq_derived(
+        struct ggml_tensor * a,
         struct ggml_tensor * cell_pos,
         struct ggml_tensor * tok_lo,
         struct ggml_tensor * tok_hi) {
+    if (!cell_pos) {
+        a->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] = NULL;
+        a->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO]   = NULL;
+        a->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI]   = NULL;
+        return;
+    }
+
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    // src[5] is the kv_rows form (ggml_flash_attn_ext_rows); the derived form is the fork's top-of-range
+    // slots (GGML_FA_EXT_SRC_KQ_DERIVED_*, above the slots upstream owns and may append to)
+    GGML_ASSERT(a->src[5] == NULL);
+    GGML_ASSERT(a->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] == NULL);
+    GGML_ASSERT(tok_lo != NULL && tok_hi != NULL);
+    GGML_ASSERT(cell_pos->type == GGML_TYPE_I32 && tok_lo->type == GGML_TYPE_I32 && tok_hi->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(cell_pos) && ggml_is_contiguous(tok_lo) && ggml_is_contiguous(tok_hi));
+    // cell_pos indexes the K rows (the cache cells), tok_lo/tok_hi the mask rows (the query tokens)
+    GGML_ASSERT(cell_pos->ne[0] == a->src[1]->ne[1]);
+    GGML_ASSERT(tok_lo->ne[0]   == a->src[0]->ne[1]);
+    GGML_ASSERT(tok_hi->ne[0]   == a->src[0]->ne[1]);
+
+    a->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] = cell_pos;
+    a->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO]   = tok_lo;
+    a->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI]   = tok_hi;
 }
 
 void ggml_flash_attn_ext_set_sinks(
@@ -5853,6 +5880,10 @@ void ggml_flash_attn_ext_add_indexed_bias(
     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
 }
 
+// ggml_flash_attn_qsa: qwen4exp sparse attention over the indexer-selected cells.
+// Attends only over the n_top_k cells that the QSA indexer picked (idx),
+// instead of the whole KV cache.  The mask is the base kq_mask and is
+// gathered in-kernel at the idx positions.
 struct ggml_tensor * ggml_flash_attn_qsa(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
@@ -5926,6 +5957,7 @@ void ggml_hc_mix_set_planar(struct ggml_tensor * a) {
 }
 
 void ggml_flash_attn_qsa_set_packed(
+        struct ggml_tensor * a,
         struct ggml_tensor * packed_keys,
         struct ggml_tensor * packed_values) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_QSA);
@@ -5949,6 +5981,7 @@ void ggml_flash_attn_qsa_set_packed(
 
 // issue #445: the per-token cell column of the derived visibility (cell_vis is [n_kv, n_col, n_stream])
 void ggml_flash_attn_qsa_set_kv_idx(
+        struct ggml_tensor * a,
         struct ggml_tensor * kv_idx) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_QSA);
     if (kv_idx == NULL) {
@@ -5963,6 +5996,7 @@ void ggml_flash_attn_qsa_set_kv_idx(
 }
 
 void ggml_flash_attn_qsa_set_prec(
+        struct ggml_tensor * a,
         enum ggml_prec       prec) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_QSA);
 
@@ -6048,6 +6082,7 @@ struct ggml_tensor * ggml_kv_pool_drop(
 }
 
 void ggml_kv_pool_set_page(
+        struct ggml_tensor * a,
         int                   page_cells) {
     GGML_ASSERT(a->op == GGML_OP_KV_POOL);
     GGML_ASSERT(page_cells > 0);

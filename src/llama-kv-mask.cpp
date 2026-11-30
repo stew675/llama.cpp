@@ -155,7 +155,9 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
     return true;
 }
 
+void llama_kv_cache::set_input_kq_derived(
         ggml_tensor * cell_pos, ggml_tensor * tok_lo, ggml_tensor * tok_hi,
+        const llama_ubatch * ubatch, bool causal_attn) const {
     GGML_ASSERT(ggml_backend_buffer_is_host(cell_pos->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(tok_lo->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(tok_hi->buffer));
@@ -259,7 +261,11 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
         tok_lo_data[ii] = (int32_t) lo + seq_offset(seq_id);
         tok_hi_data[ii] = (int32_t) hi + seq_offset(seq_id);
     }
+}
 // ==============================================================================================
 
+void llama_kv_cache_context::set_input_kq_derived(
         ggml_tensor * cell_pos, ggml_tensor * tok_lo, ggml_tensor * tok_hi,
+        const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_kq_derived(cell_pos, tok_lo, tok_hi, ubatch, causal_attn);
+}

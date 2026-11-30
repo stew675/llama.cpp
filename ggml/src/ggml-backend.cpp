@@ -1607,6 +1607,7 @@ struct ggml_backend_sched {
     bool op_offload;
 
     bool    pipe_on;
+    void *  pipe_base[GGML_SCHED_PIPE_MAX_BUFS];   // the buffers (backend stage slots 0..n-1)
     int     pipe_backend[GGML_SCHED_PIPE_MAX_BUFS];// which backend owns each buffer (device-local!)
     int     pipe_n_ent[GGML_SCHED_PIPE_MAX_BUFS];  // entries laid out in each buffer
     int     pipe_cur;                              // buffer being consumed by the current split
@@ -3170,6 +3171,8 @@ static bool sched_pipe_issue(ggml_backend_sched_t sched, struct ggml_backend_sch
     // memory, and every split records its own backend's free event for the slot it was assigned (see the record after
     // the compute), so this backend's event covers its last reader -- also when the other device's fill was refused
     // and the chain through the other device's events is broken (a serial-path consumer never waits on a copy stream).
+    backend->iface.stage_wait(backend, sched_stage_ev(sched, split->backend_id, buf, false));
+    void * base = backend->iface.stage_buffer(backend, buf, sched->pipe_size);
     if (base == NULL) {
         if (getenv("GGML_SCHED_STAGE_SELECT_DEBUG") != nullptr) {
             static int warned = 0;
