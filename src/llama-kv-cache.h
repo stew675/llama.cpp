@@ -218,6 +218,18 @@ public:
     // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): this cache is WINDOWED, so a spilled
     // prefix can be prefetched into a device staging ring.  False for every cache that is not windowed (and for
     // an active attendance pool), so the graph's declare hook is unreachable on a default run.
+    bool kv_stage_active() const;
+
+    // wip/kv-residency (TODO #118) B-A: the ATTENDANCE POOL.
+    //
+    // The attention KV is kept twice: the MIRROR (`layers[].k`/`v`, pinned host memory, authoritative and
+    // cell-indexed -- every existing path, the writers included, works on it unchanged) and a compact
+    // DEVICE POOL of `n_pages` pages of `page_cells` cells each (`page_cells` == one indexer block, so the
+    // selection's own granularity), with a page table `tbl[block] -> slot`.  A decode step resolves its
+    // selection through the table (`build_kv_pool_resolve`): the missed pages are copied from the mirror,
+    // and the reader gathers K/V at the pool slots (`ggml_flash_attn_qsa_set_kv_idx`).  See
+    // `wip/kv-residency/BA-POOL-DESIGN.md`; the writer rule (mirror always, no invalidation ever) is in
+    // `ggml/src/ggml-cuda/kv-pool.cu`.
     bool has_kv_pool() const;
     uint32_t kv_pool_page_cells() const;
     // the block count one selection can span, i.e. the widest pool a single attention row needs
@@ -481,6 +493,7 @@ private:
     // drop every residency claim (the pages stay valid copies, they just stop being authoritative for
     // their block).  Needed by any path that rewrites cells in place WITHOUT going through the writers:
     // the K-shift (rope/per-token moves) and a state restore.
+    void kv_pool_invalidate();
     // The window / attendance-pool placement, decided once at construction.  Moved out of the constructor into
     // `llama-kv-region.cpp` by patch-restructure T5: the constructor keeps one call line, and a re-base re-places
     // that line instead of re-resolving the feature.
@@ -500,6 +513,8 @@ private:
     void kv_pool_layer_tables(ggml_context * ctx, uint32_t il, ggml_type type_k, ggml_type type_v,
             uint32_t n_embd_k_gqa, uint32_t n_embd_v_gqa, ggml_backend_dev_t dev_layer, bool has_v,
             const char * name_tag);
+    void kv_pool_init_tables(bool no_alloc, const char * func);
+
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
@@ -518,6 +533,8 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+
+    // parked sequences (stream 0 of a unified cache): [first cell, last cell + 1), see seq_park()
     std::map<llama_seq_id, std::pair<uint32_t, uint32_t>> parked;
 
     // the lowest parked cell, or the cache size
@@ -625,6 +642,9 @@ public:
     bool is_streaming(uint32_t n_kv_asked) const;
 
     // wip/adaptive-kv-stream-comparison: this cache is windowed, so its spill can be staged (§2.5)
+    bool kv_stage_active() const override;
+
+    // wip/kv-residency (TODO #118) B-A: see llama_kv_cache::has_kv_pool
     bool has_kv_pool() const;
     // the K/V views of the compact pool (same 4-D layout as get_k/get_v, n_kv = the pool's cells)
     ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;

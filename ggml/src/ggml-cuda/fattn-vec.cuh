@@ -48,6 +48,8 @@ static __global__ void flash_attn_ext_vec(
                             const int *, const int *, const int *,
                             const int, const int,
                             // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.
+                            const fattn_kv_stage_t,
+                            // wip/fa-stage-chunking (TODO #114): MMA-prefill only.
                             float2 *, const int,
         const fattn_bias_indexed bias) {
     ggml_cuda_pdl_lc();

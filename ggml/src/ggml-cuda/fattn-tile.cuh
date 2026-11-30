@@ -1135,6 +1135,9 @@ static __global__ void flash_attn_tile(
                             const int * cell_pos_ptr, const int * tok_lo_ptr, const int * tok_hi_ptr,
                             const int, const int,
                             // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.
+                            const fattn_kv_stage_t,
+                            // wip/fa-stage-chunking (TODO #114): the per-row partial contract is
+                            // MMA-prefill only; the tile kernel keeps its single whole-prefix launch.
         const fattn_bias_indexed bias) {
 #ifdef FLASH_ATTN_AVAILABLE
     using T_K = std::conditional_t<type_K == GGML_TYPE_BF16, nv_bfloat162, half2>;
@@ -1511,8 +1514,6 @@ static __global__ void flash_attn_tile(
                     }
                 }
             }
-#pragma unroll
-#pragma unroll
 
             KQ_sum[0] += KQ_sum_combine[threadIdx.y + ip];
         }
@@ -1523,7 +1524,7 @@ static __global__ void flash_attn_tile(
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             const int jc = jc0 + (threadIdx.y/np)*cpw;
-            const float sink = sinks[head0 + jc % ncols2];
+            const float sink = ((const float *) sinks)[head0 + jc % ncols2];
 
             float KQ_max_new_j = fmaxf(KQ_max[jc0], sink);
             const float KQ_max_scale = expf(KQ_max[jc0] - KQ_max_new_j);

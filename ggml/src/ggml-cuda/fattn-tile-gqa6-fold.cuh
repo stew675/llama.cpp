@@ -656,6 +656,9 @@ static __global__ void flash_attn_tile_gqa6_fold(
                             const int * cell_pos_ptr, const int * tok_lo_ptr, const int * tok_hi_ptr,
                             const int, const int,
                             // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.
+                            const fattn_kv_stage_t,
+                            // wip/fa-stage-chunking (TODO #114): the per-row partial contract is
+                            // MMA-prefill only; the tile kernel keeps its single whole-prefix launch.
                             float2 *, const int,
         // upstream #33063's indexed bias: the fold serves the q8_0 GQA-6 decode shape, which is never a
         // biased op (the fold's dispatch requires a native q8_0 pair and no bias reaches it), so it

@@ -1,4 +1,48 @@
+// The host expert tier's loader side -- block 09's placement (a pinned host master, or the bounded pinned
+// pool in front of it) and the census that reports it.
+//
+// (patch-restructure T5 moved it VERBATIM out of `src/llama-model-loader.cpp`, which keeps upstream's loader
+// plus the seam lines that call in here; T7 split it into one TU per block -- the UMA GTT store (block 15) went
+// `llama-loader-mlock.cpp`, because a block's patch may carry only its own code.)
+//
+// These are `llama_model_loader` members, so the move costs no interface; the helpers they need came along, and
+// `host_experts_available_bytes` is also declared in `llama-model-loader.h` because `load_all_data`'s seam
+// calls it.  The `host_experts_umem` refusal inside `host_expert_selected`/`plan_host_expert_placement` and
+// `set_host_experts_umem` itself arrive with block 14 -- a later block amending an earlier block's file.
+//
+// No behaviour changed.  See `INVARIANTS.md` (r263) and `patches/README.md` block 09 for the design.
 
+#include "llama-model-loader.h"
+
+#include "ggml-alloc.h"
+#include "ggml.h"
+#include "gguf.h"
+#include "llama-hparams.h"
+#include "llama.h"
+
+#include <algorithm>
+#include <array>
+#include <cinttypes>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <regex>
+#include <unordered_set>
+
+static const size_t kiB = 1024;
+static const size_t MiB = 1024*kiB;
+static const size_t GiB = 1024*MiB;
+
+// wip/host-expert-dio-cache Phase 1 (plumbing, inert): the host-expert on-disk source registry and the
+// host-pool enable live in ggml-cuda.  They are routed through the device API (issue #130) instead of a
+// direct forward declaration, because libllama must not reference a ggml-cuda symbol on a backend-DL
+// build (and a Windows DLL only exports what is marked GGML_API).  Both calls are no-ops unless the host
+// pool is requested, and are served by whichever device provides the callback.
+
+// Host-resident expert weights are always pinned (`ROCm_Host`): the GPU reads the host master in
+// place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
+// `--host-experts mmap` mode and the legacy `LLAMA_MMAP_HOST_EXPERTS=0` were removed for RDNA.
 void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, const char * func) {
     if (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_MMAP) {
         LLAMA_LOG_WARN("%s: host_experts_mode=MMAP is unsupported (a pageable host master cannot be read "
@@ -30,17 +74,344 @@ size_t host_experts_available_bytes() {
 int host_expert_layer_of(const std::string & name) {
 }
 void llama_model_loader::set_host_experts_umem(bool on) {
+        return;
 }
 bool llama_model_loader::host_expert_selected(const std::string & name, int layer, int n_layer_trunk) const {
+            continue;
 }
 void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
     // record the tail bound before any early return: `get_tensor`'s `-ncmoe` rule reads it, and a
     // shared-pool device refuses the placement altogether (issue #420)
     n_layer_trunk_tail = n_layer_trunk;
 
+    if (host_experts_plan_done) {
+        return;
+    }
+    host_experts_plan_done = true;
+
+    if (host_experts_umem) {
+        // A shared host/device pool: no host-expert tier at all (see set_host_experts_umem).  The expert
+        // residency knob on such a device is `-lme`, which sizes the registered GTT expert store instead.
+        plan_gtt_expert_store(n_layer_trunk);
+        host_experts_plan_done = false;
+        return;
+    }
+
+    // --- 1. the candidate set and its byte total ------------------------------------------------
+    // The loader owns the whole GGUF index (`weights_map`) before the arch creates a single tensor, which is
+    // what makes a budget decidable at all: which tensors to pin depends on the WHOLE set's hotness, not on
+    // the order the arch happens to visit them in.
+    struct cand_t {
+        std::string name;
+        int         layer = -1;
+        int         n_experts = 0;
+        size_t      host_bytes = 0;
+        size_t      nbytes = 0;
+        int64_t     score = 0;
+    };
+    std::vector<cand_t> cands;
+    size_t total = 0;
+    for (const auto & kv : weights_map) {
+        const std::string & name = kv.first;
+        if (name.find("exps") == std::string::npos) {
+            continue;
+        }
+        const ggml_tensor * t = kv.second.tensor;
+        if (t == nullptr || t->ne[2] < 2) {
+            continue;   // an expert bank only: a `scale`/`bias` side vector has ne[2] == 1
+        }
+        const int layer = host_expert_layer_of(name);
+        if (!host_expert_selected(name, layer, n_layer_trunk)) {
+            continue;
+        }
+        cand_t c;
+        c.name       = name;
+        c.layer      = layer;
+        c.n_experts  = (int) t->ne[2];
+        c.host_bytes = (size_t) t->nb[2];
+        c.nbytes     = ggml_nbytes(t);
+        total += c.nbytes;
+        cands.push_back(std::move(c));
+    }
+    host_experts_total_bytes = total;
+    if (cands.empty()) {
+        // Nothing is hosted (`-ncmoe 0`), or the placement is not one this pre-pass can see: keep the
+        // historical, mode-keyed decision tensor by tensor.
+        host_experts_plan_done = false;
+        host_experts_policy    = "no host expert tensors to place";
+        return;
+    }
+
+    // --- 2. the budget --------------------------------------------------------------------------
+    const size_t avail = host_experts_available_bytes();
+    // `MOE_HOST_LIMIT_FRAC` (default 80) is the AUTO ceiling as a percentage of MemAvailable.  It is a
+    // separate knob from MOE_HOST_POOL_FRAC, which is a percentage of the host EXPERT BYTES (the pool's
+    // size); the two answer different questions and must not share a variable.
+    int frac = 80;
+    if (const char * e = getenv("MOE_HOST_LIMIT_FRAC")) {
+        const int v = atoi(e);
+        if (v > 0 && v <= 100) {
+            frac = v;
+        }
+    }
+    const size_t auto_cap = avail > 0 ? avail * (size_t) frac / 100 : 0;
+    size_t cap = 0;
+    // `-lme N` with N below the host expert set spends the budget PER EXPERT (the pool), not per tensor: a
+    // whole-tensor pinned master is the wrong shape for a partial budget, because MoE routing is spread across
+    // every layer, so no single tensor is hot (measured: 8 064 MiB of pinned whole tensors = 505 prefill / 50
+    // decode against 713 / 57 for a 9 331 MiB pool at 2 devices, and the pool reads its residents in place
+    // since MOE_HOST_POOL_COLD_MULTIDEV).  At or above the set it is the fit case, where a pinned master wins
+    // decode outright (1105 / 72).
+    auto put = [](size_t b) { return (double) b / (1024.0 * 1024.0); };
+    char policy[512];
+    // The tier for a partial budget.  Default: per EXPERT (the pool) below 90 % of the host expert set, whole
+    // TENSORS at or above it.  Measured anchors (2 devices, 35B-A3B, see `wip/host-expert-eager-push/
+    // P5-RESULTS.md` §7): at 86 % of the bytes the two shapes tie on decode (65.6 pool against 65.7 tensors)
+    // while the pool is far better prefill; at 100 % the whole-tensor tier wins decode outright (71.9 against
+    // 63.9), because only a pinned *master* gets the single-launch staging branch and the native fill.  The
+    // exact crossover was not swept -- `MOE_HOST_TIER=pool|tensor` forces either shape, which is the A/B arm.
+    // wip/host-expert-pool-surplus: the POOL is the mechanism at every budget.  Its per-tensor slot count comes
+    // from the budget, and the pool lays itself out as "the complement of the arena first, then the hottest
+    // arena-resident experts while capacity remains" -- so a budget that only covers the complement stays a
+    // bounded complement, and a budget that covers the whole set turns it into a mirror (i.e. `pinned`'s memory
+    // and transport, measured 19 % better prefill than a pinned master and within 0.4-3 % on decode).  The
+    // whole-tensor pinned-master tier is therefore only the explicit `--host-experts pinned` / MOE_HOST_TIER=tensor
+    // escape hatch.
+    const char * tier_env = getenv("MOE_HOST_TIER");
+    const bool force_tensor = tier_env != nullptr && strcmp(tier_env, "tensor") == 0;
+    const bool pinned_masters = force_tensor || host_experts_mode == LLAMA_HOST_EXPERTS_MODE_PINNED;
+    if (!pinned_masters) {
+        for (const auto & c : cands) {
+            host_experts_holes.insert(c.name);
+        }
+        // `auto` in the fit band spends the WHOLE set (that is the mirror = `pinned`'s memory); in the not-fitting
+        // band it keeps the historical `MOE_HOST_POOL_FRAC` sizing, which the pool derives on its own.
+        // `-lme mirror` (-2): the WHOLE set, stated rather than inferred.  It is the same bytes `auto` lands on
+        // in the fit band, but with no MOE_HOST_LIMIT_FRAC and no MOE_HOST_POOL_RAM_PCT in the path -- an
+        // explicit request is the operator's call, and a mirror that does not fit is a consequence of it.
+        const bool   lme_mirror = host_experts_limit_gib == -2;
+        const size_t budget = host_experts_limit_gib > 0
+                            ? (size_t) host_experts_limit_gib * 1024ull * 1024ull * 1024ull
+                            : lme_mirror ? total
+                            : (total <= auto_cap ? total
+                                                 : (auto_cap > 0 ? auto_cap : total));
+        host_experts_cap_bytes = budget;
+        if (host_expert_master_mapped()) {
+            host_experts_pool_holes = true;
+            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                ggml_backend_dev_t d = ggml_backend_dev_get(i);
+                // r273: only `-lme N` / `-lme mirror` is the operator's own number.  `auto`'s resolution is
+                // DERIVED (it applied MOE_HOST_LIMIT_FRAC here, but the pool's own ceiling still gets to speak
+                // for it), and an explicit budget is honoured in full.
+                ggml_backend_dev_moe_cache_set_host_pool_budget(d, budget, host_experts_limit_gib > 0 || lme_mirror);
+                ggml_backend_dev_moe_cache_set_host_pool(d, true);
+            }
+        }
+        // THE REQUEST, not the layout.  The loader runs before a single pool exists, so it cannot know what
+        // the pool will end up holding -- a derived budget is still subject to MOE_HOST_POOL_RAM_PCT when the
+        // first table is built.  Claiming "a MIRROR" here was a claim about the future that the pool then
+        // contradicted (field case: `-lme 70` against a 54 750 MiB set on a 91 GiB box printed MIRROR and
+        // realised 95.3 %).  The pool prints the RESOLVED layout once, at WARN, when the first table is built.
+        // `-lme mirror` is the exception: it names the REQUEST explicitly, so its line says MIRROR.
+        const char * how = lme_mirror
+                             ? "the whole host expert set, stated explicitly -- a MIRROR (every expert resident); "
+                               "no MemAvailable ceiling applies to a budget you asked for"
+                             : budget >= total
+                             ? "the whole host expert set -- a mirror IF the pool can hold it (the pool reports "
+                               "its RESOLVED coverage when it is built)"
+                             : "the arena's complement, plus mirrored residents while capacity lasts";
+        const char * not_applied = host_expert_master_mapped() ? ""
+            : " -- NOT APPLIED: this platform has no usable mmap, so the host experts are a materialised copy";
+        if (lme_mirror) {
+            snprintf(policy, sizeof(policy),
+                     "-lme mirror -> a pinned per-EXPERT pool of a %.1f MiB mirror of a %.1f MiB host expert set: "
+                     "%s%s", put(budget), put(total), how, not_applied);
+        } else if (host_experts_limit_gib > 0) {
+            snprintf(policy, sizeof(policy),
+                     "-lme %lld -> a pinned per-EXPERT pool of %.1f MiB of %.1f MiB: %s, ranked by the heat "
+                     "prior (the masters stay in the model mapping)%s", (long long) host_experts_limit_gib,
+                     put(budget), put(total), how, not_applied);
+        } else {
+            snprintf(policy, sizeof(policy),
+                     "auto -> a pinned per-EXPERT pool of %.1f MiB of %.1f MiB: %s%s", put(budget), put(total), how,
+                     not_applied);
+        }
+        host_experts_policy = policy;
+        LLAMA_LOG_INFO("%s: host experts: %s\n", __func__, host_experts_policy.c_str());
+        return;
+    }
+    if (host_experts_limit_gib > 0) {
+        cap = (size_t) host_experts_limit_gib * 1024ull * 1024ull * 1024ull;
+        snprintf(policy, sizeof(policy),
+                 "-lme %lld -> budget %.1f MiB covers the whole host expert set, so it is spent on whole tensors "
+                 "in descending hotness (the fit case: a pinned master is the fastest decode transport)",
+                 (long long) host_experts_limit_gib, put(cap));
+    } else if (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_PINNED) {
+        cap = SIZE_MAX;
+        snprintf(policy, sizeof(policy), "host_experts_mode=PINNED -> the whole host expert set");
+    } else if (avail == 0) {
+        cap = SIZE_MAX;
+        snprintf(policy, sizeof(policy), "auto: MemAvailable unknown -> the whole host expert set");
+    } else if (total <= auto_cap) {
+        cap = total;
+        snprintf(policy, sizeof(policy),
+                 "auto: the host expert set (%.1f MiB) fits %d%% of MemAvailable (%.1f MiB) -> pin all of it",
+                 put(total), frac, put(auto_cap));
+    } else {
+        cap = 0;
+        snprintf(policy, sizeof(policy),
+                 "auto: the host expert set (%.1f MiB) does NOT fit %d%% of MemAvailable (%.1f MiB) -> no pinned "
+                 "master; every host expert stays in the model mapping and the bounded pinned pool serves the "
+                 "reads (size it with MOE_HOST_POOL_MIB/MOE_HOST_POOL_FRAC)",
+                 put(total), frac, put(auto_cap));
+    }
+    host_experts_policy = policy;
+
+    if (cap == 0) {
+        // The not-fitting band: today's pool-backed master (pageable), which is the mode the pool exists for.
+        // EVERY candidate is a hole -- without this the per-tensor decision would fall through to the pinned
+        // default and pin the whole set, which is exactly what this branch exists to avoid.
+        for (const auto & c : cands) {
+            host_experts_holes.insert(c.name);
+        }
+        if (host_expert_master_mapped()) {
+            host_experts_pool_holes = true;
+            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_get(i), true);
+            }
+        }
+        LLAMA_LOG_INFO("%s: host experts: %s\n", __func__, host_experts_policy.c_str());
+        return;
+    }
+
+    // --- 3. rank by the persisted heat prior, then take what fits --------------------------------
+    ggml_backend_dev_t heat_dev = nullptr;
+    if (!files.empty()) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (d != nullptr && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                ggml_backend_dev_moe_heat_open(d, files.front()->path().c_str());
+                if (heat_dev == nullptr) {
+                    heat_dev = d;
+                }
+            }
+        }
+    }
+    if (heat_dev != nullptr) {
+        for (auto & c : cands) {
+            const int64_t s = ggml_backend_dev_moe_heat_score(heat_dev, c.layer, c.name.c_str(), c.n_experts, c.host_bytes);
+            if (s >= 0) {
+                c.score = s;
+                host_experts_heat_seen = true;
+            }
+        }
+    }
+    if (host_experts_heat_seen) {
+        std::stable_sort(cands.begin(), cands.end(), [](const cand_t & a, const cand_t & b) {
+            return a.score > b.score;
+        });
+    }
+
+    size_t planned = 0;
+    size_t n_pinned = 0;
+    for (const auto & c : cands) {
+        if (planned + c.nbytes > cap) {
+            host_experts_holes.insert(c.name);   // stays in the model mapping; a smaller one below may still fit
+            continue;
+        }
+        host_experts_pinned.insert(c.name);
+        planned += c.nbytes;
+        ++n_pinned;
+    }
+    host_experts_cap_bytes = cap;
+
+    // Holes keep the read-only model mapping and are served either by the bounded pinned pool or, when the
+    // budget is spent, by the per-table bounce ring (the page cache as the source).  The pool is only given
+    // what the budget has left, so `-lme` stays a cap on the whole non-swappable tier rather than a floor.
+    // An explicit `MOE_HOST_POOL=1` / `MOE_HOST_POOL_MIB=N` still forces it on -- that is the A/B arm for
+    // "the same budget spent per EXPERT (the pool) instead of per TENSOR (a pinned master)".
+    if (!host_experts_holes.empty() && host_expert_master_mapped()) {
+        // The spare is normally smaller than one host expert tensor (a whole tensor is 90-176 MiB, and the
+        // budget buys whole tensors), so it cannot fund a useful pool -- and a pool that fits a small fraction
+        // of the holes buys nothing (measured: a 512 MiB or 1 GiB pool is indistinguishable from none).  The
+        // holes therefore read the page cache directly through the per-table bounce ring.  An explicit
+        // `MOE_HOST_POOL=1` / `MOE_HOST_POOL_MIB=N` still turns the pool on, which is the A/B arm for "the
+        // same RAM spent per EXPERT (a pool) instead of per TENSOR (a pinned master)".
+        host_experts_pool_holes = getenv("MOE_HOST_POOL") != nullptr || getenv("MOE_HOST_POOL_MIB") != nullptr;
+        if (host_experts_pool_holes) {
+            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_get(i), true);
+            }
+        }
+    }
+
+    snprintf(policy, sizeof(policy),
+             "%.1f of %.1f MiB pinned (%zu of %zu tensors, %s); %.1f MiB pageable%s",
+             put(planned), put(total), n_pinned, cands.size(),
+             host_experts_heat_seen ? "descending hotness" : "model tensor order (no heat prior)",
+             put(total - planned),
+             host_experts_pool_holes ? " via the bounded pinned pool" : " (per-table bounce ring)");
+    host_experts_policy += ": ";
+    host_experts_policy += policy;
+    LLAMA_LOG_INFO("%s: host experts: %s\n", __func__, host_experts_policy.c_str());
 }
+
 void llama_model_loader::report_host_expert_placement() {
     // wip/apu-expert-gtt P2: the GTT expert store's census, once per load, through the device that owns it (the
     // backend knows the region's realised extent, its registration mode and its huge-page granularity; the
     // loader knows how many slots it placed and how many bytes it read in).
+    if (host_experts_store_buft != nullptr) {
+        ggml_backend_dev_t store_dev = ggml_backend_buft_get_device(host_experts_store_buft);
+        if (store_dev != nullptr) {
+            ggml_backend_dev_gtt_store_report(store_dev, host_experts_store_filled,
+                                              host_experts_store_tables, host_experts_store_slots);
+        }
+    }
+    if (host_experts_total_bytes == 0 && host_experts_pinned.empty() && host_experts_holes_bytes == 0) {
+        return;
+    }
+    // Always at WARN: a user must be able to see which tier they got.  The pageable fallback costs about half
+    // the decode throughput and the only other warning (0008's PINNED HOST ALLOCATION FAILED) fires when a
+    // pinned allocation is refused, not when the policy chose not to pin.
+    //
+    // issue #274: it used to be INFO, which is INVISIBLE at the default verbosity (common/log.cpp maps
+    // GGML_LOG_LEVEL_INFO to LOG_LEVEL_TRACE against a default threshold of LOG_LEVEL_INFO).  The reporter
+    // could see only the WARN lines -- the failures -- and not one of the decisions that produced them.
+    const double mib = 1024.0 * 1024.0;
+    std::string src = "";
+    if (host_experts_sourceable > 0) {
+        // The pool is built per host tensor from this registration; a mismatch against the pageable tensor
+        // count is the first thing a "the pool never appears" report needs to know.
+        src = format(", %zu/%zu pool sources registered", host_experts_sources, host_experts_sourceable);
+        if (host_experts_sources < host_experts_sourceable) {
+            src += " -- the unregistered tensors cannot use the pool (their buffer names no device); the "
+                   "per-table bounce ring serves them";
+        }
+    }
+    LLAMA_LOG_WARN("%s: host experts: pinned %.1f MiB of %.1f MiB (cap %s), pageable %.1f MiB%s%s; %s\n", __func__,
+                   (double) host_experts_pinned_bytes / mib,
+                   (double) host_experts_total_bytes / mib,
+                   host_experts_cap_bytes == SIZE_MAX ? "none (the whole set)"
+                       : (host_experts_cap_bytes == 0 ? "0 (mapping + pool)"
+                                                      : format("%.1f MiB", (double) host_experts_cap_bytes / mib).c_str()),
+                   (double) host_experts_holes_bytes / mib, src.c_str(),
+                   host_experts_plan_done && !host_expert_master_mapped() && host_experts_holes_bytes > 0
+                       ? " -- realised as the PINNED host master, because this platform builds no model mapping "
+                         "(the `pageable` figure above is the plan's hole set, not the backing)"
+                       : "",
+                   host_experts_policy.empty() ? "legacy mode-keyed placement" : host_experts_policy.c_str());
+
+    // TODO #333: the tier's residency is decided HERE, not by `--load-mode`, and a host tier is wired by
+    // necessity -- so say it once, where the tier is reported, instead of letting an operator conclude that the
+    // load mode's `mlock` is what keeps the host experts resident (or that leaving it off lets them be reclaimed
+    // under the device).  What `mlock` does buy is the tensors the CPU reads (a CPU-only or partly CPU-offloaded
+    // run) and the load itself; those are ordinary mapped tensors and are pinned by the loader.
+    LLAMA_LOG_INFO("%s: the host-expert tier is PINNED BY NECESSITY whatever --load-mode says: an RDNA GPU has "
+                   "no XNACK, so a device read of a host-resident expert must come from a page the kernel has "
+                   "already made resident (%s), and every device read of the tier is served from it.  "
+                   "`--load-mode mlock`/`mmap+mlock` therefore adds nothing for the host experts -- the pin it "
+                   "buys belongs to the tensors the CPU reads (a CPU-only or partly CPU-offloaded run) and to "
+                   "the load itself.\n", __func__,
+                   host_experts_holes_bytes > 0 ? "the bounded pinned pool in front of the pageable hole set"
+                                               : "the pinned host master (ROCm_Host)");
 }

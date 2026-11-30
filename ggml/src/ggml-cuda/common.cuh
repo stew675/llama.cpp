@@ -1658,13 +1658,32 @@ void     ggml_cuda_graph_mem_freed(int device);
 //               KV layer (the §2.2 protocol).
 //   capture_close() -- see the definition: ROCm refuses a capture whose forked copy stream was never
 //               RE-JOINED, and the last fill's reader is the next step.
+struct ggml_backend_cuda_context;
+bool ggml_cuda_kv_stage_begin(ggml_backend_cuda_context & cuda_ctx, const void * k_data, const void * v_data,
+        int64_t n_kv_rows, const char ** k_stage, const char ** v_stage, int * n_stage);
+void ggml_cuda_kv_stage_end(ggml_backend_cuda_context & cuda_ctx);
+bool ggml_cuda_kv_stage_graphs_declined();
+void ggml_cuda_kv_stage_capture_begin(ggml_backend_cuda_context * cuda_ctx);
+void ggml_cuda_kv_stage_capture_close(ggml_backend_cuda_context * cuda_ctx);
 
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+
+    // Is [`ptr`, `ptr` + `size`) the pool's NEWEST live allocation, i.e. does it END at the pool's top?
+    // `ggml_cuda_pool_vmm` is a bump stack whose `free` asserts LIFO, so a *cached* block (the per-graph caches
+    // below) may only be released when nothing was allocated above it.  The caches cannot know that (`pool_stack`
+    // tracks only its own entries, while every plain `ggml_cuda_pool_alloc` is invisible to it), so the pool
+    // answers.  `true` is the honest default for the pools that tolerate an arbitrary free order (legacy, debug).
+    virtual bool is_newest(const void * /*ptr*/, size_t /*size*/) const { return true; }
+
+    // wip/slab-transient-absorption (step 2b): the "pinned / never wide" escape hatch.  While the slab's
+    // wide (prefill) band is armed, a large pool allocation is served from it instead of the pool; the band
     // is RELEASED at the prefill -> decode transition (its bytes go back to the arena), so anything that
+    // must outlive one graph -- the MMB activation cache/slots, the allreduce BF16 scratch -- must opt out
+    // or it would be a use-after-free.  Returns the PREVIOUS state so a guard can restore it.
     virtual bool set_wide_routing(bool /*on*/) { return true; }
 };
 
@@ -3072,17 +3091,31 @@ struct ggml_backend_cuda_context {
     // accumulated across a `-sm layer` prefill graph (GitHub issue #290).  `size`/`kind` exist so
     // `pool_stack_census()` can report what a graph retained.
     enum pool_stack_kind { POOL_STACK_MMB = 0, POOL_STACK_BF16, POOL_STACK_HC, POOL_STACK_KIND_COUNT };
-    struct pool_stack_entry { void * obj; void (*del)(void *); size_t size; unsigned char kind; bool dead; };
+    // `obj` is the host-side wrapper the `del` callback destroys; `dev` is the DEVICE buffer inside it, which is
+    // what the pool's LIFO is about (the two are different address spaces -- handing the wrapper to the pool would
+    // compare a heap pointer against a device VA and defer every release).
+    struct pool_stack_entry { void * obj; void * dev; void (*del)(void *); size_t size; unsigned char kind; bool dead; };
     std::vector<pool_stack_entry> pool_stack;
     // Census counter (see pool_stack_census): hc_combine_norm base copies MADE since the previous census, so
     // `hc_live=0` can be told apart from an arm that never makes a copy at all.
     size_t pool_stack_hc_made = 0;
 
-    void pool_stack_push(void * obj, void (*del)(void *), size_t size, pool_stack_kind kind) {
-        pool_stack.push_back({ obj, del, size, (unsigned char) kind, false });
+    void pool_stack_push(void * obj, void * dev, void (*del)(void *), size_t size, pool_stack_kind kind) {
+        pool_stack.push_back({ obj, dev, del, size, (unsigned char) kind, false });
     }
     void pool_stack_pop_dead() {
+        ggml_cuda_pool & p = pool();
         while (!pool_stack.empty() && pool_stack.back().dead) {
+            // A kill only frees the block when it is REALLY the pool's newest allocation.  `pool_stack` holds
+            // the cached blocks and cannot see the plain `ggml_cuda_pool_alloc` temporaries of every caller, so
+            // "top of the stack" is not "top of the pool": the BF16 src1 cache block can be the graph's FIRST
+            // allocation (a fused producer fills it at the first statement) while a later `mul_mat_id` holds
+            // three plain blocks above it, and the clear at ITS exit would then free offset 0 below them -- the
+            // r414 class again, measured on gfx1201 as TODO #444's `pool free OUT OF ORDER` abort.  A block that
+            // is not the newest stays dead and is drained (top first) by `pool_stack_release_all` at graph end.
+            if (!p.is_newest(pool_stack.back().dev, pool_stack.back().size)) {
+                break;
+            }
             pool_stack.back().del(pool_stack.back().obj);
             pool_stack.pop_back();
         }
@@ -3188,7 +3221,7 @@ struct ggml_backend_cuda_context {
         }
         bf16_src1_cache_clear();
         auto * buf = new ggml_cuda_pool_alloc<nv_bfloat16>(pool(), n);
-        pool_stack_push(buf, bf16_src1_buf_del, (size_t) n * sizeof(nv_bfloat16), POOL_STACK_BF16);
+        pool_stack_push(buf, (void *) buf->get(), bf16_src1_buf_del, (size_t) n * sizeof(nv_bfloat16), POOL_STACK_BF16);
         c.buf       = std::unique_ptr<ggml_cuda_pool_alloc<nv_bfloat16>>(buf);
         c.src1      = root;
         c.data      = root->data;

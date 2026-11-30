@@ -130,6 +130,7 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         # (option 1, the maintainer's priority) is typed instances for both families, so the mma
         # family's runtime K/V dispatch is gone with its untyped names -- its files carry the
         # combination like the others, and per-pair instances cost ~+50 % of the mma compile volume
+        # (D104-PORT.md's measured table), which the priority explicitly accepts.
         file(GLOB TILE_SRCS "${DIR}/template-instances/fattn-tile-instance-${COMBINATION}*.cu")
         if (NOT TILE_SRCS)
             message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")

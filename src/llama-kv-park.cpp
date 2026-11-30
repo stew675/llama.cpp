@@ -24,6 +24,7 @@
 // to end (its mechanism, the `common_memory` wrappers and the server's idle-slot policy), so it is block 12's
 // TU.  Moved VERBATIM; the group's only dependency is its own `LLAMA_KV_PARK_DEBUG` reader.
 //
+// The one edge out of this block is `park_move` -> `kv_pool_invalidate()` (block 14): a park rewrites cells in
 // place, so the attendance pool's residency claims must be dropped.  That edge is the row in
 // `patches/BLOCK-CLOSURE-ALLOW.tsv`.
 
@@ -138,6 +139,7 @@ void llama_kv_cache::park_move(uint32_t src, uint32_t dst, uint32_t n) {
 
     // wip/kv-residency (TODO #118) B-A: a park moves cells in place (a copy, not a writer), so the pool's
     // residency claims no longer describe the mirror.
+    kv_pool_invalidate();
 }
 
 // the cells of seq_id in stream 0, when they form one run that holds no other sequence: [lo, hi); else lo == hi
@@ -190,7 +192,9 @@ static std::pair<uint32_t, uint32_t> llama_kv_cache_seq_run(const llama_kv_cells
 }
 
 bool llama_kv_cache::seq_park(llama_seq_id seq_id) {
+    if (!can_park()) {
         return false;
+    }
 
     // wip/kv-residency (TODO #118): a park MOVES cells, and park_bound() is the top of the CACHE -- above the cell
     // watermark a growable/windowed region has mapped.  The move is `ggml_backend_tensor_copy` (the copy engine),

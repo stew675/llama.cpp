@@ -557,6 +557,9 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
 template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, bool use_sparse,
          bool use_indices = false>
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+        const int el_off, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
+        // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the staged prefix of THIS operand, and how many
+        // rows it holds.  Empty (nullptr / 0) on every launch that has no stage -- today's default.
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     // The minimum granularity is 16 bytes, i.e. GGML_CUDA_FA_Q8_CHUNK elements.
     constexpr int h2_per_chunk = 16/sizeof(half2);
@@ -593,6 +596,8 @@ template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa
                 const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
                 __align__(16) half2 tmp[h2_per_chunk];
+                    const char * const __restrict__ row =
+                        fattn_kv_row(KV, stage, n_stage, i_KV) + (size_t) i_KV*stride_KV;
                     const int el = el_off + k*h2_per_chunk*2;
                         ggml_cuda_fattn_dequantize_q8_0_chunk(row, el, tmp);
                         ggml_cuda_fattn_dequantize_q4_0_chunk(row, el, tmp);
@@ -615,6 +620,8 @@ template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa
     // 6: max  1*16= 16 bytes,   8 half
 template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, bool use_sparse, bool use_indices = false>
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+        const int el_off, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
+        // the staged prefix of this operand (see flash_attn_ext_f16_load_tile_native)
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     // The minimum granularity is 16 bytes, i.e. GGML_CUDA_FA_Q8_CHUNK 2-byte elements.
     constexpr int h2_per_chunk = 16/sizeof(half2);
@@ -655,6 +662,7 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
                 if ((use_sparse ? i_KV >= 0 : true) && (!oob_check || i < i_sup)) {
                     // el_off counts elements within the row and a bf16 element is 2 bytes, so the
                     // chunk at (el_off + k*h2_per_chunk*2) starts at 2*el_off + 16*k bytes.
+                    ggml_cuda_memcpy_1<16>(tmp_bf, fattn_kv_row(KV, stage, n_stage, i_KV) + (size_t) i_KV*stride_KV + (el_off + k*h2_per_chunk*2)*2);
 #pragma unroll
                     for (int l = 0; l < h2_per_chunk; ++l) {
                         tmp[l] = __float22half2_rn(ggml_cuda_cast<float2>(tmp_bf[l]));
@@ -679,15 +687,28 @@ template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa
          bool use_indices>
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
+        const int kv_native_type,
+        // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the staged prefix of THIS operand.  It is only
+        // ever non-empty on the NATIVE arms below -- an operand the launcher staged into the F16 arena has
+        // no region rows to stage, so its row base is the arena and the stage does not apply to it.
+    // The launcher's per-operand decision is WHETHER this operand is native; the instance's own type
+    // says WHICH arm reads it.  For every pair the host dispatch compiles, the two agree -- the launch
+    // passes the instance's native code as kv_native_kernel, so a mismatched operand reads NONE here
+    // and takes the F16 path below (with the classic conversion the launcher then performs).
+    // T-30's structure is untouched: this whole function is the DENSE arm (inlined, `use_indices`
+    // false, so `k_VKQ_0 + i` stays affine) and flash_attn_ext_f16_load_tile_rows is the __noinline__
+    // row-list arm.
     if (kv_native_type != FATTN_KV_NATIVE_NONE) {
         if constexpr (ggml_cuda_fattn_native_type_from_kernel<type_KV>() != FATTN_KV_NATIVE_NONE) {
             // V4 / issue #30 item 2: dequantize the raw quantized source instead of reading the F16
             // staging copy.
             flash_attn_ext_f16_load_tile_native<type_KV, stride_tile, swz, nwarps, nbatch_fa, oob_check, use_sparse, use_indices>
+                (KV_native, tile_KV, D2, stride_KV_native, el_off, k_VKQ_0, i_sup, indices, stage, n_stage);
             return;
         } else if constexpr (type_KV == GGML_TYPE_BF16) {
             // Block 15: convert the bf16 source while staging instead of reading the F16 staging copy.
             flash_attn_ext_f16_load_tile_bf16<stride_tile, swz, nwarps, nbatch_fa, oob_check, use_sparse, use_indices>
+                (KV_native, tile_KV, D2, stride_KV_native, el_off, k_VKQ_0, i_sup, indices, stage, n_stage);
             return;
         }
     }
@@ -768,16 +789,35 @@ template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa
         // 5: max  2*16= 32 bytes,  16 half
         // 6: max  1*16= 16 bytes,   8 half
 template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
+static __device__ __noinline__ void flash_attn_ext_f16_load_tile_rows(
         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
+        const int kv_native_type, const char * const __restrict__ stage, const int n_stage) {
     flash_attn_ext_f16_load_tile_impl<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, true>
+        (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type,
+         stage, n_stage);
+}
+
+// The one entry the kernel uses: pick the loader specialisation once per tile load, not per 16-byte chunk.
 template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
+static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
+        const int kv_native_type, const char * const __restrict__ stage, const int n_stage) {
+    if (use_sparse || indices != nullptr) {
         flash_attn_ext_f16_load_tile_rows<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+            (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type,
+             stage, n_stage);
+    } else {
         flash_attn_ext_f16_load_tile_impl<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, false>
+            (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type,
+             stage, n_stage);
+    }
+}
+
+// kq_derived_t is defined in fattn-common.cuh (shared with the tile kernel).
 template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
@@ -932,15 +972,28 @@ struct flash_attn_ext_f16_band_batch {
 };
 
 template<int nwarps, int nbatch_fa, int D2, bool oob_check>
+static __device__ __forceinline__ void flash_attn_ext_f16_band_fetch(
         flash_attn_ext_f16_band_batch<nwarps, nbatch_fa, D2> & batch, const char * const __restrict__ KV, const int stride_KV,
+        const int el_off, const int k_VKQ_0, const int i_sup,
+        // wip/adaptive-kv-stream-comparison: the staged prefix of this operand (see fattn_kv_row)
+        const char * const __restrict__ stage, const int n_stage) {
     using batch_t = flash_attn_ext_f16_band_batch<nwarps, nbatch_fa, D2>;
     static_assert(nbatch_fa*batch_t::chunks_per_row % (nwarps*32) == 0, "bad band batch");
     const int tid = threadIdx.y*32 + threadIdx.x;
 #pragma unroll
+    for (int j = 0; j < batch_t::chunks_per_thread; ++j) {
         const int c = tid + j*nwarps*32;
         const int i = c / batch_t::chunks_per_row;
         const int k = c % batch_t::chunks_per_row;
         batch.ok[j] = !oob_check || i < i_sup;
+        if (batch.ok[j]) {
+            ggml_cuda_fattn_load_q8_0_chunk(
+                fattn_kv_row(KV, stage, n_stage, k_VKQ_0 + i) + (size_t) (k_VKQ_0 + i)*stride_KV,
+                el_off + k*GGML_CUDA_FA_Q8_CHUNK, batch.raw[j]);
+        }
+    }
+}
+
 template<int stride_tile, int nwarps, int nbatch_fa, int D2>
 static __device__ __forceinline__ void flash_attn_ext_f16_band_stage(
         const flash_attn_ext_f16_band_batch<nwarps, nbatch_fa, D2> & batch, half2 * const __restrict__ tile_KV) {
@@ -1091,16 +1144,38 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     const bool band_q8 = band_fetch && band_on;
 
     const int k_VKQ_0 = kb0 * nbatch_fa;
+    if constexpr (band_fetch && !band_cross) {
+        if (band_q8) {
 #pragma unroll
+            for (int t = 0; t < band_depth; ++t) {
                 flash_attn_ext_f16_band_fetch<nwarps, nbatch_fa, nbatch_K2, false>
+                    (band_ring[t], kv_native.K, kv_native.stride_K, 2*t*nbatch_K2, k_VKQ_0, nbatch_fa,
+                     kv_native.K_stage, kv_native.n_stage);
+            }
+        }
+    }
+
+    // Batch s of the iteration (K batches, then V batches) has been staged: fetch batch s + band_depth of the stream into
+    // the ring slot it freed, from this iteration or from the next one.
+    auto band_advance = [&](const int s) {
+        if constexpr (band_fetch) {
             const int t  = s + band_depth;
             const int tb = t % (n_band_K + n_band_V);
             const int kv = t < n_band_K + n_band_V ? k_VKQ_0 : band_kb0_next*nbatch_fa;
             if (t >= n_band_K + n_band_V && (!band_cross || band_kb0_next < 0)) {
                 return;
             }
+            if (tb < n_band_K) {
                 flash_attn_ext_f16_band_fetch<nwarps, nbatch_fa, nbatch_K2, false>
+                    (band_ring[t % band_depth], kv_native.K, kv_native.stride_K, 2*tb*nbatch_K2, kv, nbatch_fa,
+                     kv_native.K_stage, kv_native.n_stage);
+            } else {
                 flash_attn_ext_f16_band_fetch<nwarps, nbatch_fa, nbatch_V2, false>
+                    (band_ring[t % band_depth], kv_native.V, kv_native.stride_V, 2*(tb - n_band_K)*nbatch_V2, kv, nbatch_fa,
+                     kv_native.V_stage, kv_native.n_stage);
+            }
+        }
+    };
 #if defined(TURING_MMA_AVAILABLE)
     T_C_KQ KQ_C[nbatch_fa/(np*(cols_per_warp == 8 ? T_C_KQ::I : T_C_KQ::J))];
 #elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
@@ -1117,6 +1192,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         cp_async_wait_all();
         __syncthreads();
         flash_attn_ext_f16_load_tile<type_V, stride_tile_V, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+            (V_h2, tile_V, nbatch_V2, stride_V, k_VKQ_0, k_VKQ_sup, indices,
+             kv_native.V, kv_native.stride_V, 0, kv_native.type_V, kv_native.V_stage, kv_native.n_stage);
     } else {
         // the sparse mask values are gathered per element, always load them synchronously
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
@@ -1159,6 +1236,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
             if (!staged) {
                 flash_attn_ext_f16_load_tile<type_K, stride_tile_K, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+                    (K_h2 + k0_start, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices,
+                     kv_native.K, kv_native.stride_K, 2*k0_start, kv_native.type_K,
+                     kv_native.K_stage, kv_native.n_stage);
                 if (use_cp_async) {
                     cp_async_wait_all();
                 }
@@ -1497,6 +1577,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     (mask_h, tile_mask, stride_mask, k_VKQ_0 + nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived);
             }
             flash_attn_ext_f16_load_tile<type_K, stride_tile_K, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+                (K_h2, tile_K, nbatch_K2, stride_K, k_VKQ_0 + nbatch_fa, k_VKQ_sup, indices,
+                 kv_native.K, kv_native.stride_K, 0, kv_native.type_K, kv_native.K_stage, kv_native.n_stage);
         }
     }
 
@@ -1522,6 +1604,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 }
                 if (!staged) {
                     flash_attn_ext_f16_load_tile<type_V, stride_tile_V, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+                        (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices,
+                         kv_native.V, kv_native.stride_V, i0_start, kv_native.type_V,
+                         kv_native.V_stage, kv_native.n_stage);
                     if (use_cp_async) {
                         cp_async_wait_all();
                     }
@@ -1984,8 +2069,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived);
         }
         flash_attn_ext_f16_load_tile<type_K, stride_tile_K, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+            (K_h2, tile_K, nbatch_K2, stride_K, kb0*nbatch_fa, k_VKQ_sup, indices,
+             kv_native.K, kv_native.stride_K, 0, kv_native.type_K, kv_native.K_stage, kv_native.n_stage);
     }
 
+    // kb0_start < kb0_stop for every stream-k block, so the last iter can be executed unconditionally.
+    // Only a band block (kb0_step > 1, round-robin KV split) can own no iteration at a short KV; it then
+    // skips the loop and writes the neutral partial (max -FLT_MAX/2, rowsum 0, VKQ 0) the fixup ignores.
     if (kb0 < kb0_stop) {
     if constexpr (ncols2 == 1 || use_sparse) {
         constexpr bool oob_check = true;
@@ -2039,8 +2129,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         // Always the ring's own address (a runtime choice between it and nullptr would keep the ring out of registers).
         void * const band_ring_v = band_ring;
         static_assert(band_depth <= (DKQ/2)/nbatch_K2, "the prologue fetches K batches only");
+        auto band_prologue = [&](const int kb0_first) {
+            if constexpr (band_depth == 1) { // only the cross-iteration stream starts here (see flash_attn_ext_f16_band_depth)
+                if (band_q8) {
 #pragma unroll
+                    for (int t = 0; t < band_depth; ++t) {
                         flash_attn_ext_f16_band_fetch<nwarps, nbatch_fa, nbatch_K2, false>
+                            (band_ring[t], kv_native.K, kv_native.stride_K, 2*t*nbatch_K2, kb0_first*nbatch_fa, nbatch_fa,
+                             kv_native.K_stage, kv_native.n_stage);
+                    }
+                }
+            }
+        };
+
         if (kq_blocks != nullptr) {
           if constexpr (band_depth == 1) {
             // The next iteration is the next KV block that is not fully masked (the stream continues into it).
@@ -2564,6 +2665,11 @@ static __global__ void flash_attn_ext_f16(
         const int kv_native_K, const int kv_native_V,
         // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the overlapped KV stage (see fattn_kv_stage_t and
         // fattn_kv_row).  Empty on every launch with no stage, which is every default run.
+        const fattn_kv_stage_t kv_stage,
+        // wip/fa-stage-chunking (TODO #114): non-null enables the per-row partial contract -- every
+        // block publishes (unnormalized numerator, max, rowsum) for its rows here (element-major) and
+        // the launcher merges KV chunks.  nullptr = the shipping behaviour, bit-identical.  `kv_start`
+        // is the first KV row of the launched extent in the whole op's cell space (0 unless chunked).
         const fattn_bias_indexed bias) {
     GGML_UNUSED(bias); // biased ops are never dispatched to the mma kernel
     ggml_cuda_pdl_sync(); // TODO optimize placement
@@ -2680,9 +2786,17 @@ static __global__ void flash_attn_ext_f16(
                 mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
             float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
+            const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) (V + (s23*sequence + s22*z_KV));
+            // wip/adaptive-kv-stream-comparison: the stage bases take the SAME (sequence, head) rebase
+            // the native bases do (empty on every launch with no ring, i.e. the whole default set).
+            const fattn_kv_stage_t kv_stage_blk = fattn_kv_stage_rebase(kv_stage, V_is_K_view,
+                s13*sequence + s12*z_KV, s23*sequence + s22*z_KV);
+            const fattn_kv_native_t kv_native = {
                 kv_native_K ? K + (s13*sequence + s12*z_KV) : nullptr,
                 kv_native_V ? V + (s23*sequence + s22*z_KV) : nullptr,
                 kv_native_K, kv_native_V,
+                kv_stage_blk.K, kv_stage_blk.V, kv_stage_blk.n_rows,
+            };
             const float * sinks_f = sinks ? (const float *) sinks + zt_Q : nullptr;
             const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
             // The packed fully-masked group bitmap of this (Q stream, query tile), when the launcher
@@ -2762,9 +2876,14 @@ static __global__ void flash_attn_ext_f16(
 
         const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;
         const float * sinks_f = sinks ? sinks + zt_Q : nullptr;
+        const fattn_kv_stage_t kv_stage_blk = fattn_kv_stage_rebase(kv_stage, V_is_K_view,
+            s13*sequence + s12*z_KV, s23*sequence + s22*z_KV);
+        const fattn_kv_native_t kv_native = {
             kv_native_K ? K + (s13*sequence + s12*z_KV) : nullptr,
             kv_native_V ? V + (s23*sequence + s22*z_KV) : nullptr,
             kv_native_K, kv_native_V,
+            kv_stage_blk.K, kv_stage_blk.V, kv_stage_blk.n_rows,
+        };
         const float * sinks_f = sinks ? (const float *) sinks + zt_Q : nullptr;
         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
@@ -2843,9 +2962,17 @@ static __global__ void flash_attn_ext_f16(
 
     const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;
     const float * sinks_f = sinks ? sinks + zt_Q : nullptr;
+    const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) (V + (s23*sequence + s22*z_KV));
+    // wip/adaptive-kv-stream-comparison: the stage bases take the SAME (sequence, head) rebase
+    // the native bases do (empty on every launch with no ring, i.e. the whole default set).
+    const fattn_kv_stage_t kv_stage_blk = fattn_kv_stage_rebase(kv_stage, V_is_K_view,
+        s13*sequence + s12*z_KV, s23*sequence + s22*z_KV);
+    const fattn_kv_native_t kv_native = {
         kv_native_K ? K + (s13*sequence + s12*z_KV) : nullptr,
         kv_native_V ? V + (s23*sequence + s22*z_KV) : nullptr,
         kv_native_K, kv_native_V,
+        kv_stage_blk.K, kv_stage_blk.V, kv_stage_blk.n_rows,
+    };
     const float * sinks_f = sinks ? (const float *) sinks + zt_Q : nullptr;
     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
