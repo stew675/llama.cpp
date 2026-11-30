@@ -246,7 +246,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        auto * upd = build_lora_mm(w, u);
+        streams = ggml_add(ctx0, upd, build_lora_mm(mix, streams));
     };
 
     for (int il = 0; il < n_layer; ++il) {
@@ -387,6 +388,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
 
     auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
     qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    // Launch grouping (LLAMA_NC_GDN_ORDER=0: the plain build order): the output gate and the alpha / beta projections
+    // first with their chains right after them, then q, k, v right before their concats.  The backend's row concat then
+    // runs {wg, alpha, beta} (with the gate / beta epilogue) and {q, k, v} as one launch each.  Only the node order
+    // changes, every value is the same.
     static const bool order = [] { const char * e = getenv("LLAMA_NC_GDN_ORDER"); return e == nullptr || atoi(e) != 0; }();
     auto * z     = build_lora_mm(l.wg, x);
     auto * alpha = build_lora_mm(l.ssm_alpha, x);

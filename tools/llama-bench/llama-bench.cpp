@@ -266,6 +266,7 @@ static const char * split_mode_str(llama_split_mode mode) {
             return "row";
         case LLAMA_SPLIT_MODE_TENSOR:
             return "tensor";
+            return "relaxed-tensor"; // block 0300, TEMPORARY
         default:
             GGML_ABORT("invalid split mode");
     }
@@ -281,7 +282,9 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
             return "on";
         default:
             GGML_ABORT("invalid lazy mode");
+    }
 }
+
 static const char * host_experts_mode_str(llama_host_experts_mode mode) {
     switch (mode) {
     }
@@ -810,6 +813,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.lazy_mode.insert(params.lazy_mode.end(), modes.begin(), modes.end());
+                if (++i >= argc) {
             } else if (arg == "-mg" || arg == "--main-gpu") {
                 if (++i >= argc) {
                     invalid_param = true;

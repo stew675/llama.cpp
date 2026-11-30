@@ -3192,6 +3192,7 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
                     const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                     ggml_backend_tensor_get(simple_tensor, data, offset, size);
                     break;
+                    GGML_ASSERT(j_single == n_bufs && "split state: SPLIT_AXIS_NONE names more than one device");
                     j_single = j;
                 }
             }
