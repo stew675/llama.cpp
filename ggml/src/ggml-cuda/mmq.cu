@@ -295,6 +295,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_tensor * dsts[] = { dst0, dst1 };
     const ggml_tensor * src1 = dst0->src[1];
     // upstream a38695013: src[2] is the weight scale on a dense MUL_MAT, ids only on MUL_MAT_ID
+    const ggml_tensor * ids = ids_o ? ids_o : (dst0->op == GGML_OP_MUL_MAT_ID ? dst0->src[2] : nullptr);
     const ggml_tensor * src0 = src0s[0];
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32);

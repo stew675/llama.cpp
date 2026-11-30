@@ -32,6 +32,8 @@
 #include "ggml-cuda/fattn-qsa.cuh"
 #include "ggml-cuda/kv-pool.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/gdn-conv.cuh"
+#include "ggml-cuda/gdn-conv-store.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
@@ -41,6 +43,7 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/ggml-cuda-gdn-arms.cuh"   // the GDN family's SSM fusion arms (patch-restructure T4: H-1)
 #include "ggml-cuda/mmvq-wmma.cuh"
 #include "ggml-cuda/mmf32.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -7014,6 +7017,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     bool deferrable;
                             GGML_ABORT("GDN gather index mismatch at node %d (%s): index %d, walk %d",
                                        i, node->name, (int) deferrable, (int) !deferrable);
+                    if (!deferrable && gdn_gather_index_mode != 0) {
+                        deferrable = ggml_cuda_gdn_store_gather_deferrable(cgraph, i, gdn_gather_index);
+                    }
                     if (deferrable) {
                         cuda_ctx->gdn_deferred_gathers.push_back(node);
                         continue;

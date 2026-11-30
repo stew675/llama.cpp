@@ -299,6 +299,7 @@ public:
     // expert cache's verify band when the arena is live (`common` clamps a draftless speculator to
     // `band - 1`), and reserving the unclamped width would take ~5 GiB of arena for a verify the band
     // forbids.  Returns `cparams.n_rs_seq + 1` when there is no band (no arena: nothing to reserve for).
+    uint32_t verify_batch_width() const;
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
