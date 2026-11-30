@@ -197,6 +197,18 @@ public:
 
 // ping-pong destination row (write_slot * n_seq + seq_id) for MTP draft device h buffer (M4-D)
 class llm_graph_input_draft_dst_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_draft_dst_rows(const int32_t * slot_ptr, int32_t n_seq)
+        : slot_ptr(slot_ptr), n_seq(n_seq) {}
+    virtual ~llm_graph_input_draft_dst_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * idxs = nullptr; // I64 [n_batch]
+    const int32_t * slot_ptr = nullptr;
+    const int32_t   n_seq    = 0;
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -358,6 +370,8 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    // rollback snapshots: the rows of planes 1..n_rs_seq of the source cells of the extra states, plane-major, so
+    // a moved extra state keeps its snapshots (nullptr without snapshots or extra states)
     ggml_tensor * s_copy_extra = nullptr; // I32 [n_rs_seq * (n_rs - n_seqs)]
 
     // fill s_copy_extra
@@ -972,6 +986,9 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    bool            h_nextn_draft_write = false;   // M4-D: write h_nextn rows into ping-pong draft buffer
+    const int32_t * h_nextn_draft_slot  = nullptr; // live pointer to active write slot (0 or 1)
+    int32_t         h_nextn_draft_n_seq = 0;       // stride (n_seq_max) per ping-pong slot
     bool nextn_tail_skip        = false;   // skip unmasked full-row nextn tail & device write when every row is unneeded
     const llama_weight_scales * w_scales = nullptr;
 
@@ -1078,9 +1095,12 @@ struct llm_graph_params {
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
-            h_nextn_dev   == other.h_nextn_dev   &&
-            h_nextn_src   == other.h_nextn_src   &&
+            h_nextn_dev         == other.h_nextn_dev         &&
+            h_nextn_src         == other.h_nextn_src         &&
+            h_nextn_draft_write == other.h_nextn_draft_write &&
+            nextn_tail_skip     == other.nextn_tail_skip     &&
             model == other.model &&
+            // (`arch` is not compared any more: the model pointer above already implies it, #31733)
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
@@ -1273,6 +1293,9 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    bool            h_nextn_draft_write;
+    const int32_t * h_nextn_draft_slot;
+    int32_t         h_nextn_draft_n_seq;
     const bool nextn_tail_skip;
     const llama_weight_scales * w_scales;
 

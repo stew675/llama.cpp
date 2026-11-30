@@ -19,6 +19,7 @@
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
+#include "llama-mtp-helpers.h"
 #include "llama-sampler.h"
 #include "llama.h"
 #include "ggml-ext.h"
@@ -26,7 +27,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -47,6 +52,8 @@
 
 // a batch of several sequences the derived kq mask cannot serve (see llama_kv_cache::kq_mask_derivable_seqs); a batch of
 // at most KQ_DERIVED_MULTISEQ_MIN_TOKENS tokens has only ubatches that keep the packed mask, which the reserve covers
+static bool batch_needs_packed_multiseq(const llama_batch_ext & batch, const std::vector<llama_kv_cache *> & kvs) {
+    if (kvs.empty() || batch.tokens.size() <= llama_kv_cache::KQ_DERIVED_MULTISEQ_MIN_TOKENS) {
         return false;
     }
 
@@ -61,7 +68,9 @@
             return true;
         }
         for (const llama_seq_id s : tok.seq_ids) {
+            if (s < 0 || s >= LLAMA_MAX_SEQ) {
                 return true;
+            }
             if (!seen[s]) {
                 seen[s] = true;
                 seqs[n_seqs++] = s;
@@ -1511,6 +1520,9 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    mtp_dev_greedy_init(false);
+
+    // give the Meta view-slot pair back: the pair belongs to the BUFFER, so a later context may reuse it
     meta_slot_pairs().release(meta_slot_pair);
     meta_slot_pair = -1;
 
@@ -3219,7 +3231,574 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     return true;
 }
 
+bool llama_context::mtp_draft_dev_h_init(bool enable) {
+    synchronize();
+
+    auto reset = [&]() {
+        h_nextn_draft_dev        = nullptr;
+        h_nextn_draft_dev_dev    = nullptr;
+        h_nextn_draft_backend    = nullptr;
+        h_nextn_draft_active     = false;
+        h_nextn_draft_write_slot = 0;
+        buf_h_nextn_draft_dev.reset();
+        ctx_h_nextn_draft_dev.reset();
+    };
+
+    reset();
+
+    if (!enable) {
+        return true;
+    }
+
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !cparams.embeddings_nextn || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
+        return false;
+    }
+
+    const int64_t n_embd_nextn = model.hparams.n_embd_nextn();
+    const int64_t n_embd_state = (int64_t) llama_batch_ext_select_n_embd_state(cparams.ctx_type, model.hparams);
+    if (n_embd_nextn <= 0 || n_embd_nextn != n_embd_state || cparams.n_seq_max == 0) {
+        return false;
+    }
+
+    const int64_t n_rows = 2 * (int64_t) cparams.n_seq_max;
+    const size_t  n_bytes = (size_t) n_embd_nextn * (size_t) n_rows * sizeof(float);
+    if (n_bytes > 64u * 1024u * 1024u) {
+        LLAMA_LOG_WARN("%s: ping-pong buffer (%zu bytes) exceeds 64 MiB cap; using host h rows\n", __func__, n_bytes);
+        return false;
+    }
+
+    h_nextn_draft_dev_dev = model.dev_output();
+    h_nextn_draft_backend = h_nextn_draft_dev_dev ? backend_from_dev(h_nextn_draft_dev_dev) : nullptr;
+    if (h_nextn_draft_backend == nullptr) {
+        reset();
+        return false;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_h_nextn_draft_dev.reset(ggml_init(params));
+
+    h_nextn_draft_dev = ggml_new_tensor_2d(ctx_h_nextn_draft_dev.get(), GGML_TYPE_F32, n_embd_nextn, n_rows);
+    ggml_set_name(h_nextn_draft_dev, "h_nextn_draft_dev");
+
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(h_nextn_draft_dev_dev);
+    // require at least one backend to read the buffer and avoid cross-device split mismatch
+    bool supported = false;
+    for (const auto & backend : backends) {
+        if (ggml_backend_supports_buft(backend.get(), buft)) {
+            supported = true;
+            break;
+        }
+    }
+    if (!supported) {
+        reset();
+        return false;
+    }
+
+    buf_h_nextn_draft_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_draft_dev.get(), buft));
+    if (!buf_h_nextn_draft_dev) {
+        reset();
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf_h_nextn_draft_dev.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+
+    LLAMA_LOG_INFO("%s: %10s M4-D draft ping-pong buffer size = %8.3f MiB (%" PRId64 " rows)\n",
+            __func__, ggml_backend_buffer_name(buf_h_nextn_draft_dev.get()),
+            ggml_backend_buffer_get_size(buf_h_nextn_draft_dev.get())/1024.0/1024.0, n_rows);
+
+    return true;
+}
+
+bool llama_context::mtp_draft_dev_h_same_device(const llama_context * ctx_tgt) const {
+    if (ctx_tgt == nullptr || model.dev_output() == nullptr) {
+        return false;
+    }
+    // require output device of ctx_dft to match output device of ctx_tgt: the same machine device,
+    // or under `-sm tensor` two Meta wrappers over the same ordered simple devices (a separate `-md`
+    // MTP model creates its own Meta device over the same GPUs, so pointer identity alone rejects a
+    // compatible split)
+    ggml_backend_dev_t dev_dft = model.dev_output();
+    ggml_backend_dev_t dev_tgt = ctx_tgt->model.dev_output();
+    const bool dft_meta = ggml_backend_dev_is_meta(dev_dft);
+    const bool tgt_meta = dev_tgt != nullptr && ggml_backend_dev_is_meta(dev_tgt);
+    const size_t dft_n  = dft_meta ? ggml_backend_meta_dev_n_devs(dev_dft) : 1;
+    const size_t tgt_n  = tgt_meta ? ggml_backend_meta_dev_n_devs(dev_tgt) : 1;
+    bool simple_devs_equal = true;
+    if (dev_dft != dev_tgt && dft_meta && tgt_meta) {
+        simple_devs_equal = dft_n == tgt_n;
+        for (size_t j = 0; simple_devs_equal && j < dft_n; ++j) {
+            simple_devs_equal = ggml_backend_meta_dev_simple_dev(dev_dft, j) ==
+                                ggml_backend_meta_dev_simple_dev(dev_tgt, j);
+        }
+    }
+    if (!mtp_draft_dev_h_devices_compatible(dev_dft == dev_tgt, dft_meta, dft_n, tgt_meta, tgt_n, simple_devs_equal)) {
+        return false;
+    }
+    // Check MTP layer(s) [n_layer, n_layer_all), not trunk layer 0 (which sits on ROCm0 under -sm layer).
+    const uint32_t il_start = model.hparams.n_layer();
+    const uint32_t il_end   = model.hparams.n_layer_all;
+    if (il_start >= il_end) {
+        return false;
+    }
+    for (uint32_t il = il_start; il < il_end; ++il) {
+        ggml_backend_dev_t dev_mtp = model.dev_layer((int) il);
+        if (dev_mtp != nullptr && dev_mtp != dev_dft) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_context::mtp_draft_dev_h_set_rows(int64_t row0, int64_t n_rows, const float * data) {
+    if (h_nextn_draft_dev == nullptr || data == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_draft_dev->ne[1]) {
+        return false;
+    }
+    ggml_backend_tensor_set(h_nextn_draft_dev, data, row0*h_nextn_draft_dev->nb[1], n_rows*h_nextn_draft_dev->nb[1]);
+    return true;
+}
+
+bool llama_context::mtp_draft_dev_h_set_mode(bool active, int32_t write_slot) {
+    if (active) {
+        if (h_nextn_draft_dev == nullptr || (write_slot != 0 && write_slot != 1)) {
+            return false;
+        }
+        h_nextn_draft_active     = true;
+        h_nextn_draft_write_slot = write_slot;
+        return true;
+    }
+    h_nextn_draft_active     = false;
+    h_nextn_draft_write_slot = 0;
+    return true;
+}
+
+bool llama_context::mtp_dev_greedy_init(bool enable) {
+    if (!mtp_greedy_lanes.empty()) {
+        synchronize();
+        for (auto & lane : mtp_greedy_lanes) {
+            if (lane.free_fn != nullptr && lane.handle != nullptr) {
+                lane.free_fn(lane.handle);
+            }
+        }
+        mtp_greedy_lanes.clear();
+    }
+    mtp_greedy_dev        = nullptr;
+    mtp_greedy_seq        = 0;
+    mtp_dev_greedy_active = false;
+    mtp_greedy_launched   = false;
+
+    if (!enable) {
+        return true;
+    }
+
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
+        return false;
+    }
+
+    ggml_backend_dev_t dev = model.dev_output();
+    ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
+    if (dev == nullptr || backend == nullptr) {
+        return false;
+    }
+
+    auto resolve_lane = [](ggml_backend_dev_t lane_dev, mtp_greedy_lane & lane) -> bool {
+        ggml_backend_reg_t reg = lane_dev ? ggml_backend_dev_backend_reg(lane_dev) : nullptr;
+        if (reg == nullptr) {
+            return false;
+        }
+        lane.dev       = lane_dev;
+        lane.alloc_fn  = (void * (*)(ggml_backend_t, void **))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_alloc");
+        lane.free_fn   = (void (*)(void *))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_free");
+        lane.launch_fn = (bool (*)(ggml_backend_t, void *, const float *, int32_t, int32_t, uint32_t))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_launch");
+        lane.flush_fn  = (void (*)(ggml_backend_t, void *))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_greedy_flush");
+        return lane.alloc_fn != nullptr && lane.free_fn != nullptr && lane.launch_fn != nullptr;
+    };
+
+    if (ggml_backend_dev_is_meta(dev)) {
+        // `-sm tensor`: the logits live in a Meta buffer split along the vocabulary, one slice per
+        // simple device.  One greedy lane per simple device; each lane's handle and mapped slot are
+        // allocated on first launch, where the split reader names the exact simple backend the Meta
+        // backend computed the logits on (so the kernel is queued on that backend's own stream).
+        const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
+        if (n_devs == 0 || n_devs > MTP_GREEDY_MAX_LANES) {
+            return false;
+        }
+        for (size_t j = 0; j < n_devs; ++j) {
+            mtp_greedy_lane lane;
+            if (!resolve_lane(ggml_backend_meta_dev_simple_dev(dev, j), lane)) {
+                mtp_greedy_lanes.clear();
+                return false;
+            }
+            mtp_greedy_lanes.push_back(lane);
+        }
+    } else {
+        mtp_greedy_lane lane;
+        if (!resolve_lane(dev, lane)) {
+            return false;
+        }
+        void * host_slot = nullptr;
+        void * handle = lane.alloc_fn(backend, &host_slot);
+        if (handle == nullptr || host_slot == nullptr) {
+            if (handle != nullptr) {
+                lane.free_fn(handle);
+            }
+            return false;
+        }
+        lane.backend   = backend;
+        lane.handle    = handle;
+        lane.host_slot = host_slot;
+        mtp_greedy_lanes.push_back(lane);
+    }
+
+    mtp_greedy_dev = dev;
+    mtp_greedy_seq = 0;
+
+    if (mtp_greedy_lanes.size() == 1) {
+        LLAMA_LOG_INFO("%s: MTP-CHAIN Ph1 mapped exact greedy argmax ready on %s\n",
+                __func__, ggml_backend_dev_name(dev));
+    } else {
+        LLAMA_LOG_INFO("%s: MTP-CHAIN Ph1 mapped exact greedy argmax ready on %s (%zu lanes)\n",
+                __func__, ggml_backend_dev_name(dev), mtp_greedy_lanes.size());
+    }
+    return true;
+}
+
+bool llama_context::mtp_dev_greedy_set_mode(bool active) {
+    if (active) {
+        if (mtp_greedy_lanes.empty()) {
+            return false;
+        }
+        for (auto & lane : mtp_greedy_lanes) {
+            lane.launched = false;
+        }
+        mtp_dev_greedy_active = true;
+        mtp_greedy_launched   = false;
+        return true;
+    }
+    mtp_dev_greedy_active = false;
+    for (auto & lane : mtp_greedy_lanes) {
+        lane.launched = false;
+    }
+    return true;
+}
+
+// MTP-CHAIN Ph1: launch the exact greedy argmax kernel for this ubatch's single logits row (its mapped
+// result is polled by mtp_dev_greedy_poll).  False when the fast path does not apply to this ubatch, the
+// logits are not on the greedy device, or the launch failed.  The upper vocabulary bound keeps the
+// kernel's int32 block / column arithmetic (MTP_GREEDY_MAX_BLOCKS * MTP_GREEDY_BLOCK_SIZE) overflow-free.
+// Under `-sm tensor` the row is split along the vocabulary across the simple devices of the Meta
+// backend: one kernel per slice, launched on the exact stream that produced that slice, with the
+// slice's global column base; mtp_dev_greedy_poll merges the lane results on the host.
+bool llama_context::mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_backend_sched_t sched_x, bool active) {
+    if (!active || t_logits == nullptr || n_outputs != 1 ||
+        t_logits->type != GGML_TYPE_F32 || t_logits->ne[0] <= 0 ||
+        t_logits->ne[0] > INT32_MAX - 16384 ||
+        t_logits->view_src != nullptr || !ggml_is_contiguous(t_logits) ||
+        ggml_nrows(t_logits) != 1) {
+        return false;
+    }
+    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_x, t_logits);
+    if (backend_res == nullptr || ggml_backend_get_device(backend_res) != mtp_greedy_dev) {
+        return false;
+    }
+    uint32_t next_seq = mtp_greedy_seq + 1u;
+    if (next_seq == 0u) {
+        next_seq = 1u;
+    }
+
+    for (auto & lane : mtp_greedy_lanes) {
+        lane.launched = false;
+    }
+
+    if (!ggml_backend_dev_is_meta(mtp_greedy_dev)) {
+        // single device (1x / -sm layer): one lane over the whole row on its own stream
+        if (mtp_greedy_lanes.size() != 1) {
+            return false;
+        }
+        mtp_greedy_lane & lane = mtp_greedy_lanes[0];
+        if (lane.handle == nullptr || lane.launch_fn == nullptr) {
+            return false;
+        }
+        if (!lane.launch_fn(backend_res, lane.handle, (const float *) t_logits->data, 0,
+                (int32_t) t_logits->ne[0], next_seq)) {
+            return false;
+        }
+        lane.backend  = backend_res;
+        lane.launched = true;
+        mtp_greedy_seq      = next_seq;
+        mtp_greedy_launched = true;
+        return true;
+    }
+
+    // `-sm tensor`: the logits row is a single [n_vocab, 1] F32 tensor in a Meta buffer.  Build the
+    // lane layout from the same split plan the host readback uses, then launch one kernel per
+    // simple-device slice with its global column base.
+    if (t_logits->buffer == nullptr) {
+        return false;
+    }
+    const size_t nbytes = ggml_nbytes(t_logits);
+    size_t n_pieces = 0;
+    if (!ggml_backend_buffer_get_tensor_split_plan(t_logits->buffer, t_logits, 0, nbytes, nullptr, &n_pieces) ||
+            n_pieces == 0 || n_pieces > MTP_GREEDY_MAX_LANES) {
+        return false;
+    }
+    ggml_backend_split_piece raw_pieces[MTP_GREEDY_MAX_LANES];
+    size_t cap = n_pieces;
+    if (!ggml_backend_buffer_get_tensor_split_plan(t_logits->buffer, t_logits, 0, nbytes, raw_pieces, &cap) ||
+            cap != n_pieces) {
+        return false;
+    }
+    mtp_greedy_split_piece pieces[MTP_GREEDY_MAX_LANES];
+    for (size_t i = 0; i < n_pieces; ++i) {
+        pieces[i].device   = raw_pieces[i].device;
+        pieces[i].dst_off  = raw_pieces[i].dst_off;
+        pieces[i].size     = raw_pieces[i].size;
+        pieces[i].n_rows   = raw_pieces[i].n_rows;
+        pieces[i].mirrored = raw_pieces[i].mirrored;
+    }
+    mtp_greedy_lane_span spans[MTP_GREEDY_MAX_LANES];
+    size_t n_spans = 0;
+    if (!mtp_greedy_lane_spans(pieces, n_pieces, (int64_t) t_logits->ne[0], (int64_t) ggml_nrows(t_logits),
+            spans, MTP_GREEDY_MAX_LANES, &n_spans) || n_spans == 0) {
+        return false;
+    }
+
+    struct launch_lane {
+        mtp_greedy_lane * lane;
+        ggml_backend_t    backend;
+        const float *     logits;
+        int32_t           col_base;
+        int32_t           ncols;
+    };
+    launch_lane plan[MTP_GREEDY_MAX_LANES];
+
+    for (size_t i = 0; i < n_spans; ++i) {
+        const mtp_greedy_lane_span & span = spans[i];
+        if (span.device < 0 || (size_t) span.device >= mtp_greedy_lanes.size()) {
+            return false;
+        }
+        ggml_backend_t     simple_bk = nullptr;
+        const ggml_tensor * simple_t = nullptr;
+        if (!ggml_backend_meta_split_reader(backend_res, t_logits, (size_t) span.device, &simple_bk, &simple_t) ||
+                simple_bk == nullptr || simple_t == nullptr) {
+            return false;
+        }
+        mtp_greedy_lane & lane = mtp_greedy_lanes[(size_t) span.device];
+        if (lane.dev == nullptr || ggml_backend_get_device(simple_bk) != lane.dev) {
+            return false;
+        }
+        if (simple_t->type != GGML_TYPE_F32 || simple_t->data == nullptr ||
+                simple_t->ne[0] != span.ncols || ggml_nrows(simple_t) != 1 || !ggml_is_contiguous(simple_t)) {
+            return false;
+        }
+        if (lane.handle == nullptr) {
+            if (lane.alloc_fn == nullptr) {
+                return false;
+            }
+            void * host_slot = nullptr;
+            void * handle = lane.alloc_fn(simple_bk, &host_slot);
+            if (handle == nullptr || host_slot == nullptr) {
+                if (handle != nullptr && lane.free_fn != nullptr) {
+                    lane.free_fn(handle);
+                }
+                return false;
+            }
+            lane.backend   = simple_bk;
+            lane.handle    = handle;
+            lane.host_slot = host_slot;
+        }
+        plan[i] = { &lane, simple_bk, (const float *) simple_t->data, span.col_base, span.ncols };
+    }
+
+    // From here on the sequence is consumed: advance it even when a launch fails so a partially
+    // launched round can never make the next poll accept a stale slot.
+    mtp_greedy_seq = next_seq;
+
+    bool all_launched = true;
+    for (size_t i = 0; i < n_spans; ++i) {
+        mtp_greedy_lane & lane = *plan[i].lane;
+        if (!all_launched || !lane.launch_fn(plan[i].backend, lane.handle, plan[i].logits,
+                plan[i].col_base, plan[i].ncols, next_seq)) {
+            all_launched = false;
+            continue;
+        }
+        lane.backend  = plan[i].backend;
+        lane.launched = true;
+    }
+    if (!all_launched) {
+        for (auto & lane : mtp_greedy_lanes) {
+            lane.launched = false;
+        }
+        return false;
+    }
+    mtp_greedy_launched = true;
+    return true;
+}
+
+// MTP-CHAIN Ph1 / P2-1: samplers were skipped for the fast greedy path but its launch did not run.
+// Force the raw-logits readback and neutralize stale backend-sampling rows so CPU sampling never
+// reads old data.  Returns true when the caller must read logits back (force_raw_logits).
+bool llama_context::mtp_dev_greedy_fallback_arm(ggml_tensor * t_logits, int64_t n_outputs_prev) {
+    if (!mtp_greedy_samplers_skipped || mtp_greedy_launched || t_logits == nullptr || n_outputs <= 0) {
+        return false;
+    }
+    if (!mtp_greedy_fallback_warned) {
+        mtp_greedy_fallback_warned = true;
+        LLAMA_LOG_WARN("%s: MTP-CHAIN Ph1 skipped backend samplers but fast greedy launch was unavailable; "
+                       "falling back to raw logits readback\n", __func__);
+    }
+    if (sampling.sampled.has_data()) {
+        for (int64_t r = 0; r < n_outputs && n_outputs_prev + r < (int64_t) sampling.sampled.size; ++r) {
+            sampling.sampled.data[n_outputs_prev + r] = LLAMA_TOKEN_NULL;
+        }
+    }
+    for (int64_t r = 0; r < n_outputs; ++r) {
+        const size_t idx_row = (size_t) (n_outputs_prev + r);
+        if (idx_row < sampling.logits_count.size())     { sampling.logits_count[idx_row]     = 0; }
+        if (idx_row < sampling.probs_count.size())      { sampling.probs_count[idx_row]      = 0; }
+        if (idx_row < sampling.candidates_count.size()) { sampling.candidates_count[idx_row] = 0; }
+    }
+    return true;
+}
+
+bool llama_context::mtp_dev_greedy_poll(int32_t * out_id, float * out_p_top1) {
+    if (!mtp_greedy_launched || mtp_greedy_lanes.empty() || out_id == nullptr || out_p_top1 == nullptr) {
+        return false;
+    }
+    mtp_greedy_launched = false;
+
+    const uint32_t expected_seq = mtp_greedy_seq;
+
+    auto slot_of = [](const mtp_greedy_lane & lane) -> const struct mtp_greedy_host_slot * {
+        return static_cast<const struct mtp_greedy_host_slot *>(lane.host_slot);
+    };
+    auto lane_done = [&](const mtp_greedy_lane & lane) -> bool {
+        if (!lane.launched) {
+            return true;
+        }
+        const auto * slot = slot_of(lane);
+        return slot != nullptr && slot->seq == expected_seq;
+    };
+    auto all_done = [&]() -> bool {
+        for (const auto & lane : mtp_greedy_lanes) {
+            if (!lane_done(lane)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const auto t_start = std::chrono::steady_clock::now();
+    bool kicked = false;
+    constexpr int CHECK_EVERY = 2048;
+    constexpr auto KICK_AFTER = std::chrono::milliseconds(1);
+    constexpr auto SYNC_AFTER = std::chrono::milliseconds(5);
+    int iters = 0;
+    while (!all_done()) {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#elif defined(__aarch64__)
+        asm volatile("yield");
+#endif
+        if ((++iters & (CHECK_EVERY - 1)) == 0) {
+            const auto elapsed = std::chrono::steady_clock::now() - t_start;
+            if (!kicked && elapsed >= KICK_AFTER) {
+                kicked = true;
+                for (const auto & lane : mtp_greedy_lanes) {
+                    if (lane.launched && lane.flush_fn != nullptr && lane.backend != nullptr && lane.handle != nullptr) {
+                        lane.flush_fn(lane.backend, lane.handle);
+                    }
+                }
+            }
+            if (elapsed >= SYNC_AFTER) {
+                break;
+            }
+        }
+    }
+
+    if (!all_done()) {
+        // Safety net for unusual driver/WDDM latency spikes (5 ms cap instead of 160 ms spin).
+        synchronize();
+        if (!all_done()) {
+            return false;
+        }
+    }
+
+    std::atomic_thread_fence(std::memory_order_acquire);
+
+    mtp_greedy_acc results[MTP_GREEDY_MAX_LANES];
+    size_t n_results = 0;
+    for (const auto & lane : mtp_greedy_lanes) {
+        if (!lane.launched) {
+            continue;
+        }
+        const auto * slot = slot_of(lane);
+        if (slot == nullptr) {
+            return false;
+        }
+        mtp_greedy_acc a;
+        a.max_val = (float) slot->max_val;
+        a.best_id = (int32_t) slot->id;
+        a.any_bad = (int32_t) slot->any_bad;
+        results[n_results++] = a;
+    }
+    if (n_results == 0 || n_results > MTP_GREEDY_MAX_LANES) {
+        return false;
+    }
+    for (auto & lane : mtp_greedy_lanes) {
+        lane.launched = false;
+    }
+    mtp_greedy_merge_lanes(results, n_results, out_id, out_p_top1);
+    return true;
+}
+
 bool llama_context::mtp_dev_greedy_fallback_topk(int32_t row, int32_t k, llama_token * out_id, float * out_p_top1) {
+    if (out_id == nullptr || out_p_top1 == nullptr || row < 0 || k <= 0) {
+        return false;
+    }
+    synchronize();
+
+    const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
+    if (n_vocab <= 0) {
+        return false;
+    }
+
+    const float * logits_row = nullptr;
+    if (gf_res_prev_active != nullptr && gf_res_prev_active->get_logits() != nullptr) {
+        ggml_tensor * t_logits = gf_res_prev_active->get_logits();
+        if (t_logits->type == GGML_TYPE_F32 && t_logits->ne[0] == n_vocab && row < ggml_nrows(t_logits)) {
+            mtp_greedy_fallback_buf.resize((size_t) n_vocab);
+            ggml_backend_tensor_get(t_logits, mtp_greedy_fallback_buf.data(),
+                    (size_t) row * (size_t) t_logits->nb[1], (size_t) n_vocab * sizeof(float));
+            logits_row = mtp_greedy_fallback_buf.data();
+        }
+    }
+    if (logits_row == nullptr) {
+        logits_row = get_logits_ith(row);
+    }
+    if (logits_row == nullptr) {
+        return false;
+    }
+
+    // Match llama_sampler_greedy_apply exactly (strict lowest token_id on ties; NaN at idx 0 stays 0).
+    // Only invoked for NaN/+Inf/-Inf-only fallback when p_min <= 0.0f, so no top-k partial_sort is needed.
+    int32_t best_id = 0;
+    float   best_l  = logits_row[0];
+    for (int32_t j = 1; j < n_vocab; ++j) {
+        if (logits_row[j] > best_l) {
+            best_l  = logits_row[j];
+            best_id = j;
+        }
+    }
+
+    *out_id     = best_id;
+    *out_p_top1 = 1.0f;
     return true;
 }
 
@@ -4232,7 +4811,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     const bool has_state_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].state_row >= 0;
-    if (has_state_row && !supports_state_row()) {
+    if (has_state_row && !(h_nextn_draft_active ? (h_nextn_draft_dev != nullptr) : supports_state_row())) {
         LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", __func__);
         return -1;
     }
@@ -4246,7 +4825,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool output_all   = cparams.embeddings;
     // non-causal attention needs the whole sequence in one ubatch
     const bool embd_all     = output_all || !cparams.causal_attn;
-    const bool has_samplers = !sampling.samplers.empty();
+    bool use_mtp_dev_greedy = mtp_dev_greedy_active && !mtp_greedy_lanes.empty();
+    if (use_mtp_dev_greedy) {
+        size_t n_out_inp = 0;
+        for (const auto & tok : batch_inp.tokens) {
+            n_out_inp += (output_all || tok.output) ? 1 : 0;
+        }
+        use_mtp_dev_greedy = (n_out_inp == 1);
+    }
+    mtp_greedy_launched         = false;
+    mtp_greedy_samplers_skipped = use_mtp_dev_greedy;
+    const bool has_samplers     = !sampling.samplers.empty() && !use_mtp_dev_greedy;
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
 
@@ -4341,6 +4930,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    // issue #238: a 2-D (M-RoPE) position can only come from a multimodal chunk, and the compute reserve
+    // covers the packed kq mask for such a batch only when the caller declared it at context creation.
+    // When one arrives from a caller that did not, re-reserve ONCE here (before this batch is split into
+    // ubatches) instead of leaving the graph to grow a buffer mid-flight - the packed mask is 2 bytes per
+    // KV cell per ubatch token.  A text-only context never reaches this.  See kq_mask_packed_reachable().
     if (!kq_mask_pos_2d_seen && !cparams.kq_mask_pos_2d && cparams.kq_mask_packed_reserve != 0 &&
             model.hparams.n_pos_per_embd() > 1 && batch_has_pos_2d(batch_inp)) {
         kq_mask_pos_2d_seen = true;
@@ -4442,8 +5036,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     };
 
     // start a new sampling transaction for this logical batch
-    for (const auto & entry : sampling.samplers) {
-        llama_sampler_backend_begin(entry.second);
+    if (has_samplers) {
+        for (const auto & entry : sampling.samplers) {
+            llama_sampler_backend_begin(entry.second);
+        }
     }
 
     int64_t n_outputs_prev = 0;
@@ -4485,7 +5081,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     // ordering for the h_nextn device buffer, as for the layer input buffer
-    llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
+    llama_context * state_src     = (has_state_row && !h_nextn_draft_active) ? cparams.ctx_state_src : nullptr;
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
@@ -4504,10 +5100,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
     }
-    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+    const bool write_h_nextn       = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr && !h_nextn_draft_active;
+    const bool write_h_nextn_draft = h_nextn_draft_active && h_nextn_draft_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
+
+    // remove this ubatch's positions from the memory module and map a failed compute to a return code
     auto ubatch_fail = [&](const llama_ubatch & ub, ggml_status st) -> int {
         llama_pos pos_min[LLAMA_MAX_SEQ];
         for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -4571,6 +5170,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ub.span ? res->get_embd_span() : nullptr;
 
         // MTP-CHAIN Ph1: single-pass exact 0-ULP greedy argmax into mapped memory (WDDM-flushed)
+        mtp_dev_greedy_try_launch(t_logits, sched_x, use_mtp_dev_greedy);
+        // P2-1: samplers were skipped for fast greedy but the launch did not run -> raw logits.
+        const bool force_raw_logits = mtp_dev_greedy_fallback_arm(t_logits, n_outputs_prev);
+
+        // extract logits
+        if (!mtp_greedy_launched && logits.data && t_logits && n_outputs > 0 &&
+                (force_raw_logits || needs_raw_logits(ub, sampling.samplers))) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_x, t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -4582,6 +5188,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
             }
+        }
 
         // extract embeddings
         if (embd.data && t_embd_span) {
@@ -4674,6 +5281,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
 
             // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
+            if (nextn_rows && !write_h_nextn && !write_h_nextn_draft) {
                 if (nextn_unneeded) {
                     // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
                     // host rows, or output_reorder()'s nextn permutation would place a later ub's rows wrongly
@@ -4690,6 +5298,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     nextn_read = true;
                     extract_all_idxs = extract_all_idxs || !masked;
                 }
+            }
         }
 
         if (extract_all_idxs) {
@@ -4717,7 +5326,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // it no longer exists, and syncing the device once per ubatch would serialize a multi-ubatch prefill) -
         // except for an embedding ubatch, which fills the host rows the draft reads.
         if (has_next && readback_sync && (n_outputs > 0 || layer_inp_read || nextn_read)) {
+            if (!mtp_greedy_launched) {
+                sync_readback(t_logits, sched_x);
+            }
             sync_readback(t_embd, sched_x);
+            if (!write_h_nextn_draft) {
+                sync_readback(t_h_nextn, sched_x);
+            }
             if (layer_inp_read) {
                 for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
                     if (cparams.embeddings_layer_inp[il]) {
@@ -4859,8 +5474,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // MTP-CHAIN Ph1: single-pass exact 0-ULP greedy argmax into mapped memory (WDDM-flushed)
+        mtp_dev_greedy_try_launch(t_logits, sched.get(), use_mtp_dev_greedy);
+        // P2-1: samplers were skipped for fast greedy but the launch did not run -> raw logits.
+        const bool force_raw_logits = mtp_dev_greedy_fallback_arm(t_logits, n_outputs_prev);
+
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (!mtp_greedy_launched && logits.data && t_logits && n_outputs > 0 &&
+                (force_raw_logits || needs_raw_logits(ubatch, sampling.samplers))) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -4884,6 +5504,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             switch (cparams.pooling_type) {
                 case LLAMA_POOLING_TYPE_NONE:
                     {
+                        // extract token embeddings -- the row width is the GRAPH TENSOR's (see the sync path)
                         GGML_ASSERT(embd.data != nullptr);
                         const int64_t n_embd_row = t_embd->ne[0];
                         embd_row = (size_t) n_embd_row;
@@ -4948,7 +5569,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const bool nextn_rows = embd_nextn.data && t_h_nextn && n_rows > 0 &&
                                     cparams.pooling_type == LLAMA_POOLING_TYPE_NONE;
 
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
             // set_embeddings_nextn_from: an unmasked ubatch whose every row is below its sequence's threshold is not
             // read back (its host rows stay stale).  Embedding (vision) rows are always read: under M-RoPE the text
             // after an image resumes at a jumped section-0 position, so the last image row can be the h(p - 1) of an
@@ -4960,6 +5580,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
 
             // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
+            if (nextn_rows && !write_h_nextn && !write_h_nextn_draft) {
                 if (nextn_unneeded) {
                     // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
                     // host rows, or output_reorder()'s nextn permutation would place a later ubatch's rows wrongly
@@ -5699,8 +6320,8 @@ llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const {
                           llm_graph_type   gtype,
+                       int          lane) const {
     sched_build = lane_sched(lane);
     const bool skip_nextn_tail =
         (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
@@ -5724,12 +6345,13 @@ llm_graph_params llama_context::graph_params(
                             (int) ubatch.pos[0], (int) ubatch.pos[ubatch.n_tokens - 1]);
         }
     }
+    static const std::map<llama_seq_id, llama_sampler *> empty_samplers;
+    const bool skip_samplers = mtp_greedy_samplers_skipped && n_outputs == 1;
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
-        /*.sched       =*/ sched.get(),
         /*.sched       =*/ lane_sched(lane),
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
@@ -5739,10 +6361,14 @@ llm_graph_params llama_context::graph_params(
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
-        /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
-        /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.h_nextn_dev         =*/ h_nextn_draft_active ? h_nextn_draft_dev : (cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr),
+        /*.h_nextn_src         =*/ h_nextn_draft_active ? h_nextn_draft_dev : (supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr),
+        /*.h_nextn_draft_write =*/ h_nextn_draft_active && h_nextn_draft_dev != nullptr,
+        /*.h_nextn_draft_slot  =*/ &h_nextn_draft_write_slot,
+        /*.h_nextn_draft_n_seq =*/ (int32_t) cparams.n_seq_max,
+        /*.nextn_tail_skip     =*/ skip_nextn_tail,
         /*.w_scales    =*/ &model.w_scales,
-        /*.samplers    =*/ sampling.samplers,
+        /*.samplers    =*/ skip_samplers ? empty_samplers : sampling.samplers,
         /*.mtp_draft   =*/ mtp_draft_full ? nullptr : mtp_draft.get(),
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -8869,6 +9495,38 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
 }
 
+bool llama_mtp_draft_dev_h_init(llama_context * ctx, bool enable) {
+    return ctx != nullptr && ctx->mtp_draft_dev_h_init(enable);
+}
+
+bool llama_mtp_draft_dev_h_same_device(const llama_context * ctx_dft, const llama_context * ctx_tgt) {
+    return ctx_dft != nullptr && ctx_dft->mtp_draft_dev_h_same_device(ctx_tgt);
+}
+
+bool llama_mtp_draft_dev_h_set_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
+    return ctx != nullptr && ctx->mtp_draft_dev_h_set_rows(row0, n_rows, data);
+}
+
+bool llama_mtp_draft_dev_h_set_mode(llama_context * ctx, bool active, int32_t write_slot) {
+    return ctx != nullptr && ctx->mtp_draft_dev_h_set_mode(active, write_slot);
+}
+
+bool llama_mtp_dev_greedy_init(llama_context * ctx, bool enable) {
+    return ctx != nullptr && ctx->mtp_dev_greedy_init(enable);
+}
+
+bool llama_mtp_dev_greedy_set_mode(llama_context * ctx, bool active) {
+    return ctx != nullptr && ctx->mtp_dev_greedy_set_mode(active);
+}
+
+bool llama_mtp_dev_greedy_poll(llama_context * ctx, int32_t * out_id, float * out_p_top1) {
+    return ctx != nullptr && ctx->mtp_dev_greedy_poll(out_id, out_p_top1);
+}
+
+bool llama_mtp_dev_greedy_fallback_topk(llama_context * ctx, int32_t row, int32_t k, llama_token * out_id, float * out_p_top1) {
+    return ctx != nullptr && ctx->mtp_dev_greedy_fallback_topk(row, k, out_id, out_p_top1);
+}
+
 bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
     return ctx->set_embeddings_layer_inp_attn(value);
 }
@@ -8887,6 +9545,8 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
 int32_t llama_set_mtp_draft_full(llama_context * ctx, bool full) {
     return ctx->set_mtp_draft_full(full);
 }

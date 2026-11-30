@@ -146,6 +146,19 @@ struct llama_context {
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
     // M4-D: device-resident 2-slot ping-pong h_nextn buffer for MTP draft steps
+    bool mtp_draft_dev_h_init(bool enable);
+    bool mtp_draft_dev_h_same_device(const llama_context * ctx_tgt) const;
+    bool mtp_draft_dev_h_set_rows(int64_t row0, int64_t n_rows, const float * data);
+    bool mtp_draft_dev_h_set_mode(bool active, int32_t write_slot);
+
+    // MTP-CHAIN Phase 1: exact 0-ULP greedy device argmax + WDDM-flushed mapped-memory poll
+    bool mtp_dev_greedy_init(bool enable);
+    bool mtp_dev_greedy_set_mode(bool active);
+    bool mtp_dev_greedy_poll(int32_t * out_id, float * out_p_top1);
+    bool mtp_dev_greedy_fallback_topk(int32_t row, int32_t k, llama_token * out_id, float * out_p_top1);
+    bool mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_backend_sched_t sched_x, bool active);
+    bool mtp_dev_greedy_fallback_arm(ggml_tensor * t_logits, int64_t n_outputs_prev);
+
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
@@ -673,13 +686,51 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_written;
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
+    bool ev_h_nextn_written_synced   = false;
     bool ev_h_nextn_read_recorded    = false;
 
+    // M4-D: 2-slot ping-pong device buffer for MTP draft steps, F32 [n_embd_nextn, 2 * n_seq_max]
+    ggml_context_ptr        ctx_h_nextn_draft_dev;
+    ggml_backend_buffer_ptr buf_h_nextn_draft_dev;
+    ggml_tensor *           h_nextn_draft_dev        = nullptr;
+    ggml_backend_dev_t      h_nextn_draft_dev_dev    = nullptr;
+    ggml_backend_t          h_nextn_draft_backend    = nullptr;
+    bool                    h_nextn_draft_active     = false;
+    int32_t                 h_nextn_draft_write_slot = 0;
+
+    // MTP-CHAIN Phase 1: exact 0-ULP greedy device argmax mapped-memory poll state
+    // One lane per CUDA/HIP stream: a single device is one lane over the whole row; `-sm tensor`
+    // is one lane per simple device (each scans its own vocabulary slice of the Meta logits row).
+    struct mtp_greedy_lane {
+        ggml_backend_t     backend   = nullptr; // backend whose stream carries this lane's kernel
+        ggml_backend_dev_t dev       = nullptr; // its device
+        void * (* alloc_fn)(ggml_backend_t, void **) = nullptr;
+        void   (* free_fn)(void *)                   = nullptr;
+        bool   (* launch_fn)(ggml_backend_t, void *, const float *, int32_t, int32_t, uint32_t) = nullptr;
+        void   (* flush_fn)(ggml_backend_t, void *)  = nullptr;
+        void * handle    = nullptr;
+        void * host_slot = nullptr;
+        bool   launched  = false;
+    };
+    std::vector<mtp_greedy_lane> mtp_greedy_lanes;
+    ggml_backend_dev_t      mtp_greedy_dev       = nullptr;
+    uint32_t                mtp_greedy_seq       = 0;
+    bool                    mtp_dev_greedy_active            = false;
+    bool                    mtp_greedy_launched              = false;
+    bool                    mtp_greedy_samplers_skipped      = false;
+    bool                    mtp_greedy_fallback_warned       = false;
+    std::vector<float>      mtp_greedy_fallback_buf;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
     bool has_evaluated_once = false;
+
+    // OPEN 2: per host-expert device, the size of the movable-boundary slab's WORK region as it stood right
+    // after the last compute-reserve drop.  That is the narrow layout this workload settled on, and the
+    // value the next pass compares the live region against to decide whether the wide reserve is being held
+    // without need (see the drop decision in `process_ubatch`).  Only written when a backend reports a slab
+    // (`ggml_backend_dev_slab_work_size` != 0), so it stays empty on non-slab backends.
     std::map<ggml_backend_dev_t, size_t> slab_narrow_boundary;
     // wip/slab-ring-region: the narrow (decode/verify) work floor was pinned before the first wide view
     // was placed, so the slab could carve the H2D staging ring for the first prefill (not only after the

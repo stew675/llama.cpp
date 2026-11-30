@@ -252,6 +252,17 @@ LLAMA_API void llama_set_embeddings_nextn_from(struct llama_context * ctx, llama
 
 // Device-resident 2-slot ping-pong buffer for MTP draft hidden state rows (M4-D).
 // Avoids synchronous D2H + H2D round-trips of h_nextn between consecutive draft steps.
+LLAMA_API bool llama_mtp_draft_dev_h_init(struct llama_context * ctx, bool enable);
+LLAMA_API bool llama_mtp_draft_dev_h_same_device(const struct llama_context * ctx_dft, const struct llama_context * ctx_tgt);
+LLAMA_API bool llama_mtp_draft_dev_h_set_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+LLAMA_API bool llama_mtp_draft_dev_h_set_mode(struct llama_context * ctx, bool active, int32_t write_slot);
+
+// Exact 0-ULP greedy device argmax + WDDM-flushed mapped-memory poll for MTP draft steps
+// (MTP-CHAIN Phase 1). Active only when p_min <= 0.0f; bypasses top_k_radix_cuda on single-row greedy steps.
+LLAMA_API bool llama_mtp_dev_greedy_init(struct llama_context * ctx, bool enable);
+LLAMA_API bool llama_mtp_dev_greedy_set_mode(struct llama_context * ctx, bool active);
+LLAMA_API bool llama_mtp_dev_greedy_poll(struct llama_context * ctx, int32_t * out_id, float * out_p_top1);
+LLAMA_API bool llama_mtp_dev_greedy_fallback_topk(struct llama_context * ctx, int32_t row, int32_t k, llama_token * out_id, float * out_p_top1);
 // span id of an entry, 0 (default) = no span
 // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
 // with mean, cls or last pooling, each span is pooled instead of each sequence
@@ -277,6 +288,11 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
 // n_embd_out pooled values, or 1 score for an option span of a decision head
 LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
 
+// The row width of the embeddings the context last extracted (`llama_get_embeddings` / `_ith` / `_seq`), i.e. the
+// width of the graph's embedding TENSOR.  It is `llama_model_n_embd_out()` for every model whose graph embeds at
+// the output width; it is NARROWER on a model that declares its output width for its wide nextn hidden instead
+// (qwen4exp / deepseek4: `hc_mult x n_embd`, 10 240 vs 2 560) -- the two differ, and a reader that sized a row by
+// `n_embd_out()` over-read the packed rows (an abort at >1 output token, TODO #394).  0 before any extraction.
 LLAMA_API uint32_t llama_get_embeddings_n_embd(const struct llama_context * ctx);
 
 // max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads

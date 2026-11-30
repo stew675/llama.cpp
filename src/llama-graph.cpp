@@ -428,7 +428,27 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
     return idxs->ne[0] == params.ubatch.n_tokens;
 }
 
+void llm_graph_input_draft_dst_rows::set_input(const llama_ubatch * ubatch) {
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    GGML_ASSERT(slot_ptr != nullptr && n_seq > 0);
+    GGML_ASSERT(ggml_backend_buffer_is_host(idxs->buffer));
+
+    const int32_t write_slot = *slot_ptr;
+    GGML_ASSERT(write_slot == 0 || write_slot == 1);
+
+    int64_t * data = (int64_t *) idxs->data;
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        const int32_t seq_id = ubatch->seq_id[i][0];
+        GGML_ASSERT(seq_id >= 0 && seq_id < n_seq);
+        data[i] = (int64_t) write_slot * n_seq + seq_id;
+    }
+}
+
 bool llm_graph_input_draft_dst_rows::can_reuse(const llm_graph_params & params) {
+    return idxs->ne[0] == params.ubatch.n_tokens &&
+           slot_ptr    == params.h_nextn_draft_slot &&
+           n_seq       == params.h_nextn_draft_n_seq;
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
@@ -1972,8 +1992,12 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
-    h_nextn_dev      (params.h_nextn_dev),
-    h_nextn_src      (params.h_nextn_src),
+    h_nextn_dev         (params.h_nextn_dev),
+    h_nextn_src         (params.h_nextn_src),
+    h_nextn_draft_write (params.h_nextn_draft_write),
+    h_nextn_draft_slot  (params.h_nextn_draft_slot),
+    h_nextn_draft_n_seq (params.h_nextn_draft_n_seq),
+    nextn_tail_skip     (params.nextn_tail_skip),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     mtp_draft        (params.mtp_draft),
@@ -5245,6 +5269,17 @@ void llm_graph_context::build_h_nextn_dev() const {
         GGML_ASSERT(src->ne[2]*src->ne[3] == n_tokens);
     }
 
+    if (h_nextn_draft_write) {
+        auto inp = std::make_unique<llm_graph_input_draft_dst_rows>(h_nextn_draft_slot, h_nextn_draft_n_seq);
+
+        inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+        ggml_set_input(inp->idxs);
+
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, n_embd_out, n_tokens), inp->idxs));
+
+        res->add_input(std::move(inp));
+        return;
+    }
 
     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
 
