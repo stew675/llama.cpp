@@ -164,6 +164,10 @@ static constexpr __host__ __device__ bool mmvq_gdn_epi_type(ggml_type type) {
            type == GGML_TYPE_MXFP4;
 }
 // the direct form of mmvq_gdn_epi_find (chains that read the matmul itself, NemoChonk) also takes Q8_0
+static constexpr __host__ __device__ bool mmvq_gdn_epi_direct_type(ggml_type type) {
+    return mmvq_gdn_epi_type(type) || type == GGML_TYPE_Q8_0;
+}
+
 struct mmvq_gdn_epi_m {
     int ia = -1;                    // alpha / beta: indices into mm
     int ib = -1;
