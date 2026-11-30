@@ -224,6 +224,10 @@ static __global__ void flash_attn_combine_results(
             }
             return;
 
+    if (q8 != nullptr) {
+        // The following MUL_MAT's Q8_1 input, made exactly as quantize_q8_1 makes it from dst: a row of the [D*heads, tokens]
+        // view is unpadded (checked at the launch), so element (head, tid) is i_cont = j_dst_unrolled*D + tid and each 32-lane
+        // group of this block holds one whole Q8_1 block.
         const int64_t i_cont = (int64_t) j_dst_unrolled*D + tid;
         block_q8_1 * y = q8 + i_cont / QK8_1;
         const int iqs = i_cont % QK8_1;
@@ -233,7 +237,10 @@ static __global__ void flash_attn_combine_results(
         const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
         const int sum = warp_reduce_sum<QK8_1, true>((int) q);
         y->qs[iqs] = q;
+        if (iqs == 0) {
             y->ds = make_half2(d, d * sum);
+        }
+    }
 }
 
 template <int DV>
@@ -417,6 +424,8 @@ static void launch_mask_to_sparse_indices(
 // Prints one line per distinct (n_kv, n_tokens, n_kv_max, ncols) shape.  The union-row statistics need
 // the compaction counts back on the host, which syncs the stream, so that part is gated on
 // LLAMA_NEMOCHONK_SPARSE_TOPK_CENSUS=1 (census arms only; timing arms keep the launch asynchronous).
+        const ggml_tensor * KQV, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * mask,
+        int32_t n_kv_max, int32_t n_lists, int32_t ncols1, int32_t ncols2,
 static __global__ void flash_attn_topk_to_sparse_indices_kernel(
         const int32_t * __restrict__ topk, const int64_t topk_stride,
         const uint16_t * __restrict__ mask, const int64_t mask_stride,
@@ -906,6 +915,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // mask, so ncols2 is the largest power of two that DIVIDES the group; everywhere else it is the
     // smallest power of two above the ratio, which is what the delivery's former chain of >4/>2/>1
     // tests computed.  Both are capped by head size (upstream 786da8594).
+    const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
     int ncols2 = 1;
     if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
@@ -2032,12 +2042,16 @@ uint32_t * ggml_cuda_fattn_kq_derived_reuse(ggml_backend_cuda_context & ctx, con
             s.fb_capture++;
             return nullptr;
         }
+        if (ggml_cuda_device_malloc((void **) &s.buf, FATTN_KQ_BLOCKS_REUSE_WORDS*sizeof(uint32_t), ctx.device) != cudaSuccess) {
+            // a cache must never abort a run that would otherwise work: decline and build into the pool
+            (void) cudaGetLastError();
             s.buf = nullptr;
             if (s.fb_nomem++ == 0) {
                 GGML_LOG_WARN("%s: device %d: no 64 KiB for the shared FA KV-group bitmap; building it per layer\n",
                               __func__, ctx.device);
             }
             return nullptr;
+        }
     }
     s.eval   = s.n_eval;
     s.mask   = mask;
