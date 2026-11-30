@@ -190,7 +190,9 @@ int64_t llama_time_us(void) {
 // scope violation.  The rule bites only on an IDENTIFIED AMD integrated arch the delivery does not validate.
 static bool llama_igpu_arch_validated(const char * description) {
     static const char * const validated[] = { "(gfx1151)", nullptr };   // the APU architectures this delivery validates
+    if (description == nullptr || std::strstr(description, "(gfx") == nullptr) {
         return true;   // not an AMD arch token this rule can judge: out of scope, never refused
+    }
     for (int i = 0; validated[i] != nullptr; ++i) {
         if (std::strstr(description, validated[i]) != nullptr) {
             return true;
@@ -225,6 +227,7 @@ static bool llama_tensor_split_igpu_rank_ok(ggml_backend_dev_t * devs, size_t n_
                 "mixed discrete + integrated box that shape faults in a split prefill (`mul_mat_q`, "
                 "HSA_STATUS_ERROR_MEMORY_FAULT) and takes the process with it (TODO #455).\n",
                 __func__, i, ggml_backend_dev_name(devs[i]), description);
+        LLAMA_LOG_ERROR("%s:   use -sm layer with the same -dev/--tensor-split (one device per layer: it avoids\n",
                 __func__);
         LLAMA_LOG_ERROR("%s:   the split copies), or put the integrated device FIRST in -dev (it is a working rank\n",
                 __func__);
@@ -239,29 +242,24 @@ static bool llama_tensor_split_igpu_rank_ok(ggml_backend_dev_t * devs, size_t n_
 static bool llama_prepare_model_devices(const llama_model_params & params, llama_model * model) {
     // create list of devices to use with this model
     if (params.devices) {
-        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         if (llm_split_mode_is_tensor_like(params.split_mode)) {
             size_t n_devs = 0;
             while (params.devices[n_devs]) {
                 n_devs++;
             }
             if (n_devs == 0) {
-                LLAMA_LOG_ERROR("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices\n", __func__);
                 LLAMA_LOG_ERROR("%s: %s needs >= 1 devices\n", __func__,
+                        params.split_mode == LLAMA_SPLIT_MODE_RELAXED_TENSOR ? "LLAMA_SPLIT_MODE_RELAXED_TENSOR" :
+                                                                          "LLAMA_SPLIT_MODE_TENSOR");
                 return false;
             }
-            LLAMA_LOG_INFO("%s: creating a Meta device with %zu devices\n", __func__, n_devs);
-            for (size_t i = 0; i < n_devs; ++i) {
-                LLAMA_LOG_INFO("%s: - device %zu: %s\n", __func__, i, ggml_backend_dev_name(params.devices[i]));
+            if (!llama_tensor_split_igpu_rank_ok(params.devices, n_devs)) {
                 return false;
             }
-            model->get_split_state_ud.n_devices = n_devs;
-            model->get_split_state_ud.model = model;
-            model->devices.push_back({
-                true, ggml_backend_meta_device(
-                params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
-            });
+            if (n_devs == 1) {
+                // single device: no tensor splitting is possible, skip the Meta wrapper
                 model->devices.push_back({false, params.devices[0]});
+            } else {
                 LLAMA_LOG_INFO("%s: creating a Meta device with %zu devices\n", __func__, n_devs);
                 for (size_t i = 0; i < n_devs; ++i) {
                     LLAMA_LOG_INFO("%s: - device %zu: %s\n", __func__, i, ggml_backend_dev_name(params.devices[i]));
@@ -272,6 +270,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                     true, ggml_backend_meta_device(
                     params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
                 });
+            }
         } else {
             for (ggml_backend_dev_t * dev = params.devices; *dev; ++dev) {
                 model->devices.push_back({false, *dev});
@@ -285,7 +284,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
         std::vector<llama_device> igpus;
         std::vector<llama_device> rpc_servers;
 
-        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        if (llm_split_mode_is_tensor_like(params.split_mode)) {
             std::vector<ggml_backend_dev_t> devs;
             devs.reserve(ggml_backend_dev_count());
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -297,7 +296,11 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 devs.push_back(dev);
             }
             if (devs.empty()) {
-                LLAMA_LOG_ERROR("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices\n", __func__);
+                LLAMA_LOG_ERROR("%s: %s needs >= 1 devices\n", __func__,
+                        params.split_mode == LLAMA_SPLIT_MODE_RELAXED_TENSOR ? "LLAMA_SPLIT_MODE_RELAXED_TENSOR" :
+                                                                          "LLAMA_SPLIT_MODE_TENSOR");
+                return false;
+            }
             if (!llama_tensor_split_igpu_rank_ok(devs.data(), devs.size())) {
                 return false;
             }
@@ -308,12 +311,6 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             }
 
             GGML_ASSERT(!devs.empty());
-            model->get_split_state_ud.n_devices = devs.size();
-            model->get_split_state_ud.model     = model;
-            gpus.push_back({
-                true, ggml_backend_meta_device(
-                devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_ud)
-            });
             if (devs.size() == 1) {
                 // single device: no tensor splitting is possible, skip the Meta wrapper
                 gpus.push_back({false, devs[0]});
