@@ -1,14 +1,25 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
+#include "ggml-cuda-instrument.cuh"
+#include "common-rdna-host.cuh"
+#include "ggml-cuda-try-fuse.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
-#include "fusion.cuh"
 #include "fwht.cuh"
 #include "getrows.cuh"
+#include "graph.cuh"
+#include "mmb.cuh"
+#include "mmf.cuh"
+#include "mmf32.cuh"
+#include "moe-expert-cache.h"
+#include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mmvq-wmma.cuh"
+#include "tq.cuh"
+#include "moe-weighted-reduction.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -46,6 +57,7 @@ struct batched_mul_mat_traits<GGML_TYPE_F32> {
     using cuda_type = float;
     static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
     static inline const cudaDataType_t data_type = CUDA_R_32F;
+    static inline const ggml_type ggml_type_val = GGML_TYPE_F32;
     static inline const float alpha = 1.0f;
     static inline const float beta = 0.0f;
     static inline const void* get_alpha() { static const float val = alpha; return &val; }
@@ -59,6 +71,7 @@ struct batched_mul_mat_traits<GGML_TYPE_BF16> {
     using cuda_type = nv_bfloat16;
     static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
     static inline const cudaDataType_t data_type = CUDA_R_16BF;
+    static inline const ggml_type ggml_type_val = GGML_TYPE_BF16;
     static inline const float alpha = 1.0f;
     static inline const float beta = 0.0f;
     static inline const void* get_alpha() { static const float val = alpha; return &val; }
@@ -72,6 +85,7 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     using cuda_type = half;
     static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_16F;
     static inline const cudaDataType_t data_type = CUDA_R_16F;
+    static inline const ggml_type ggml_type_val = GGML_TYPE_F16;
     static inline const half alpha = 1.0;
     static inline const half beta = 0.0;
     static inline const void* get_alpha() { static const half val = alpha; return &val; }
@@ -80,22 +94,48 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
-// the output type of the cuBLAS GEMM for a compute type: F32 or the compute type (the BF16 GEMM writes a BF16 dst directly)
-static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, const ggml_type type_dst, const int cc) {
-    switch (compute_type) {
-        case GGML_TYPE_F16:
-            return cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc) ? GGML_TYPE_F32 : GGML_TYPE_F16;
-        case GGML_TYPE_BF16:
-            return type_dst == GGML_TYPE_BF16 || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_CDNA(cc) ?
-                GGML_TYPE_BF16 : GGML_TYPE_F32;
-        default:
-            return GGML_TYPE_F32;
+// GGML_CUDA_BF16_SRC1_CACHE=0 disables the per-graph BF16 src1 reuse (bf16_src1_cache in common.cuh).
+
+// GGML_CUDA_BF16_PRODUCER=2 (debug): compare a cached BF16 src1 with the conversion it replaced, element by element.
+static __global__ void ggml_cuda_bf16_src1_cmp(const nv_bfloat16 * a, const nv_bfloat16 * b, int64_t n, unsigned long long * bad) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        if (__bfloat16_as_ushort(a[i]) != __bfloat16_as_ushort(b[i])) atomicAdd(bad, 1ull);
+    }
+}
+static void ggml_cuda_bf16_src1_verify(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const nv_bfloat16 * cached, int64_t n, cudaStream_t stream) {
+    static unsigned long long hits = 0, bad_total = 0, skipped = 0;
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    CUDA_CHECK(hipStreamIsCapturing(stream, &cap));
+    const bool capturing = cap != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+    const bool capturing = cap != cudaStreamCaptureStatusNone;
+#endif
+    if (capturing) {   // a graph capture cannot synchronize: those hits are not checked
+        ++skipped;
+        return;
+    }
+    ggml_cuda_pool_alloc<nv_bfloat16> ref(ctx.pool(), n);
+    ggml_get_to_bf16_cuda(GGML_TYPE_F32)(src1->data, ref.get(), n, stream);
+    ggml_cuda_pool_alloc<unsigned long long> cnt(ctx.pool(), 1);
+    unsigned long long * dbad = cnt.get();
+    CUDA_CHECK(cudaMemsetAsync(dbad, 0, sizeof(*dbad), stream));
+    ggml_cuda_bf16_src1_cmp<<<256, 256, 0, stream>>>(cached, ref.get(), n, dbad);
+    unsigned long long bad = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&bad, dbad, sizeof(bad), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    ++hits; bad_total += bad;
+    if (bad != 0 || hits % 500 == 1) {
+        GGML_LOG_WARN("BF16_PRODUCER verify: %s n=%lld mismatches %llu (hits %llu, total mismatches %llu, %llu captured hits not checked)\n",
+                      src1->name, (long long) n, bad, hits, bad_total, skipped);
     }
 }
 
-// returns true if the GEMM applied the weight scale of dst
 template<ggml_type compute_type>
-static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+
+static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     using traits = batched_mul_mat_traits<compute_type>;
     using cuda_t = typename traits::cuda_type;
 
@@ -103,13 +143,16 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     GGML_ASSERT(ggml_is_contiguous(dst) ||
         (compute_type == GGML_TYPE_F32 && ggml_is_contiguous_1(dst)));
 
-    // the GEMM writes F32 or the compute type, see ggml_cuda_cublas_preferred_type
-    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == compute_type);
-
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    const int64_t ldc = nb1 / ggml_type_size(dst->type);
+    const int64_t ldc = nb1 / sizeof(float);
+    const int64_t ne_dst = ggml_nelements(dst);
     cudaStream_t main_stream = ctx.stream();
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+    if (ctx.cublas_handles[ctx.device][ctx.curr_stream_no] == nullptr) {
+        ggml_cuda_win32_flush_active_comm(/*cublas=*/2);
+    }
+#endif
     cublasHandle_t cublas_h = ctx.cublas_handle();
 
     const size_t src0_ts = ggml_type_size(src0->type);
@@ -124,15 +167,51 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     int64_t s12 = nb12 / src1_ts;
     int64_t s13 = nb13 / src1_ts;
 
+    float * dst_ddf = (float *) dst->data;
+
     const cuda_t * src0_ptr = nullptr;
     const cuda_t * src1_ptr = nullptr;
 
     ggml_cuda_pool_alloc<cuda_t> src0_alloc(ctx.pool());
     ggml_cuda_pool_alloc<cuda_t> src1_alloc(ctx.pool());
 
+    // BF16 GEMMs of a multi-token graph that share an F32 src1 convert it once, and a fused producer may have
+    // written the BF16 copy already (see bf16_src1_cache).  Keyed by the view root, so a reshape of a cached
+    // tensor (hc_norm is a reshape of the combine+norm output) finds it.
+    //
+    // The block is RESERVED HERE, before any plain pool allocation in this scope (TODO #298): it is registered
+    // on the pool stack and lives to the end of the graph, and the device pool is a LIFO stack, so a long-lived
+    // block allocated after a plain temporary is freed last while that temporary is still live -- the
+    // out-of-order abort.  It bites whenever this function takes the cached path with a src0 that needs its own
+    // conversion (`src0_alloc` below), e.g. an F16 src0 at BF16 compute: `GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16`
+    // on an F16 model aborted on the first prefill.  The conversions stay where they are, so the stream order of
+    // the two of them is unchanged.
+    void *        src1_bf16     = nullptr;   // the cached block (nv_bfloat16 *), when the cache is in play
+    int64_t       src1_bf16_n   = 0;
+    bool          src1_bf16_new = false;     // the put created it, so this call must fill it
+    if constexpr (compute_type == GGML_TYPE_BF16) {
+        const ggml_tensor * root = src1;
+        while (root->view_src) {
+            root = root->view_src;
+        }
+        const int64_t n = ggml_nelements(src1);
+        if (ggml_cuda_bf16_src1_cache_on() && src1->type == GGML_TYPE_F32 && ggml_is_contiguously_allocated(src1) &&
+                ne11*ne12*ne13 >= 64 && src1->data == root->data && ggml_nelements(root) == n) {
+            const auto & c = ctx.bf16_src1_cache;
+            if (c.buf && c.src1 == root && c.data == root->data && c.stream_no == ctx.curr_stream_no && c.n == n) {
+                src1_bf16 = c.buf->get();
+            } else {
+                src1_bf16     = ctx.bf16_src1_cache_put(root, n);
+                src1_bf16_new = true;
+            }
+            src1_bf16_n = n;
+        }
+    }
+
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
 
+    const int64_t t_cb0 = g_cgc_on ? ggml_time_us() : 0;
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
     } else {
@@ -157,8 +236,31 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         }
         src0_ptr = src0_alloc.get();
     }
+    if (t_cb0) { const int64_t d = ggml_time_us() - t_cb0; g_cb_us[0] += d; g_cb_n[0]++;
+                 if (d > g_cb_worst_us) { g_cb_worst_us = d; snprintf(g_cb_worst, sizeof(g_cb_worst), "src0=%s n=%lld type=%s", src0->name, (long long) ggml_nelements(src0), ggml_type_name(src0->type)); } }
 
-    if (src1->type == compute_type) {
+    const int64_t t_cb1 = g_cgc_on ? ggml_time_us() : 0;
+    bool src1_bf16_cached = false;
+    if constexpr (compute_type == GGML_TYPE_BF16) {
+        // reserved (and, on a miss, converted) above -- see the pool-order note there
+        if (src1_bf16 != nullptr) {
+            if (ggml_cuda_bf16_producer_mode() == 2 && !src1_bf16_new) {
+                // a HIT: the block was filled by a fused producer (or an earlier conversion of the same src1);
+                // re-derive it with the conversion this path would have run and compare element by element
+                ggml_cuda_bf16_src1_verify(ctx, src1, (const nv_bfloat16 *) src1_bf16, src1_bf16_n, main_stream);
+            }
+            if (src1_bf16_new) {
+                const auto convert_func = traits::convert(src1->type);
+                GGML_ASSERT(convert_func != nullptr);
+                convert_func(src1->data, (nv_bfloat16 *) src1_bf16, src1_bf16_n, main_stream);
+            }
+            src1_ptr = (const cuda_t *) src1_bf16;
+            src1_bf16_cached = true;
+        }
+    }
+    if (src1_bf16_cached) {
+        // F32 -> BF16 keeps the element strides (block size 1)
+    } else if (src1->type == compute_type) {
         src1_ptr = (const cuda_t *) src1->data;
     } else {
         src1_alloc.alloc(ggml_nelements(src1));
@@ -182,8 +284,11 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         }
         src1_ptr = src1_alloc.get();
     }
+    if (t_cb1) { g_cb_us[1] += ggml_time_us() - t_cb1; g_cb_n[1]++; }
 
-    char * dst_ptr = (char *) dst->data;
+    const int64_t t_cb2 = g_cgc_on ? ggml_time_us() : 0;
+    ggml_cuda_pool_alloc<cuda_t> dst_temp(ctx.pool());
+    char * dst_ptr;
     size_t nbd2 = dst->nb[2];
     size_t nbd3 = dst->nb[3];
 
@@ -194,30 +299,33 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const void * alpha = traits::get_alpha();
     const void * beta = traits::get_beta();
 
-    if (dst->type == GGML_TYPE_F32) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    bool prefer_f32_output = false;
+    if (compute_type == GGML_TYPE_F16) {
+        prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+    } else if (compute_type == GGML_TYPE_BF16) {
+        prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4_M(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
+    }
+
+    if (prefer_f32_output) {
+        dst_ptr = (char *) dst_ddf;
         cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type;
         cu_data_type = batched_mul_mat_traits<GGML_TYPE_F32>::data_type;
         alpha = batched_mul_mat_traits<GGML_TYPE_F32>::get_alpha();
         beta = batched_mul_mat_traits<GGML_TYPE_F32>::get_beta();
+    } else {
+        if constexpr (compute_type == GGML_TYPE_F32) {
+            dst_ptr = (char *) dst_ddf;  // Direct F32 output
+        } else {
+            dst_ptr = (char *) dst_temp.alloc(ne_dst);
+            nbd2 /= sizeof(float) / sizeof(cuda_t);
+            nbd3 /= sizeof(float) / sizeof(cuda_t);
+        }
     }
 
-    bool scale_alpha = false;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // a per-tensor weight scale is passed as alpha in device memory if the GEMM takes F32 scalars
-    // NVIDIA only: the HIP and MUSA headers do not map the pointer mode, and it is not tested there
-    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
-    ggml_cuda_pool_alloc<float> beta_dev(ctx.pool());
-    if (scale != nullptr && ggml_nelements(scale) == 1 && cu_compute_type == CUBLAS_COMPUTE_32F) {
-        GGML_ASSERT(scale->type == GGML_TYPE_F32);
-        beta_dev.alloc(1);
-        CUDA_CHECK(cudaMemsetAsync(beta_dev.get(), 0, sizeof(float), main_stream));
-        alpha = scale->data;
-        beta  = beta_dev.get();
-        CUBLAS_CHECK(cublasSetPointerMode(cublas_h, CUBLAS_POINTER_MODE_DEVICE));
-        scale_alpha = true;
-    }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (t_cb2) { g_cb_us[2] += ggml_time_us() - t_cb2; g_cb_n[2]++; }
 
+    const int64_t t_cb3 = g_cgc_on ? ggml_time_us() : 0;
     GGML_ASSERT(ne12 % ne02 == 0);
     GGML_ASSERT(ne13 % ne03 == 0);
 
@@ -229,6 +337,18 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
     //     probably because the internal kernel selection logic is suboptimal.
     if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
+#if defined(GGML_USE_HIP)
+        // block 06: the F32 skinny prefill GEMM.  Taking this shape out of rocBLAS/hipBLASLt is what makes
+        // the prefill logits reproducible on 35B-A3B and gemma4 (GREEDY-PURITY.md §44/§47), and it is
+        // faster, because the heuristic's solution for these shapes is the slowest in the pool.  The
+        // guards are the layouts the kernel assumes; anything else keeps the rocBLAS call below.
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                s01 == ne10 && s11 == ne10 && dst->nb[0] == sizeof(float) &&
+                ggml_cuda_mmf32_supported(cc, ne01, ne11, ne10, ldc)) {
+            ggml_cuda_mul_mat_f32_skinny(ctx, ne01, ne11, ne10, ldc,
+                                         (const float *) src0_ptr, (const float *) src1_ptr, (float *) dst_ptr);
+        } else
+#endif
         CUBLAS_CHECK(
             cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                     ne01, ne11, ne10,
@@ -300,12 +420,59 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (scale_alpha) {
-        CUBLAS_CHECK(cublasSetPointerMode(cublas_h, CUBLAS_POINTER_MODE_HOST));
+    if (t_cb3) { g_cb_us[3] += ggml_time_us() - t_cb3; g_cb_n[3]++; }
+
+    const int64_t t_cb5 = g_cgc_on ? ggml_time_us() : 0;
+    // Convert output back to F32 if needed
+    if (cu_data_type != CUDA_R_32F) {
+        const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
+        to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
     }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    return scale_alpha;
+    if (t_cb5) { g_cb_us[4] += ggml_time_us() - t_cb5; g_cb_n[4]++; }
+}
+
+// r496 (issue #485): where a context's library residency actually lands, measured rather than assumed.  The
+// first mul_mat that reaches cuBLAS in a context creates the handle AND pulls in rocBLAS/hipBLASLt, so the
+// free-VRAM delta around that one call is the whole residency cost (the libraries allocate once per process,
+// so the SECOND context's delta is its own handle + workspace only).  One line per context, before/after.
+// GGML_CUDA_CUBLAS_MEM_LOG=1; a diagnostic (DIAGNOSTIC.md), never needed to run the delivery.
+static bool ggml_cuda_cublas_mem_log_on() {
+    static const bool on = getenv("GGML_CUDA_CUBLAS_MEM_LOG") != nullptr;
+    return on;
+}
+
+// returns true the first time it is called for this CONTEXT, so the caller can bracket its first GEMM
+static bool ggml_cuda_cublas_mem_log_first(const ggml_backend_cuda_context & ctx) {
+    static const void * seen[GGML_CUDA_MAX_DEVICES][8] = {};
+    const int d = ctx.device;
+    if (d < 0 || d >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (seen[d][i] == &ctx) {
+            return false;
+        }
+        if (seen[d][i] == nullptr) {
+            seen[d][i] = &ctx;
+            break;
+        }
+    }
+    size_t f = 0, t = 0;
+    CUDA_CHECK(cudaMemGetInfo(&f, &t));
+    GGML_LOG_INFO("ggml_cuda (device %d): first cuBLAS GEMM in this context: free %.1f MiB before the handle "
+                  "exists (workspace %d MiB of ours, rocBLAS device memory %ld MiB, hipBLASLt ~33 MiB)\n",
+                  d, f/1048576.0, ggml_cuda_cublas_ws_mib(), ggml_cuda_rocblas_devmem_mib());
+    fflush(stderr);
+    return true;
+}
+
+static void ggml_cuda_cublas_mem_log_after(ggml_backend_cuda_context & ctx) {
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    size_t f = 0, t = 0;
+    CUDA_CHECK(cudaMemGetInfo(&f, &t));
+    GGML_LOG_INFO("ggml_cuda (device %d): first cuBLAS GEMM done: free %.1f MiB (the difference from the line "
+                  "above is what the libraries took for this context)\n", ctx.device, f/1048576.0);
+    fflush(stderr);
 }
 
 // For a matmul route that writes another type than dst: run the route on a temporary tensor of that type, then convert the result into dst.
@@ -333,17 +500,34 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
         default:
             GGML_ABORT("fatal error");
     }
+    // The inner route may have reserved a graph-lived pool stack buffer (bf16_src1_cache) above
+    // dst_alloc, which would make dst_alloc's LIFO free abort; yield that cache before this scope ends.
+    ctx.bf16_src1_cache_clear();
 }
 
-// returns true if the GEMM applied the weight scale of dst
-static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const bool mem_log = ggml_cuda_cublas_mem_log_on() && ggml_cuda_cublas_mem_log_first(ctx);
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
+        // r483: the dense Q4_K/Q6_K large-batch route of ggml_cuda_should_use_mmq() hands these GEMMs to this
+        // path, and BF16 is the compute type that route is measured with -- +4.0 % over F16 on gfx1201 / ROCm
+        // 10.2, because the BF16 arm fills ctx.bf16_src1_cache for a shared RMSNorm src1 (gate/up, Q/K/V) and
+        // BF16 keeps the F32 exponent range.  Gated on the ROUTE's own predicate so the kill switch and the
+        // ROCBLAS_USE_HIPBLASLT=0 control restore the pre-r483 arithmetic here as well (mmq.cuh).
+        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc ||
+                (GGML_CUDA_CC_IS_RDNA4(cc) && fast_bf16_hardware_available(cc) &&
+                 (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
+                 ggml_is_contiguously_allocated(src0) && ggml_cuda_rdna4_kquant_cublas())) {
             compute_type = GGML_TYPE_BF16;
+        }
+        // FP8 weights without the native FP8 GEMM (all of HIP): the per-tensor weight scale is applied after this
+        // GEMM, so the unscaled E4M3 values (up to 448) times the activations overflow F16 into inf/NaN.  E4M3
+        // converts to BF16 exactly and BF16 keeps the F32 exponent range.
+        if (src0->type == GGML_TYPE_F8_E4M3 && !fp8_mma_hardware_available(cc)) {
+            compute_type = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
         }
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
         compute_type = GGML_TYPE_F32;
@@ -362,32 +546,30 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         compute_type = GGML_TYPE_F32;
     }
 
-    const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
-    if (env_c != nullptr) {
+    // Parse GGML_CUDA_CUBLAS_COMPUTE_TYPE once: this runs for every cuBLAS matmul, and getenv() is
+    // expensive on Windows (whose getenv returns a pointer that must not be retained across calls).
+    static const ggml_type cublas_compute_type_env = []() -> ggml_type {
+        const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+        if (env_c == nullptr) {
+            return GGML_TYPE_COUNT;
+        }
         std::string env_cpp = env_c;
         for (char & c : env_cpp) {
             c = std::tolower(c);
         }
         if (env_cpp == "f32" || env_cpp == "fp32") {
-            compute_type = GGML_TYPE_F32;
+            return GGML_TYPE_F32;
         } else if (env_cpp == "f16" || env_cpp == "fp16") {
-            compute_type = GGML_TYPE_F16;
+            return GGML_TYPE_F16;
         } else if (env_cpp == "bf16") {
-            compute_type = GGML_TYPE_BF16;
+            return GGML_TYPE_BF16;
         } else if (env_cpp != "auto") {
             GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
         }
-    }
-
-    // if the GEMM writes another type than dst, it writes a temporary tensor that is then converted into dst;
-    // the temporary tensor takes this function again so that the F32 GEMM below is chunked for it as well
-    const ggml_type type_cublas = ggml_cuda_cublas_preferred_type(compute_type, dst->type, cc);
-    if (type_cublas != dst->type) {
-        bool scale_applied = false;
-        ggml_cuda_mul_mat_via_type(ctx, dst, type_cublas, [&](ggml_tensor * dst_cublas) {
-            scale_applied = ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst_cublas);
-        });
-        return scale_applied;
+        return GGML_TYPE_COUNT;
+    }();
+    if (cublas_compute_type_env != GGML_TYPE_COUNT) {
+        compute_type = cublas_compute_type_env;
     }
 
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
@@ -403,7 +585,6 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             ggml_tensor src0_chunk = *src0;
             ggml_tensor dst_chunk = *dst;
 
-            bool scale_applied = false;
             for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
                 src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
                 src0_chunk.data = (char *) src0->data + i01*src0->nb[1];
@@ -411,30 +592,261 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
                 dst_chunk.ne[0] = src0_chunk.ne[1];
                 dst_chunk.data = (char *) dst->data + i01*dst->nb[0];
 
-                const bool scale_applied_chunk = ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_chunk, src1, &dst_chunk);
-                GGML_ASSERT(i01 == 0 || scale_applied_chunk == scale_applied);
-                scale_applied = scale_applied_chunk;
+                ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_chunk, src1, &dst_chunk);
             }
-            return scale_applied;
+            return;
         }
     }
 
     switch (compute_type) {
         case GGML_TYPE_F32:
-            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst);
+            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst);
+            break;
         case GGML_TYPE_BF16:
-            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst);
+            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst);
+            break;
         case GGML_TYPE_F16:
-            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
+            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
+            break;
         default:
             GGML_ABORT("fatal error");
     }
+    if (mem_log) {
+        ggml_cuda_cublas_mem_log_after(ctx);
+    }
 }
 
-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
+bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
+                                          const ggml_tensor * ffn_gate,
+                                          const ggml_tensor * glu,
+                                          const ggml_tensor * ffn_up_bias,
+                                          const ggml_tensor * ffn_gate_bias,
+                                          const bool          thread_scale) {
+    const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
+
+    if (has_bias && (!ffn_up_bias || !ffn_gate_bias)) {
+        return false;
+    }
+
+    const bool is_mul_mat     = ffn_up->op == GGML_OP_MUL_MAT     && ffn_gate->op == GGML_OP_MUL_MAT     && glu->op == GGML_OP_GLU;
+    const bool is_mul_mat_id  = ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU;
+
+    GGML_ASSERT(ffn_up && ffn_gate && glu);
+
+    if (!is_mul_mat && !is_mul_mat_id) {
+        return false;
+    }
+
+    // the fused kernels write F32 and read F32 biases only (a BF16 result takes the plain chain)
+    if (ffn_up->type != GGML_TYPE_F32 || ffn_gate->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (has_bias && (ffn_up_bias->type != GGML_TYPE_F32 || ffn_gate_bias->type != GGML_TYPE_F32)) {
+        return false;
+    }
+
+    // A scaled pair is fused only by the callers whose arm THREADS the weight scale into its kernel (the gate+up
+    // epilogues, TODO #405), and only for the forms a kernel can apply.  Declining is exact -- the plain matmuls
+    // plus ggml_cuda_op_mul_mat_scale are the same numbers.
+    if ((ggml_cuda_mm_scaled(ffn_up) || ggml_cuda_mm_scaled(ffn_gate)) &&
+            !(thread_scale && ggml_cuda_mm_scale_foldable(ffn_up) && ggml_cuda_mm_scale_foldable(ffn_gate))) {
+        return false;
+    }
+
+    const ggml_op expected_bias_op = is_mul_mat ? GGML_OP_ADD : GGML_OP_ADD_ID;
+    const ggml_tensor * ffn_up_out   = has_bias ? ffn_up_bias   : ffn_up;
+    const ggml_tensor * ffn_gate_out = has_bias ? ffn_gate_bias : ffn_gate;
+
+    if (glu->src[0] != ffn_gate_out || glu->src[1] != ffn_up_out) {
+        return false;
+    }
+
+    if (has_bias) {
+        if (ffn_up_bias->op != expected_bias_op || ffn_gate_bias->op != expected_bias_op) {
+            return false;
+        }
+
+        if (expected_bias_op == GGML_OP_ADD) {
+            const bool up_has_mul   = ffn_up_bias->src[0] == ffn_up || ffn_up_bias->src[1] == ffn_up;
+            const bool gate_has_mul = ffn_gate_bias->src[0] == ffn_gate || ffn_gate_bias->src[1] == ffn_gate;
+            if (!up_has_mul || !gate_has_mul) {
+                return false;
+            }
+        } else { // GGML_OP_ADD_ID
+            if (ffn_up_bias->src[0] != ffn_up || ffn_gate_bias->src[0] != ffn_gate) {
+                return false;
+            }
+            if (ffn_up_bias->src[2] != ffn_up->src[2] || ffn_gate_bias->src[2] != ffn_gate->src[2]) {
+                return false;
+            }
+        }
+    }
+
+    if (ffn_up->src[0]->type != ffn_gate->src[0]->type || !ggml_are_same_shape(ffn_up->src[0], ffn_gate->src[0]) ||
+        !ggml_are_same_stride(ffn_up->src[0], ffn_gate->src[0])) {
+        return false;
+    }
+
+    if (ffn_up->src[1] != ffn_gate->src[1]) {
+        return false;
+    }
+
+    if (is_mul_mat_id && ffn_up->src[2] != ffn_gate->src[2]) {
+        return false;
+    }
+
+    static constexpr std::array<ggml_glu_op, 4> valid_glu_ops = { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI, GGML_GLU_OP_SWIGLU_CLAMP };
+
+    if (std::find(valid_glu_ops.begin(), valid_glu_ops.end(), ggml_get_glu_op(glu)) == valid_glu_ops.end()) {
+        return false;
+    }
+
+    if (const bool swapped = ggml_get_op_params_i32(glu, 1); swapped) {
+        return false;
+    }
+
+    return true;
+}
+
+// The fusion dispatcher (and the matchers it needs, e.g. ggml_cuda_should_fuse_mul_mat_vec_f and
+// ggml_cuda_rdna3_5_dense_glu_disabled) lives in ggml-cuda-try-fuse.cu; declared in ggml-cuda-try-fuse.cuh.
+
+// verify_band: callers that only pre-fill the mmvq Q8_1 activation cache (norm -> Q8_1, gated unary -> Q8_1)
+// and leave the matmul itself unchanged.  Their kernels are row-generic, so on RDNA4 and RDNA3_0 the verify band
+// (2..8 tokens) takes them too; the quantized values are the ones quantize_q8_1 would write, so W = 1..8
+// stay bit-identical.  GGML_CUDA_FUSE_Q8_1_VERIFY=0 turns it off.
+// `ggml_cuda_should_fuse_mul_mat_vec_q()` and `ggml_cuda_match_shared_expert()` live in mmvq.cu now
+// (block 09 extracted them for the shared-expert fusion); declared in mmvq.cuh.  Upstream's two later
+// refinements -- the VOLTA floor and the few-row-MMQ early-out -- are carried in mmvq.cu's copies.
+
+// Buffer- and batch-size independent, so graph_optimize produces the same graph topology for every ubatch size (see #29986).
+bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
+    const ggml_tensor * x_up = up->src[0];
+    const ggml_tensor * y    = up->src[1];
+
+    if ((up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_mmq_fusion_supported(x_up->type) ||
+            (y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_BF16) ||
+            up->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    // The fused kernel is only compiled for weights whose rows fill whole tiles (no fallback).
+    if (ggml_cuda_mmq_needs_fallback(x_up->ne[1])) {
+        return false;
+    }
+
+    if (!ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+        return false;
+    }
+
+    // The fused kernel runs both MUL_MATs at one src1 precision, see ggml_cuda_mul_mat_q.
+    if (ggml_prec_get_src(up, 1) != ggml_prec_get_src(gate, 1)) {
+        return false;
+    }
+
+    // The fused write-back applies SWIGLU_OAI with the default alpha and limit of ggml_cuda_op_swiglu_oai_single.
+    if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI && (ggml_get_op_params_f32(glu, 2) != 1.702f || ggml_get_op_params_f32(glu, 3) != 7.0f)) {
+        return false;
+    }
+
+    // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
+    return turing_mma_available(ggml_cuda_info().devices[device].cc);
+}
+
+bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
+    if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
+        return false;
+    }
+
+    // The padding of a compute-buffer weight that is a view cannot be cleared, see ggml_cuda_mul_mat.
+    const auto bad_padding_clear = [](const ggml_tensor * x) {
+        return ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+            ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
+    };
+    const int device = ggml_cuda_get_device();
+    if (!ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device) || bad_padding_clear(up->src[0]) || bad_padding_clear(gate->src[0])) {
+        return false;
+    }
+
+    // The batch size checks are done here, not in ggml_cuda_mul_mat_q_fusion_matches.
+    const ggml_tensor * x_up = up->src[0];
+    const ggml_tensor * y    = up->src[1];
+    const int           cc   = ggml_cuda_info().devices[device].cc;
+
+    // For MUL_MAT_ID: the MMVQ/MMQ choice of ggml_cuda_mul_mat_id, with the nominal tiles of all experts (the per-expert token counts are only known on the GPU).
+    const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
+    const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
+    const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
+    const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
+    // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
+    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
+        return false;
+    }
+    if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
+        return false;
+    }
+
+    // The fused kernel needs one block per tile (no stream-k split), so only fuse if the tiling is efficient.
+    return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
+}
+
+// True iff ggml_cuda_mul_mat() below would run this MUL_MAT through ggml_cuda_mul_mat_q: the same
+// predicate chain in the same order.  Keep the two in sync.
+bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    const int64_t ne11 = src1->ne[1];
+    if (ggml_cuda_mmb_supported_mm(src0, src1, dst, ctx.device, ctx.capturing)) {
+        return false;
+    }
+    const int64_t ne11_mmvf = ne11 <= MMVF_MAX_BATCH_SIZE_FLAT ? 1 : ne11;
+    if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11_mmvf, /*mul_mat_id =*/ false) || src0->ne[1] == 1) {
+        return false;
+    }
+    if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        return false;
+    }
+    // the few-row MMQ takes the shape before every MMVQ/MMQ arm below, and it reads src1 itself: a fold that
+    // elides src1's producer (`ggml_cuda_mul_mat_q_swiglu_dense_try_fuse`) would leave that tensor unwritten.
+    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc)) {
+        return false;
+    }
+    bool use_mmvq = ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
+    static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
+    if (!use_mmvq && !dense_band_off && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && ggml_is_quantized(src0->type) && ne11 <= MMVQ_MOE_MAX_BATCH_SIZE && src0->ne[1] % 128 != 0) {
+        use_mmvq = true;
+    }
+    return !use_mmvq && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
+}
+
+// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    // BF16 results run through the established F32 kernels and convert once at the end (univariate
+    // per-kernel BF16 stores are NVIDIA-only upstream; on HIP this keeps every delivery kernel intact
+    // and still gives a first-class BF16 result).
+    if (dst->type == GGML_TYPE_BF16) {
+        bool scale_folded = false;
+        ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
+            scale_folded = ggml_cuda_mul_mat(ctx, src0, src1, dst_f32);
+        });
+        return scale_folded;
+    }
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_TQ2_0) {
+        ggml_cuda_mul_mat_tq(ctx, src0, src1, dst);   // supports_op admits only what it takes (tq.cuh)
+        return false;   // the TQ kernel reads its own quantized scale form; no weight-scale fold
+    }
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
@@ -455,51 +867,76 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
-    if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
-            (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
-        return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
+        MMB_T(ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst), 6);
+        return false;
     }
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    // MMB: bf16-WMMA dequant weight GEMM (pwilkin strix-halo port). Prefill-only: the predicate
+    // requires T >= GGML_CUDA_MMB_MIN_T (default 512), so the whole decode/verify band
+    // (n_tokens <= 8) stays on the existing kernels and W = 1..8 is bit-identical either way.
+    // BF16 dense weights on RDNA4 take MMB from 33 tokens (MMVF_MAX_BATCH_SIZE_FLAT + 1) while hipBLASLt is
+    // off (ROCBLAS_USE_HIPBLASLT=0): rocBLAS's own Tensile kernels are much slower on these shapes
+    // (GGML_CUDA_MMB_BF16_DENSE / GGML_CUDA_MMB_BF16_MIN_T).
+    if (ggml_cuda_mmb_supported_mm(src0, src1, dst, ctx.device, ctx.capturing)) {
+        MMB_T(ggml_cuda_mul_mat_mmb(ctx, src0, src1, dst), 0);
+        return false;   // MMB does not fold the weight scale
+    }
+    ggml_cuda_mmb_fp8_note_declined(ctx.device, src0, src1, dst);
+
+    // Speculative verify batches (ne11 = n_q <= 8) must run the same kernel as
+    // decode (ne11 = 1): decode uses the MMVF kernel, while a larger batch can
+    // fall through to MMF, which accumulates differently and produces different
+    // logits. Use the decode (ne11 = 1) config for all small batches.
+    // The QSA indexer score flattens heads*tokens into ne11 (4*n_tps for qwen4exp), so the
+    // decode/verify band can reach ne11 = MMVF_MAX_BATCH_SIZE_FLAT while its token count is
+    // still <= MMVF_MAX_BATCH_SIZE.  Keep the whole band on the decode family (MMVF) or the
+    // verify batch falls through to MMF and accumulates differently.
+    const int64_t ne11_mmvf = ne11 <= MMVF_MAX_BATCH_SIZE_FLAT ? 1 : ne11;
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
-
-    if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
+    if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11_mmvf, /*mul_mat_id =*/ false, ne12*ne13)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
-        ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+        MMB_T(ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst), 1);
         return false;
     }
     // A transposed vector can still use MMVF (i.e. ne01 == 1)
     if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
             && src0->type == GGML_TYPE_F32
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
-            && ggml_cuda_should_use_mmvf(src1, src0->type, dst->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
+            && ggml_cuda_should_use_mmvf(src1, src0->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
         ggml_tensor dst_vec = *dst;
         dst_vec.ne[0] = ne11;
         dst_vec.ne[1] = 1;
         dst_vec.nb[1] = dst_vec.nb[0]*ne11;
         dst_vec.nb[2] = dst_vec.nb[1];
         dst_vec.nb[3] = dst_vec.nb[1];
-        ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
+        MMB_T(ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec), 2);
         return false;
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
-        if (dst->type != GGML_TYPE_F32) {
-            // MMF writes only F32
-            ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
-                ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst_f32);
-            });
-            return false;
-        }
-        ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+        MMB_T(ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst), 3);
         return false;
     }
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
-        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
-        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
+    bool use_mmvq = ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
+    // RDNA4/RDNA3_5: a dense weight whose output-row count is not a multiple of 128 takes MMQ's slow
+    // non-128-row "fallback" config (~3x per launch versus the ksplit MMVQ kernel at these small
+    // column counts; the qwen4exp n_tokens = 9 verify step).  Keep the ksplit band for those rows.
+    // GGML_CUDA_DISABLE_MMVQ_DENSE_BAND=1 is the bisect/A-B kill-switch (default on).
+    // R11 re-base: this promotion runs AFTER upstream's few-row-MMQ gate, so it only decides the shapes
+    // `ggml_cuda_should_use_mmq_few()` declines; the delivery-vs-upstream few-row ordering is D5's
+    // deferred `llama-bench` arm at R18.
+    static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
+    if (!use_mmvq && !dense_band_off && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && ggml_is_quantized(src0->type) && ne11 <= MMVQ_MOE_MAX_BATCH_SIZE && src0->ne[1] % 128 != 0) {
+        use_mmvq = true;
+    }
+    if (!use_mmq_few && use_mmvq) {
+        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
+        MMB_T(ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr), 4);
         return fold;
     }
     if (use_mmq_few) {
@@ -507,7 +944,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return scale_fold;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
-        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+        MMB_T(ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr), 5);
         return scale_fold;
     }
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
@@ -517,7 +954,16 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return weight_scale != nullptr;
         }
     }
-    return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    MMB_T(ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst), 6);
+    return false;
+}
+
+// The routed-expert (MUL_MAT_ID) MMVF arm reads src1 as an F32 pair, or as a BF16 pair for BF16 and FP8
+// weights (upstream 09c141064; MMF cannot read a BF16 src1, so those experts must take MMVF).
+// Shared by the dispatch and by ggml_cuda_mul_mat_id_needs_sync, which has to agree with it exactly.
+static inline bool mmvf_src1_ok(const ggml_tensor * src0, const ggml_tensor * src1) {
+    return src1->type == GGML_TYPE_F32 ||
+           (src1->type == GGML_TYPE_BF16 && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3));
 }
 
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
@@ -527,18 +973,26 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     const ggml_tensor * src1 = dst->src[1];
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
-    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
+    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         return true;
     }
 
-    if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
-        if (ggml_is_quantized(src0->type)) {
-            if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
-                return false;
-            }
-        } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
+    // Quantized routed experts keep the dedicated MoE MMVQ kernel over the whole verify band, so the
+    // band no longer caps the no-sync answer at MMVQ_MAX_BATCH_SIZE (block 10); upstream's FP8 MMVF
+    // arm is kept ahead of the generic AMD arm.
+    if (ggml_is_quantized(src0->type)) {
+        if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
             return false;
         }
+    } else if (src0->type == GGML_TYPE_F8_E4M3 &&
+            ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
+        return false;
+    } else if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && mmvf_src1_ok(src0, src1) &&
+            GGML_CUDA_CC_IS_AMD(cc) && src0->ne[0] % 2 == 0) {
+        // the even-column test is upstream's MMVF requirement, and it must be modelled here too: this
+        // predicate has to return true EXACTLY when ggml_cuda_mul_mat_id() falls through to the
+        // sort/scatter fallback (the assert on that path checks it, and CUDA-graph capture depends on it).
+        return false;
     }
 
     if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
@@ -558,20 +1012,90 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->type == GGML_TYPE_BF16) {
+        bool scale_folded = false;
+        ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
+            scale_folded = ggml_cuda_mul_mat_id(ctx, dst_f32);
+        });
+        return scale_folded;
+    }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
-    GGML_ASSERT(dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+
+    // wip/moe-heatmap-persistence (R2): the device-side prefill routing tally.  Run at the OUTER entry
+    // only: the cache's slot-remap redirect below re-enters this function with a stack `src0` whose
+    // `buffer` is null and whose `dst->src[2]` is the slot remap (not the routing), while the outer
+    // entry always carries the graph's true raw ids - for every path (identity, eager, staged prefill).
+    // The tally itself is band-gated (prefill only) and a no-op unless MOE_EXPERT_HEATMAP is set.
+    if (moe_cache_enabled() && src0->buffer != nullptr && ids != nullptr) {
+        moe_cache_heat_observe(dst, src0, ids, ctx.stream(), ctx.device);
+    }
+
+    // wip/moe-expert-cache slot-remap consumer: if the scheduler handed this expert table to the
+    // cache (the backend iface `moe_cache_update` returned true), read the compact arena and the
+    // slot-remapped ids instead of the full expert table.  `src0` is the redirected `input_cpy`,
+    // which the cache aliased; `moe_cache_get_table` maps it to the arena.  The shallow `src0`/
+    // `ids` copies are re-dispatched through this same function, whose cache check then misses
+    // (the copies are stack pointers), so the normal kernel selection runs on the compact table.
+    if (moe_cache_enabled()) {
+        void *    arena   = nullptr;
+        void *    remap   = nullptr;
+        int64_t   n_slots = 0;
+        int64_t   nu = 0;
+        int64_t   nt = 0;
+        size_t    eb = 0;
+        const bool served = moe_cache_get_table(dst, src0, ctx.device, &arena, &n_slots, &eb, &remap, &nu, &nt) &&
+                            (remap == nullptr || (nu == ids->ne[0] && nt == ids->ne[1]));
+        if (served) {
+            // Keep `ne[2]`/`nb` exactly as the full table so the dispatcher's kernel-family
+            // heuristics (which read `ne[2]`/`n_experts`) are unchanged and the arithmetic stays
+            // bit-identical; only the base pointer moves to the arena, and the remapped ids stay
+            // below `slots`, so the kernel never reads an expert outside the arena.  Unused expert
+            // slots are never referenced by the ids and are only skipped over.
+            GGML_UNUSED(n_slots);
+            GGML_UNUSED(eb);
+            ggml_tensor src0c = *src0;
+            src0c.data = arena;
+            // The arena is a raw cudaMalloc, not a ggml buffer; drop `buffer` so the mmvq
+            // compute-buffer padding clear (which would offset by `ggml_nbytes(src0)` = the FULL
+            // expert count) is skipped and cannot memset past the compact arena.
+            src0c.buffer = nullptr;
+            ggml_tensor idsc = *ids;
+            if (remap != nullptr) {
+                idsc.data   = remap;
+                // the remap buffer is contiguous (`n_used x n_tok`), while `ids` is a strided view
+                idsc.nb[0]  = sizeof(int32_t);
+                idsc.nb[1]  = (size_t) ids->ne[0] * sizeof(int32_t);
+            }   // else: identity fast path - the raw routing ids already index the arena
+
+            ggml_tensor * saved_s0 = dst->src[0];
+            ggml_tensor * saved_s2 = dst->src[2];
+            dst->src[0] = &src0c;
+            dst->src[2] = &idsc;
+            const bool folded = ggml_cuda_mul_mat_id(ctx, dst);
+            dst->src[0] = saved_s0;
+            dst->src[2] = saved_s2;
+            return folded;
+        }
+        // TODO #335/#336: the cache declined this table.  If a take-over hook had told the scheduler to skip
+        // `input_cpy` for it (and the slab then took its arena before this launch), that buffer holds stale or
+        // uninitialised bytes; re-fill it from the host master.  No promise outstanding -> no work.
+        moe_cache_repair_copy(src0, ctx.device, ctx.stream());
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
-    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4. Not in the expert cache's
+    // redirected re-entry (src0 is the arena copy, buffer == nullptr): its ids may be cache slots, and the kernels index
+    // the scale by the ids they read, so there the caller's ggml_cuda_op_mul_mat_scale applies it with the raw ids.
+    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL && src0->buffer != nullptr &&
         src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
         ggml_is_contiguous(ggml_get_src_scale(dst, 0));
     ggml_cuda_mm_fusion_args_host fusion = {};
@@ -581,27 +1105,45 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
+    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-        if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
-            if (ggml_is_quantized(src0->type)) {
-                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
-                if (ne2 <= mmvq_mmid_max) {
-                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
-                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
-                    return fold;
-                }
-            } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
+        // Quantized routed experts take the dedicated MoE MMVQ kernel over the whole verify band
+        // (MMVQ_MOE_MAX_BATCH_SIZE); the F32/F16 expert path keeps the 8-column MMVF band.
+        // R11 re-base: upstream's FP8 MMVF arm is kept between the two.  A BF16 src1 is admitted by
+        // upstream 09c141064 for BF16/FP8 experts (MMF cannot read it), which the type-aware MMVF
+        // predicate below decides.
+        if (ggml_is_quantized(src0->type)) {
+            const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+            if (ne2 <= mmvq_mmid_max) {
+                // an MWR-armed down node keeps its down + reduction fold, which declines an x_scale (the scale pass runs)
+                const bool fold = scale_fold && ctx.mwr_fold_experts != dst && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
+                ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
+                return fold;
+            }
+        } else if (src0->type == GGML_TYPE_F8_E4M3 &&
+                ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
+            ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+            return false;
+        } else if (ne2 <= MMVQ_MAX_BATCH_SIZE && mmvf_src1_ok(src0, src1)) {
+            // MMVF reads src0 in pairs of values, so it needs an even number of columns
+            if (GGML_CUDA_CC_IS_AMD(cc) && ne00 % 2 == 0) {
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
         }
 
+        // upstream's few-row MMQ (#32065) is NVIDIA-only (mmq-few.cu is compiled out under HIP), and MMB is
+        // RDNA-only, so the two predicates are disjoint by backend; upstream's keeps its precedence.
         if (use_mmq_few) {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+            return false;
+        }
+
+        if (ggml_cuda_mmb_supported_mmid(src0, src1, ids, dst)) {
+            ggml_cuda_mul_mat_id_mmb(ctx, src0, src1, ids, dst);
             return false;
         }
 
@@ -611,13 +1153,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
-            if (dst->type != GGML_TYPE_F32) {
-                // MMF writes only F32
-                ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
-                    ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst_f32);
-                });
-                return false;
-            }
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
             return false;
         }
@@ -653,6 +1188,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     std::vector<char> ids_host(ggml_nbytes(ids));
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
+#endif
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
@@ -660,6 +1198,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                 const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
                 assert(expert_to_use >= -1 && expert_to_use < ne02);
+                // an id may repeat within a row: each occurrence is a separate dst column with its own src1 column
                 if (expert_to_use == i02) {
                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                     ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
@@ -686,6 +1225,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 
     CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
+#endif
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
@@ -755,6 +1297,22 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
         nb1, nb2, nb3, stream);
+
+    // The cuBLAS BF16 arm reserves a GRAPH-LIVED `bf16_src1_cache` block on the pool stack, while this function
+    // holds three PLAIN pool allocations (`ids_buf_dev`, `src1_sorted`, `dst_sorted`) across the matmul calls
+    // above.  The device pool is a LIFO, so a graph-lived block allocated above a plain temporary makes that
+    // temporary's destructor free out of order -- the `pool free OUT OF ORDER` abort at the VMM pool's free
+    // (ggml_cuda_pool_vmm).  bf16_src1_cache_put()'s own rule (reserve the block before the plain allocations
+    // of ITS scope) cannot see these three, so drop the cache here, while it is still the newest live block:
+    // the pop is LIFO-correct and the destructors below then unwind.
+    //
+    // This is the only scope in the backend that holds plain pool blocks across a matmul, and it is reached
+    // whenever compute_type is BF16 with a src0 that needs its own conversion: an F8_E4M3 or NVFP4 expert
+    // table at BF16 compute (a BF16 *weight* skips the src0 conversion, which is why only a converted src0
+    // trips it), an F16 src0 under `GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16`, or a device whose
+    // `prefer_fp32_acc` selects BF16.  Measured on gfx1201: `test-backend-ops -o MUL_MAT_ID` aborts here
+    // without this line and passes 1097/1097 with it.
+    ctx.bf16_src1_cache_clear();
     return false;
 }
 
@@ -766,7 +1324,6 @@ static __global__ void mul_mat_scale_dense(ggml_cuda_float_type_t<type_dst> * ds
         int64_t sne0, int64_t sne1, int64_t sne2, int64_t sne3,
         size_t snb0, size_t snb1, size_t snb2, size_t snb3) {
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
-
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ne0*ne1*ne2*ne3) {
         return;
@@ -785,7 +1342,6 @@ static __global__ void mul_mat_scale_id(ggml_cuda_float_type_t<type_dst> * dst, 
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ids_s0, int64_t ids_s1,
         size_t channel_stride, size_t expert_stride) {
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
-
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ne0*ne1*ne2) {
         return;
@@ -803,7 +1359,6 @@ static __global__ void mul_mat_scale_id(ggml_cuda_float_type_t<type_dst> * dst, 
 template <ggml_type type_dst>
 static void ggml_cuda_op_mul_mat_scale_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
-
     const bool is_id = dst->op == GGML_OP_MUL_MAT_ID;
     const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
     GGML_ASSERT(scale != NULL && scale->type == GGML_TYPE_F32);

@@ -4,6 +4,7 @@
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/common-reduce.cuh"
 #include "ggml-cuda/common-fastdiv.cuh"
+#include "common-rdna-host.cuh"
 #include "ggml-cuda/convert.cuh"
 
 #include <cstdint>
@@ -73,6 +74,7 @@ gated_delta_net_cuda(const T *     q,
                                      int64_t       state_slot_stride,
                                      int           K,
                                      const gdn_replay_args rep) {
+                                     const gdn_ng_args ng) {
     static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128 && std::is_same_v<T, float>), "the prologue is for F32, S_v 128 without KDA");
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
@@ -496,6 +498,7 @@ static void ggml_cuda_op_gated_delta_net_t(
     const float * s_d   = (const float *) src_state->data;
     float *       dst_d = (float *) dst->data;
 
+
     GGML_ASSERT(ggml_is_contiguous_rows(src_q));
     GGML_ASSERT(ggml_is_contiguous_rows(src_k));
     GGML_ASSERT(ggml_is_contiguous_rows(src_v));
@@ -655,6 +658,8 @@ void ggml_cuda_op_gated_delta_net_fused_cache(
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
 }
 
+int ggml_cuda_gdn_cache_cpy_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+}
 void ggml_cuda_op_gated_delta_net_prologue(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache,
         ggml_cuda_gated_delta_net_prologue pro) {

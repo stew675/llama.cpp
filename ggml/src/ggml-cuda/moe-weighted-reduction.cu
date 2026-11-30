@@ -10,6 +10,13 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
                                               T *           __restrict__ dst,
                                               const int64_t n_embd,
                                               const int     n_expert_used) {
+typedef float moe_nt_f4 __attribute__((ext_vector_type(4)));
+
+// The reduction's arithmetic, one knob (see moe-weighted-reduction.cuh).  Reading it also names the arm under
+// GGML_CUDA_MWR_DEBUG, so a census can never grade an arm the run did not take.
+}
+static __global__ void moe_weighted_reduction_f32_vec4(const float * __restrict__ experts,
+    if (i4 >= n_embd4) {
     const int64_t token = blockIdx.x;
     const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (col >= n_embd) {
@@ -43,10 +50,6 @@ static void launch_moe_weighted_reduction(const T *     experts,
         <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
 }
 
-void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
-                                         const ggml_tensor *         experts,
-                                         const ggml_tensor *         expert_scale,
-                                         const ggml_tensor *         weights,
                                          ggml_tensor *               dst) {
     GGML_ASSERT(experts->type == GGML_TYPE_F32 || experts->type == GGML_TYPE_BF16);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
@@ -63,12 +66,14 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     cudaStream_t  stream        = ctx.stream();
 
     const float * expert_scale_d = expert_scale ? (const float *) expert_scale->data : nullptr;
-    if (experts->type == GGML_TYPE_BF16) {
         launch_moe_weighted_reduction((const nv_bfloat16 *) experts->data, expert_scale_d, (const float *) weights->data,
                                       (nv_bfloat16 *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
     } else {
         launch_moe_weighted_reduction((const float *) experts->data, expert_scale_d, (const float *) weights->data,
                                       (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+    if (ggml_cuda_mmb_blk16() && ggml_cuda_mmb_is_bf16_only(dst)) {
     }
+                                  expert_scale ? (const float *) expert_scale->data : nullptr,
+                                  (const float *) weights->data,
     CUDA_CHECK(cudaGetLastError());
 }

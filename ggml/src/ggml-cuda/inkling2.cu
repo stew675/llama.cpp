@@ -345,6 +345,7 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const int  block_size = 192;
     const dim3 grid(Q, T, 1);
 
+
     // 16 byte accesses: n, the row strides and the base addresses must be multiples of 4 floats
     const bool use_vec4 = n % 4 == 0 && (stack->nb[1] | stack->nb[2] | cur->nb[2] | query->nb[1]) % 16 == 0 &&
         ((uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data | (uintptr_t) dst->data) % 16 == 0;

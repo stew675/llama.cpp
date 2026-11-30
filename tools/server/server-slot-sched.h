@@ -72,6 +72,7 @@ struct server_prompt_data {
     size_t size() const {
         return main.size() + drft.size();
     }
+    }
 };
 
 struct server_prompt_cache_state {
@@ -80,6 +81,16 @@ struct server_prompt_cache_state {
 
     size_t size() const {
         size_t res = data.size();
+
+        for (const auto & ckpt : prompt.checkpoints) {
+            res += ckpt->size();
+        }
+
+        return res;
+    }
+
+    // the bytes reserved, the checkpoints included: a checkpoint is sized exactly and never comes from the buffer pool,
+    // so its size() is its footprint
 
         for (const auto & ckpt : prompt.checkpoints) {
             res += ckpt->size();
@@ -186,6 +197,10 @@ struct server_prompt_cache {
     size_t size() const;
 
     size_t n_tokens() const;
+    common_state_data take(size_t n);
+    void recycle(common_state_data && buf);
+
+    // drop spare buffers, smallest first, until the cache reserves no more than `budget` bytes
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
@@ -236,6 +251,7 @@ struct server_slot_plan {
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;

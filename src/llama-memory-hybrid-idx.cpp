@@ -192,6 +192,7 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         mem_idx_stale_set(seq_id, stale);
     }
 
+
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
 }
 

@@ -815,6 +815,9 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         }
     }
 
+        }
+    }
+
     // load the tensor data only if requested
     if (params.ctx != nullptr) {
         // if the provided gguf_context is no_alloc, then we create "empty" tensors and do not read the binary blob
@@ -1021,6 +1024,8 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
     struct gguf_context * result = gguf_init_from_file_ptr(file, params);
     fclose(file);
     return result;
+}
+
 }
 
 void gguf_free(struct gguf_context * ctx) {

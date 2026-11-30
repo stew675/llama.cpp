@@ -1132,6 +1132,8 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
     return tmpls;
 }
 
+}
+
 const char * common_chat_format_name(common_chat_format format) {
     switch (format) {
         case COMMON_CHAT_FORMAT_CONTENT_ONLY:

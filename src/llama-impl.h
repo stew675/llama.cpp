@@ -1,5 +1,6 @@
 #pragma once
 
+
 #include "ggml.h" // for ggml_log_level
 
 #include <string>
@@ -40,6 +41,7 @@ struct no_init {
     T value;
     no_init() = default;
 };
+
 
 template <typename dst_t, typename src_t>
 static inline dst_t llama_cast(src_t v) {
