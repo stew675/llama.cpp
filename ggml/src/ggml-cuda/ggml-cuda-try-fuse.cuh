@@ -1,3 +1,10 @@
+// The delivery's CUDA graph fusion dispatcher (matchers + per-concern try-fuse arms).
+// Split out of ggml-cuda.cu (an upstream hub); declared here, defined in ggml-cuda-try-fuse.cu.
+#pragma once
+#include "common-context.cuh"
+
+#include "common.cuh"
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 
 // Upstream #29948's dense fused gate/up/GLU MMQ predicate (defined in ggml-cuda.cu, next to the matcher the
@@ -26,6 +33,9 @@ struct ggml_cuda_gdn_gather_index {
         // the rs_replay window gather: a GET_ROWS whose source (src[0]) roots at the gather.  It still sets other_reader
         // (the deferrals above stay as they were); other_nonwin: a non-view reader other than that GDN and the window gathers
     };
+    std::unordered_map<const ggml_tensor *, gather_info>      gathers; // keyed by the candidate GET_ROWS
+    std::unordered_map<const ggml_tensor *, std::vector<int>> writers; // cache root -> non-view nodes rooted at it
+    bool built = false;
 };
 void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_gather_index & idx);
 
@@ -38,6 +48,24 @@ void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_
 // inside one graph_compute and dropped with it (ggml_backend_cuda_context::use_counts_cur).
 // GGML_CUDA_USE_COUNT_INDEX=0 walks (the pre-#379 behaviour); =2 runs both and aborts on a different answer, which
 // is the decision-equivalence oracle.
+struct ggml_cuda_use_counts {
+    std::unordered_map<const ggml_tensor *, int> uses;   // tensor -> number of node source slots reading it
+    bool built = false;
+};
 bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
 // the conv-state gather of a GDN layer whose direct conv reads the cache row itself (ggml_cuda_gdn_conv_direct)
 bool ggml_cuda_gdn_conv_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
+struct ggml_cuda_topk_moe_args;
+bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, struct ggml_cuda_topk_moe_args & args);
+
+// upstream 4f9c6e7bf fusion graph passes (defined in ggml-cuda-try-fuse.cu, called by graph_optimize): gather a
+// conv-state chain or a GDN-prologue chain next to its consumer and keep its inputs alive until the fused kernel runs
+struct ggml_backend_graph_optimize_params;
+void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, struct ggml_backend_graph_optimize_params * params);
+void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, struct ggml_backend_graph_optimize_params * params);
+
+// [TAG_CONVERT_SCRATCH] reserve the converted copy of producer outputs read by quantized matmuls (called from graph_optimize)
+void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+// [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
+const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);

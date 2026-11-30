@@ -32,6 +32,7 @@ int64_t ggml_cuda_mmvf_block_size(const int64_t ncols, const int cc, const int w
     int64_t max_block_size  = 256;
     if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
         max_block_size = 128;
+    }
     for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
         const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
         if (niter < niter_best) {
@@ -497,7 +498,6 @@ static __global__ void mul_mat_vec_f(
         if (use_bias) {
             value += x_bias[tid*stride_col_dst + row];
         }
-        }
 
         if (use_gate) {
             float gate_value = sumf_gate[tid];
@@ -527,9 +527,18 @@ static __global__ void mul_mat_vec_f(
         }
     }
 
-    dst[tid*stride_col_dst + row] = ggml_cuda_cast<T_dst>(value);
+    if constexpr (gate_beta) {
+        if (!gb_beta) {
+            // add_softplus_mul_bcast_f32 (unary.cu) on the value the plain kernel would store: bit-identical.
+            // `log1pf(expf(x))`, NOT `logf(1.0f + expf(x))` -- the latter is a different rounding and the chain
+            // this epilogue replaces uses `op_softplus` (issue #265; the Q8_0 sibling in mmvq.cu).
             const float xb = value + fusion.gb_dt[row];
             value = ((xb > 20.0f) ? xb : log1pf(expf(xb))) * fusion.gb_a[row];
+        } else if (fusion.gb_beta_sig) {
+            value = mmvf_op_sigmoid(value);   // unary.cu's op_sigmoid of the stored value
+        }
+    }
+
     dst[tid*stride_col_dst + row] = value;
 
     if constexpr (!has_fusion) {
@@ -1217,14 +1226,13 @@ static void mul_mat_vec_f_cuda(
 }
 
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-    const ggml_cuda_mm_fusion_args_host * fusion) {
-    // a BF16 src1 and a BF16 dst only for BF16 and FP8 weights
+    const ggml_cuda_mm_fusion_args_host * fusion, const ggml_cuda_mm_fusion_args_device * gb) {
+    // a BF16 src1 only for BF16 and FP8 weights
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 ||
                        (src1->type == GGML_TYPE_BF16 && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3)));
+    // the shared-expert gate/beta arms read src1 as scalar floats (F32-only, D105/T-33)
     GGML_ASSERT(gb == nullptr || src1->type == GGML_TYPE_F32);
     GGML_ASSERT(!ids ||  ids->type == GGML_TYPE_I32);
-    GGML_ASSERT(         dst->type == GGML_TYPE_F32 ||
-                       ( dst->type == GGML_TYPE_BF16 && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3)));
     GGML_ASSERT(         dst->type == GGML_TYPE_F32);
 
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -1257,13 +1265,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
         GGML_ASSERT(  ids || dst->ne[1] == 1);
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_F8_E4M3);
         if (fusion->x_bias) {
-            // F32, or BF16 for a BF16 result without ids and gate (e.g. the residual of MUL_MAT + ADD)
-            GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32 ||
-                (fusion->x_bias->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16 && !ids && !fusion->gate));
+            GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32);
             GGML_ASSERT(fusion->x_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->x_bias->ne[1] == src0->ne[2]);
-            fusion_local.x_bias      = fusion->x_bias->data;
-            fusion_local.x_bias_type = fusion->x_bias->type;
+            fusion_local.x_bias = fusion->x_bias->data;
         }
         if (fusion->gate) {
             GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
@@ -1291,6 +1296,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
     }
+    if (gb && gb->sma_dst) {
         GGML_ASSERT(!fusion && !ids && gb->gb_x2 == nullptr && ne01 == 1);
         fusion_local.sma_x      = gb->sma_x;
         fusion_local.sma_y      = gb->sma_y;
@@ -1299,12 +1305,15 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
         fusion_local.sma_x_s1   = gb->sma_x_s1;
         fusion_local.sma_y_s1   = gb->sma_y_s1;
         fusion_local.sma_dst_s1 = gb->sma_dst_s1;
+    } else if (gb) {
         GGML_ASSERT(!fusion && !ids && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F32) && gb->gb_nrows == ne01);
         fusion_local.gb_x2    = gb->gb_x2;
         fusion_local.gb_dst2  = gb->gb_dst2;
         fusion_local.gb_dt    = gb->gb_dt;
         fusion_local.gb_a     = gb->gb_a;
         fusion_local.gb_nrows = gb->gb_nrows;
+        fusion_local.gb_beta_sig = gb->gb_beta_sig;
+    }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = src1->nb[1] / ts_src1;
@@ -1327,32 +1336,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
-    // BF16 and FP8 weights: an F32 or a BF16 src1, an F32 or a BF16 dst
-    const auto launch_bf16_fp8 = [&](const auto * src0_d) {
-        const auto launch = [&](const auto * y, auto * d) {
-            mul_mat_vec_f_cuda(src0_d, y, ids_d, fusion_local, d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
-                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
-                ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
-        };
-        if (src1->type == GGML_TYPE_BF16) {
-            if (dst->type == GGML_TYPE_BF16) {
-                launch((const nv_bfloat16 *) src1->data, (nv_bfloat16 *) dst->data);
-            } else {
-                launch((const nv_bfloat16 *) src1->data, (float *) dst->data);
-            }
-        } else {
-            if (dst->type == GGML_TYPE_BF16) {
-                launch((const float *) src1->data, (nv_bfloat16 *) dst->data);
-            } else {
-                launch((const float *) src1->data, (float *) dst->data);
-            }
-        }
-    };
-
     switch (src0->type) {
         case GGML_TYPE_F32: {
             const float * src0_d = (const float *) src0->data;
-            mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
+            mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, gb && gb->gb_x2 ? 2*ne01 : ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                 ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
         } break;
@@ -1363,10 +1350,25 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
                 ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
         } break;
         case GGML_TYPE_BF16: {
-            launch_bf16_fp8((const nv_bfloat16 *) src0->data);
+            const nv_bfloat16 * src0_d = (const nv_bfloat16 *) src0->data;
+            if (src1->type == GGML_TYPE_BF16) {
+                mul_mat_vec_f_cuda(src0_d, (const nv_bfloat16 *) src1->data, ids_d, fusion_local, dst_d, ne00, gb && gb->gb_x2 ? 2*ne01 : ne01, ncols_dst, s01,
+                    stride_col_y, stride_col_dst, ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                    ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
+                break;
+            }
+            mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, gb && gb->gb_x2 ? 2*ne01 : ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
+                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
         } break;
         case GGML_TYPE_F8_E4M3: {
-            launch_bf16_fp8((const ggml_fp8_e4m3_t *) src0->data);
+            const ggml_fp8_e4m3_t * src0_d = (const ggml_fp8_e4m3_t *) src0->data;
+            if (src1->type == GGML_TYPE_BF16) {
+                mul_mat_vec_f_cuda(src0_d, (const nv_bfloat16 *) src1->data, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01,
+                    stride_col_y, stride_col_dst, ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                    ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream());
+                break;
+            }
             mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                 ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream());

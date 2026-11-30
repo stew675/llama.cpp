@@ -97,6 +97,8 @@ struct ggml_cuda_mm_fusion_args_device {
     const float * gb_a = nullptr;
     int gb_nrows = 0;
     // 1: the beta rows store sigmoid(v) (the merged ssm_beta_alpha fold, which writes the SIGMOID node's tensor)
+    int gb_beta_sig = 0;
+    // mmvq row concat GDN epilogue (ggml_cuda_mm_fusion_args_host::gdn_*): reads gb_dt / gb_a; -1: no such segment
     int gdn_gate_seg = -1;
     int gdn_beta_seg = -1;
     // dense row concat (ksplit, 1 token): rows >= cat_row[k] read cat_x[k] and write cat_dst[k], at row - cat_row[k]

@@ -180,3 +180,20 @@ static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
 //     not instantiated here) -- those pairs keep the class decline.
 // src[3+i] (the INPUT scale) is not part of this: no backend applies it (the CPU reference applies src[2+i]
 // only), so both the fused and the plain chain ignore it.
+static inline bool ggml_cuda_mm_scale_foldable(const struct ggml_tensor * t) {
+    const struct ggml_tensor * s = ggml_get_src_scale(t, 0);
+    if (s == nullptr) {
+        return true;
+    }
+    if (s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s)) {
+        return false;
+    }
+    if (t->src[0]->type != GGML_TYPE_NVFP4) {
+        return false;
+    }
+    if (ggml_is_scalar(s)) {
+        return t->op != GGML_OP_MUL_MAT_ID;
+    }
+    return t->op == GGML_OP_MUL_MAT_ID && s->ne[0] == t->src[0]->ne[2] &&
+           s->ne[1] == 1 && s->ne[2] == 1 && s->ne[3] == 1;
+}
