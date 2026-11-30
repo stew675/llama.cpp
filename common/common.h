@@ -183,7 +183,6 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,   // standalone draft model speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   // Eagle3 speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      // Multi-token prediction
-    COMMON_SPECULATIVE_TYPE_DRAFT_DFLY,     // HY4 Flash DFly2 speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   // DFlash speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   // DSpark speculative decoding (DFlash + Markov head)
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  // DFlash2 speculative decoding (DFlash + selector)
@@ -389,6 +388,9 @@ struct common_params_speculative_ngram_mod {
 
     int32_t n_max = 64;
     int32_t n_min = 48;
+};
+
+struct common_params_speculative_ngram_v2 {
 };
 
 struct common_params_speculative_ngram_map {
@@ -630,6 +632,7 @@ struct common_params {
     ggml_type act_type     = GGML_TYPE_F32; // activation data type (BF16 only where supported)
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    bool   moe_cache_mib_arg   = false; // --moe-cache-mib was given a positive value (delivery: translated to MOE_EXPERT_CACHE_MIB_TOTAL, so moe_cache_size stays 0)
     size_t moe_cache_host_size = 0;     // host cache size in bytes for routed MoE experts read from the model files
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
@@ -647,6 +650,7 @@ struct common_params {
         bool cpu_share     = false;
         bool host_size     = false;
     } moe_cache_fit_keep;
+
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -696,6 +700,7 @@ struct common_params {
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
+
 
     // llama-connect params
     bool        server_connect      = false;
@@ -981,6 +986,7 @@ std::string common_get_env(const std::string & name);
 void        common_set_env(const std::string & name, const std::string & value);
 
 //
+//
 // Filesystem utils
 //
 
@@ -1072,6 +1078,7 @@ struct common_init_result {
 
     llama_model * model();
     llama_context * context();
+
 
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();
@@ -1277,6 +1284,7 @@ std::vector<llama_token> common_tokenize(
            const std::string & text,
                         bool   add_special,
                         bool   parse_special = false);
+
 
 // tokenizes a token into a piece, optionally renders special/control tokens
 // should work similar to Python's `tokenizer.id_to_piece`

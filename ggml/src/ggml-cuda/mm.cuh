@@ -2,18 +2,26 @@
 
 #include "common-context.cuh"
 
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+// Defined in ggml-cuda.cu and called from both ggml-cuda.cu and mm.cu.
+void ggml_cuda_win32_flush_active_comm(int kind);
+#endif
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
     const ggml_tensor * gate = nullptr;
     const ggml_tensor * gate_bias = nullptr;
     const ggml_tensor * x_scale = nullptr;
     const ggml_tensor * gate_scale = nullptr;
+    // when set (with glu_op == GGML_GLU_OP_NONE), the gate result is written
+    // to this separate destination instead of being combined into the main output
     ggml_glu_op glu_op;
     float glu_limit = 0.0f;
     ggml_prec prec_src1 = GGML_PREC_UNDEFINED; // src1 precision requested by the fused MUL_MATs (MMQ)
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    const ggml_tensor * gate_ids = nullptr;
 };
 
 struct ggml_cuda_mm_fusion_args_device {
@@ -29,10 +37,16 @@ struct ggml_cuda_mm_fusion_args_device {
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
+    uint32_t cat_stride_col_dst[2] = { 0, 0 };
+    // separate slot-remapped routing for the gate lane (nullptr: reuse ids)
+    const void * gate_ids = nullptr;
+    uint32_t gate_ids_stride = 0;
 };
+
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
+// tiny-K F32 matmul (mm.cu): the matmuls its kernel takes, and GGML_CUDA_TINY_K_MM (0 off, 1 on, 2 verify)
 
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 
@@ -53,6 +67,7 @@ void ggml_cuda_mul_mat_q(
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+
 
 // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.
 // GGML_CUDA_MMQ_PREC, if set, replaces prec_requested. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).

@@ -79,6 +79,9 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
         }
         return x;
     }
+    GGML_UNUSED(only_lane0_is_used); // this arm already leaves every lane with the correct result
+    GGML_UNUSED(only_lane0_is_used); // every lane receives the correct result
+#pragma unroll
 }
 
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>

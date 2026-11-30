@@ -111,6 +111,8 @@ void server_queue::pop_deferred_tasks(int id_slot) {
     worker.notify();
 }
 
+}
+
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (sleeping) {

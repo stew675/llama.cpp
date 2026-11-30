@@ -599,6 +599,30 @@ void main() {
                 continue;
             }
 
+            FLOAT_TYPE Pf[rows_per_thread];
+            bool any_live = false;   // any row of this thread that attends to column c
+            bool any_mask = false;   // any row masked out at column c (P == +0.0)
+            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                Pf[r] = kv_active ? FLOAT_TYPE(USE_EXP2 ? exp2(float(Sf[r][c]) - Mf[r]) : exp(float(Sf[r][c]) - Mf[r])) : FLOAT_TYPE(0);
+                Lf[r] += Pf[r];
+                if (Pf[r] != FLOAT_TYPE(0.0)) {
+                    any_live = true;
+                } else {
+                    any_mask = true;
+                }
+            }
+
+            // Masked cells (P == +0.0) must not read V at all: on some targets
+            // is inexact, so a fully masked column would leak the sign of whatever
+            // V the cell last held (e.g. a freed KV cell) into the output. A fully
+            // masked column contributes exactly +0.0, so it can be skipped outright;
+            // partially masked columns skip the masked rows below.
+            if (!any_live) {
+                continue;
+            }
+
+            // V prefetch stays after the !any_live skip so a fully masked column
+            // never reads V (gfx1151 WMMA +-0.0 leak invariant, delivery arm).
             FLOAT_TYPEV4 Vf_arr[V_PREFETCH ? HSV_per_thread / 4 : 1];
             if (V_PREFETCH) {
                 [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
@@ -606,16 +630,18 @@ void main() {
                 }
             }
 
-            FLOAT_TYPE Pf[rows_per_thread];
-            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                Pf[r] = kv_active ? FLOAT_TYPE(USE_EXP2 ? exp2(float(Sf[r][c]) - Mf[r]) : exp(float(Sf[r][c]) - Mf[r])) : FLOAT_TYPE(0);
-                Lf[r] += Pf[r];
-            }
-
             [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
                 FLOAT_TYPEV4 Vf = V_PREFETCH ? Vf_arr[d] : load_v(c * cols_per_iter + col_tid, vcol, d * D_split + d_tid, v_offset, kv_active);
-                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                    Of[r][d] = fma(FLOAT_TYPEV4(Pf[r]), Vf, Of[r][d]);
+                if (any_mask) {
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        if (Pf[r] != FLOAT_TYPE(0.0)) {
+                            Of[r][d] = fma(FLOAT_TYPEV4(Pf[r]), Vf, Of[r][d]);
+                        }
+                    }
+                } else {
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        Of[r][d] = fma(FLOAT_TYPEV4(Pf[r]), Vf, Of[r][d]);
+                    }
                 }
             }
         }

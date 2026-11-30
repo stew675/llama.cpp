@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 
+
 // contiguous kernels
 template <typename T, int dim>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(const T * x,
@@ -102,6 +103,7 @@ static void concat_cont_cuda(const ggml_tensor * src0, const ggml_tensor * src1,
     }
     concat_cont<T, 2><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
                                                                  stride_x, stride_y, stride_dst);
+}
 }
 
 template <typename T, int dim>

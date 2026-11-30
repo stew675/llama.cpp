@@ -203,6 +203,8 @@ void llama_memory_recurrent::clear(bool data) {
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
 }
+static bool rs_rollback_debug() {
+}
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     uint32_t new_head = size;
@@ -996,6 +998,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
     io.write(&s_trans, sizeof(s_trans));
     io.write(&n_layer, sizeof(n_layer));
 
+
     // Iterate and write all the R tensors first, each row is a cell
     // Get whole range at a time
     for (uint32_t il = 0; il < n_layer; ++il) {
@@ -1088,6 +1091,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         for (uint32_t il = 0; il < n_layer; ++il) {
             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
                 if (t == nullptr) continue;
+
 
                 const uint64_t size_row = t->nb[1];
                 io.write(&size_row, sizeof(size_row));

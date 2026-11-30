@@ -16,6 +16,7 @@
 // llama_memory_hybrid_idx
 //
 
+
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
                      bool   no_alloc,
@@ -199,6 +200,7 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         mem_idx_stale_set(seq_id, stale);
     }
 
+
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
 }
 
@@ -321,6 +323,8 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
 }
 
+}
+
 //
 // llama_memory_hybrid_idx_context
 //
@@ -332,6 +336,11 @@ static std::vector<uint32_t> llama_memory_hybrid_idx_ns(const llama_kv_cache::sl
 
     for (const auto & sinfo : sinfos) {
         res.push_back(sinfo.s1 - sinfo.s0 + 1);
+    }
+
+    return res;
+}
+
     }
 
     return res;
@@ -658,6 +667,8 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     GGML_ASSERT(i_cur < ns_ubatch.size());
 
     return ns_ubatch[i_cur];
+}
+
 }
 
 llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {

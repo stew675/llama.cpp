@@ -241,6 +241,7 @@ static ggml_backend_buffer_type_t non_host_buffer_type() {
         /* .set_tensor_n  = */ nullptr,
         /* .get_tensor_n  = */ nullptr,
         /* .cpy_tensor_n  = */ nullptr,
+        /* .get_tensor_split_plan = */ nullptr,
     };
     static ggml_backend_buffer_type buft = {
         /* .iface = */ {
@@ -254,6 +255,9 @@ static ggml_backend_buffer_type_t non_host_buffer_type() {
             /* .get_alloc_size   = */ nullptr,
             /* .get_alloc_size_n = */ nullptr,
             /* .is_host          = */ nullptr,
+            /* .get_compute_margin_pct = */ nullptr,
+            /* .alloc_buffer_usage = */ nullptr,
+            /* .get_compute_chunk_bytes = */ nullptr,
         },
         /* .device  = */ ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
         /* .context = */ nullptr,
@@ -277,7 +281,12 @@ static bool supports_moe_cache(ggml_backend_dev_t dev) {
     return ggml_backend_dev_supports_op(dev, ggml_mul_mat_id(ctx.get(), experts, cur, ids));
 }
 
-// MoE archs that are also tested with the experts in host memory
+// MoE archs that are also tested with the experts in host memory.
+// Run ONE host-expert arch per process (`-a deepseek2`, `-a deepseek4`, `-a deepseek41`): the row arms the
+// movable-boundary slab, and a slab holds its VRAM for the rest of the process (ROCm cannot unmap a
+// sub-range), so a later arch's model would only have the slab headroom to load into.  The dsv4 arches are
+// here for the raw cache's synthetic reserve probe (its full-cache context and its write-index shape,
+// issue #300), which only runs when the model has host-resident experts.
 static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_DEEPSEEK2:
@@ -286,6 +295,8 @@ static bool host_experts_test(const llm_arch arch) {
         default:
             return false;
     }
+}
+static bool moe_cache_test(const llm_arch arch) {
 }
 
 // writes arch-resolved GGUF keys into the fixture context, the test-side equivalent of llama_model_saver
@@ -330,6 +341,7 @@ struct kv_writer {
 };
 
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const bool merged_hc = false) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -1116,16 +1128,16 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool no_host = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
-    model_params.load_mode = LLAMA_LOAD_MODE_NONE;
     std::vector<ggml_backend_dev_t> devs_copy = devs;
     devs_copy.push_back(nullptr);
     model_params.devices = devs_copy.data();
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
+    model_params.no_host = no_host;
     model_params.no_host = no_host;
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
@@ -1142,10 +1154,8 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f,
-        const size_t moe_cache_host_size = 0) {
-    // a host tier is not used for experts in pinned memory, where a model that is not mapped has its host experts
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size > 0);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1158,6 +1168,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         // the MoE cache is only used for small ubatches
         ctx_params.moe_cache_size = moe_cache_size;
         ctx_params.moe_cache_cpu_share = moe_cache_cpu_share;
+        ctx_params.moe_cache_host_size = moe_cache_host_size;
         ctx_params.moe_cache_host_size = moe_cache_host_size;
         ctx_params.n_ubatch = 2;
     }
@@ -1877,7 +1888,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";
@@ -1908,6 +1919,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 LOG(template_row_res.c_str(), status_nmse.c_str(), nmse_str, status_roundtrip.c_str(), status_mixed.c_str(), mixed_str);
             }
         }
+    }
+
     }
 
     if (n_tests == 0) {

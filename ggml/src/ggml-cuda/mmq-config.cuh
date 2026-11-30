@@ -350,7 +350,6 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
-    int nstages = 0; // Number of pipeline stages of the selected config.
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -358,55 +357,6 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
-}
-
-// Pipelined MoE kernel, see mul_mat_q_kq_pipe_moe.
-static constexpr int GGML_CUDA_MMQ_KQ_PIPE_I = 128;
-// Smallest mean number of tokens per expert for the pipelined MoE kernel.
-static constexpr int GGML_CUDA_MMQ_KQ_PIPE_J_MIN = 8;
-
-// Bytes of one weight row per K step of 256 values, and the copy width.
-static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_row_nbytes(const ggml_type type) {
-    return type == GGML_TYPE_Q4_K   ? (int) sizeof(block_q4_K)   :
-           type == GGML_TYPE_Q5_K   ? (int) sizeof(block_q5_K)   :
-           type == GGML_TYPE_IQ4_XS ? (int) sizeof(block_iq4_xs) : 0;
-}
-
-static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_copy_nbytes(const ggml_type type) {
-    return ggml_cuda_mmq_kq_pipe_row_nbytes(type) % 16 == 0 ? 16 : 8;
-}
-
-static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_stage_nbytes(const ggml_type type, const int J) {
-    return GGML_CUDA_MMQ_KQ_PIPE_I*ggml_cuda_mmq_kq_pipe_row_nbytes(type) + 2*J*(int) sizeof(block_q8_1_mmq);
-}
-
-static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_tile_x_nbytes(const ggml_cuda_mmq_config & config) {
-    return config.I*ggml_cuda_mmq_calc_sram_stride(config.sram_layout, 4)*4;
-}
-
-// Tile slots, ids_dst, the weight tile and the stages.
-static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_nbytes_shared(const ggml_cuda_mmq_config & config) {
-    return config.nstages*(16 + 4*config.J) + ggml_cuda_mmq_kq_pipe_tile_x_nbytes(config) +
-        config.nstages*ggml_cuda_mmq_kq_pipe_stage_nbytes(config.type, config.J);
-}
-
-// Whether a MoE matmul can use the pipelined config.
-static __host__ bool ggml_cuda_mmq_moe_pipe_ok(
-        const ggml_cuda_mmq_config & config, const bool has_fusion, const void * x, const void * gate,
-        const int64_t nrows_x, const int64_t ncols_x, const int64_t ncols_dst, const int64_t nchannels_x, const int nsm) {
-    const int J = config.J;
-    if (nrows_x % config.I != 0 || ncols_x % 256 != 0 || ncols_x/256 < 2 ||
-            ncols_dst < (int64_t) GGML_CUDA_MMQ_KQ_PIPE_J_MIN*nchannels_x) {
-        return false;
-    }
-    if (((uintptr_t) x | (uintptr_t) gate) % ggml_cuda_mmq_kq_pipe_copy_nbytes(config.type) != 0) {
-        return false;
-    }
-    const int64_t ntj    = (ncols_dst + J - 1)/J + nchannels_x;
-    const int64_t nti    = nrows_x / (has_fusion ? config.I/2 : config.I);
-    const int64_t ntiles = ntj*nti;
-    const int64_t nwaves = (ntiles + nsm - 1)/nsm;
-    return (has_fusion || 100*ntiles >= 90*nsm*nwaves) && ntiles < INT_MAX/2;
 }
 
 template <ggml_type type, ggml_prec prec_src1>
@@ -418,6 +368,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
 // FP4 variant: uses native FP4 MMA instead of keeping src1 at Q8_1.
 #define DECL_MMQ_CASE_W4A4(type)                                                   \
     template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
+
 
 extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);

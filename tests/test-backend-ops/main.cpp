@@ -167,7 +167,11 @@ struct test_generic_op : public test_case {
         ggml_tensor * out = ggml_get_tensor(ctx, "out");
 
         std::random_device rd;
-        std::default_random_engine rng(rd());
+        static const unsigned test_seed = []() {
+            const char * e = getenv("LLAMA_TEST_SEED");
+            return e != nullptr ? unsigned(strtoul(e, nullptr, 10)) : 0u;
+        }();
+        std::default_random_engine rng(test_seed != 0 ? test_seed : rd());
 
         for (size_t i = 0; i < sources.size() && i < GGML_MAX_SRC; i++) {
             ggml_tensor * t = out->src[i];
