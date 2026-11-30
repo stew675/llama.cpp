@@ -9783,6 +9783,7 @@ void ggml_compute_forward_flash_attn_ext(
 // gathered at the idx cell positions and added to each score; softmax runs
 // over the top-k cells only.
 static void ggml_compute_forward_flash_attn_qsa_f32(
+        const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * q    = dst->src[0];
     const ggml_tensor * k    = dst->src[1];
@@ -13240,6 +13241,7 @@ void ggml_compute_forward_lightning_indexer(
 // unfused chain; used only on the CPU backend (the GPU fused kernel must match
 // the GPU unfused chain, not this function).
 static void ggml_compute_forward_hc_mix_f32(
+        const ggml_compute_params * params,
         ggml_tensor * dst) {
     GGML_ASSERT(ggml_get_op_params_i32(dst, 2) == 0);   // planar layout: CUDA/HIP only (BF16 and Q8_0 ops)
 
@@ -13428,6 +13430,7 @@ static void ggml_compute_forward_hc_mix_f32(
 
 
 void ggml_compute_forward_hc_mix(
+        const ggml_compute_params * params,
         ggml_tensor * dst) {
     GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
 
@@ -13452,6 +13455,7 @@ void ggml_compute_forward_hc_mix(
 // product already scaled by 1/hc by build_hc_mix (and by GGML_OP_HC_MIX's own
 // inject tail when the mixer is the fused op).
 static void ggml_compute_forward_hc_combine_f32(
+        const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * residual   = dst->src[0];
     const ggml_tensor * block_out  = dst->src[1];
@@ -13498,6 +13502,7 @@ static void ggml_compute_forward_hc_combine_f32(
 
 
 void ggml_compute_forward_hc_combine(
+        const ggml_compute_params * params,
         ggml_tensor * dst) {
     GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
 
@@ -13522,6 +13527,7 @@ void ggml_compute_forward_hc_combine(
 // ties, each in cell order. The consumer treats the cells as a set, so the
 // order only matters for byte-identical CPU-vs-GPU top-k output.
 static void ggml_compute_forward_indexer_topk_impl(
+        const ggml_compute_params * params,
         ggml_tensor * dst) {
     if (params->ith != 0) {
         return;
@@ -13623,6 +13629,7 @@ static void ggml_compute_forward_indexer_topk_impl(
 }
 
 void ggml_compute_forward_indexer_topk(
+        const ggml_compute_params * params,
         ggml_tensor * dst) {
     ggml_compute_forward_indexer_topk_impl(params, dst);
 }

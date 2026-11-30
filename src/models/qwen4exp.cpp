@@ -2,12 +2,57 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "ggml-meta.h"
+#include "ggml-qsa.h"
 
 #include <algorithm>
 #include <cstring>
 #include <cinttypes>
-#include <cstring>
+#endif
+
+#endif
+
+// qsa3 (the packed-block WMMA QSA prefill path) is gated at COMPILE TIME, not by an environment
+// variable, on purpose.  The rocprofiler-register shipped with ROCm 7.14 calls setenv() during
+// early init (publishing GLOG_* vars), which can reallocate the process environment under a
+// concurrent getenv() in the target application and intermittently make an env gate read as unset
+// (ROCm issue #10196; fixed upstream 2026-09-15 in rocm-systems PR #11620).  An env gate therefore
+// makes qsa3 profiling non-reproducible.  Build with -DLLAMA_QSA3_ENABLE=0 to compile it out.
+#define LLAMA_QSA3_ENABLE 1
+#endif
+
+// Upper bound of the decode/verify band served by the fused hyper-connection ops
+// (ggml_cuda_op_hc_mix, which asserts the same bound - HC_FUSED_MAX_TOKENS in
+// ggml-cuda/hc-mix.cu; the BF16 mixer and the combine use HC_BF16_MAX_TOKENS below). A verify batch is --spec-draft-n-max + 1 tokens and the
+// greedy-purity guarantee is defined over that band (GREEDY-PURITY.md), so routing the
+// whole band through the fused path is what keeps decode and verify bit-identical; the
+// prefill chunks keep the unfused chain (mmq-era numerics, untouched).
+static constexpr int64_t HC_FUSED_MAX_TOKENS = 8;
+// The BF16 fused mixer and the combine serve up to HC_BF16_MAX_TOKENS (the same constant in hc-mix.cu): several
+// concurrent speculative streams verify 9-16 tokens per step, and the fused kernels replay the unfused BF16 chain for
+// every token at any width in that band.
+static constexpr int64_t HC_BF16_MAX_TOKENS = 16;
+
+// The same band for the QSA decode arm policy: the "dense decode below the arch crossover"
+// arm must not be gated on n_tokens == 1, or a W=1 decode and a W=(--spec-draft-n-max + 1)
+// verify of the same state take different attention regimes (dense vs sparse top-k
+// selection) and the greedy stream diverges - measured 2026-09-11 with an arm trace: at
+// n_kv = 2304 > width = indexer_top_k + r - 1 = 2051 the plain run took the dense arm and
+// the verify the sparse one from the first decode graph on.  Prefill (n_tokens >> the band)
+// keeps the sparse selection (the arch policy: "prefill is untouched, QSA always").
+// The effective band is extended to the widest rollback (n_rs_seq + 1 per-seq tokens,
+// i.e. common_speculative_n_max() + 1) in build_layer_attn: this constant is only the
+// no-speculation floor.  With --spec-draft-n-max clamped at 7 the verify is <= 8 tokens and
+// the floor covers it, but a deeper draft (n_max > 7, LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0) makes
+// the verify W = n_max + 1 > 8 and the exact same dense-vs-sparse flip returns - measured
+// 2026-09-13 on qwen4exp-moe at n_kv = 2501 (W = 1..8 `5009c55bca5e01ca`, W = 9..16
+// `596ec8bf7461da1a`, `LLAMA_QSA_OFF=1` pure at the dense hash).
+static constexpr int64_t QSA_DECODE_BAND = 8;
+
+// LLAMA_QSA_DENSE_* values: a token count, optionally K/M/G suffixed.  -1 when unset or invalid.
 static int64_t qsa_env_tokens(const char * name) {
+}
+static int qsa_arch_gfx() {
 }
     static const bool enabled = [] {
         return env == nullptr || std::atoi(env) != 0;
@@ -22,10 +67,19 @@ static int qwen4exp_seqpar_rs_mask() {
 
 // Once per context and message: the key is the context's cparams, not the process, because common's --fit builds a
 // trial context with the log silenced first, and a process-wide flag would be spent there.
+static bool qwen4exp_seqpar_log_first(const llama_cparams & cparams, int what) {
     static std::mutex mtx;
+    static std::set<std::pair<const void *, int>> seen;
     std::lock_guard<std::mutex> lock(mtx);
+    return seen.insert({ (const void *) &cparams, what }).second;
+}
+
+// one INFO line per context and reason when sequence parallelism does not engage; the reason text is only built for
+// the line that is logged (the predicate runs for every graph, decode included)
 static bool qwen4exp_seqpar_not_engaged(const llama_cparams & cparams, int reason, const std::function<std::string()> & why) {
+    if (qwen4exp_seqpar_log_first(cparams, reason)) {
         LLAMA_LOG_INFO("%s: sequence parallelism not engaged: %s (logged once per reason)\n", __func__, why().c_str());
+    }
     return false;
 }
 
@@ -45,10 +99,12 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
     // construction, so they can never split either.
     static constexpr int64_t seqpar_floor = HC_BF16_MAX_TOKENS + 1;
     static const int64_t min_tokens = min_tokens_req < seqpar_floor ? seqpar_floor : min_tokens_req;
+    if (min_tokens != min_tokens_req && qwen4exp_seqpar_log_first(cparams, 6)) {
         LLAMA_LOG_WARN("%s: LLAMA_SEQPAR_MIN=%lld is below the supported floor of %lld tokens (a token-split "
                        "ubatch inside the fused hyper-connection band selects ops the split cannot serve); "
                        "using %lld\n", __func__, (long long) min_tokens_req, (long long) seqpar_floor,
                        (long long) min_tokens);
+    }
     // LLAMA_SEQPAR_ODD=0: even token counts only (the step-1 rule); default: odd counts split ceil/floor
     static const bool odd_ok = [] { const char * e = getenv("LLAMA_SEQPAR_ODD"); return e == nullptr || atoi(e) != 0; }();
     if (n_tokens < std::max<int64_t>(min_tokens, 2) || (!odd_ok && n_tokens % 2 != 0)) {
@@ -78,6 +134,7 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
 
 static bool qwen4exp_mtp_sparse_arm(int64_t n_tokens, int64_t n_kv,
         const llama_cparams & cparams, const llama_hparams & hparams) {
+        return false;
     return false;
 }
 
@@ -97,6 +154,123 @@ static bool qwen4exp_mtp_sparse_arm(int64_t n_tokens, int64_t n_kv,
 // streaming cache) for A/B.  This is a DECODE ARM choice, i.e. a different attention regime, so its greedy
 // text differs from the dense arm by construction (a config difference, GREEDY-PURITY.md §45/§63); prefill is
 // untouched (always QSA), so the prefill-logit gate is unaffected.
+    if (!enabled || mctx == nullptr) {
+        return false;
+    }
+static bool qsa_op_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_k, ggml_type type_v) {
+    ggml_backend_dev_t dev = model.dev_layer(il);
+    if (dev == nullptr) {
+        return false;
+    }
+
+    const ggml_init_params params = {
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (ctx == nullptr) {
+        return false;
+    }
+
+    // minimal shapes: the back-end predicate reads the source types and the head size (D) only
+    ggml_free(ctx);
+    return ok;
+}
+
+// The sparse QSA op has a second form: the mask is replaced by the compact cell_vis/q_vis keys
+// (src[5]/src[6]).  Only the CUDA kernel derives the visibility inline; the CPU reference
+// implements the mask form and aborts on this one.  Probe the form the graph will actually build,
+// so a device that cannot run it takes the dense masked path (exactly LLAMA_QSA_SPARSE_FA=0)
+// instead of aborting.  Under -sm tensor model.dev_layer() is the Meta device, whose supports_op()
+// requires EVERY child to accept, so this is also the tensor-split safety condition.
+static bool qsa_derived_vis_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_k, ggml_type type_v) {
+    ggml_backend_dev_t dev = model.dev_layer(il);
+    if (dev == nullptr) {
+        return false;
+    }
+
+    const ggml_init_params params = {
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (ctx == nullptr) {
+        return false;
+    }
+
+    // minimal shapes: the back-end predicate reads the source types and the head size (D) only
+    ggml_free(ctx);
+    return ok;
+}
+
+// True when the acting device accepts the *packed* (qsa3) QSA op for this layer's cache type.
+// The packed form is only taken when the packed WMMA kernel is available (the arch policy lives
+// inside ggml_cuda_flash_attn_qsa3_supported, reached here through ggml_backend_dev_supports_op
+// when src[7]/src[8] are set).  This matters for memory: the natural F16 K/V packs the graph
+// materialises are two full F16 copies of the cache, and building them on a device whose kernel
+// will not read them is pure waste (issue #60's r17+qsa3-off headroom).  Under -sm tensor
+// model.dev_layer() is the Meta device, whose supports_op() requires EVERY child to accept, so
+// the probe is also the tensor-parallel safety condition.
+static bool qsa3_op_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_k, ggml_type type_v) {
+    ggml_backend_dev_t dev = model.dev_layer(il);
+    if (dev == nullptr) {
+        return false;
+    }
+
+    const ggml_init_params params = {
+        /*.mem_size   =*/ 16*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (ctx == nullptr) {
+        return false;
+    }
+
+    // Minimal shapes that satisfy the packed predicate: D = 256, the layer's GQA ratio, a prefill
+    // width of 128 and an FATTN_KQ_STRIDE-aligned n_kv.  The predicate is a pure field check, so
+    // these shapes exercise it without touching memory (no_alloc).
+    const int64_t D    = hparams.n_embd_head_k(il);
+    const int64_t gqa  = hparams.n_head_kv(il) != 0 ? (int64_t) hparams.n_head(il) / hparams.n_head_kv(il) : 0;
+    const int64_t n_kv = 4;
+    ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D,       128, gqa, 1);
+    ggml_tensor * idx = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1,       128, 1,  1);
+    ggml_tensor * msk = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv,    128, 1,  1);
+    ggml_tensor * op = ggml_flash_attn_qsa(ctx, q, k, v, idx, msk, 1.0f, 0.0f, nullptr, nullptr);
+    ggml_flash_attn_qsa_set_packed(op, pk, pv);
+
+    const bool ok = ggml_backend_dev_supports_op(dev, op);
+    ggml_free(ctx);
+    return ok;
+}
+
+// True when the acting device accepts the fused 4-head lightning-indexer op (the qwen4exp QSA
+// prefill score).  The probe is a pure capability query: the op has a generic fallback on every
+// backend, so this is true wherever the backend implements LIGHTNING_INDEXER.  Whether the model
+// should *use* the fused op over the unfused mul_mat+relu+head_sum chain is a separate policy
+// (issue #59/#60) decided by use_wmma below, because on RDNA3_0 the generic vec fallback is
+// slower than the chain at shallow/medium prefill yet is what keeps a deep prefill inside the
+// compute-graph reserve.  The probe still guards a truly unsupported backend (and, under
+// -sm tensor, the Meta device's all_of() is the split-safety condition).
+static bool lightning_indexer_op_supported(const llama_model & model, int il, int64_t n_tps) {
+    ggml_backend_dev_t dev = model.dev_layer(il);
+    if (dev == nullptr) {
+        return false;
+    }
+
+    const ggml_init_params params = {
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (ctx == nullptr) {
+        return false;
+    }
+
+    ggml_free(ctx);
+    return ok;
+}
+
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -573,6 +747,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
 
+        return cur;
+
+    // block_out and inject die at this combine; keep their buffers from being handed to the
+    // next grouped norm output (the backend fuses combine + norm into one kernel whose blocks
+    // all read block_out/inject while writing their own stream of the norm output, so the two
+    // must not alias). Ported from the halo-box reference: with the buffers pinned, the fused
+    // kernel can read the NARROW block_out base directly (block_out_hc=false) and the standalone
+    // hc-wide REPEAT materialization (a ~80MB tensor per combine at pp2048) is absorbed into the
+    // fusion window instead of dispatching.
+    // Pinning block_out as a graph output keeps every layer's block output allocated until the end
+    // of the graph (~20 MiB per layer at -ub 2048, ~1.9 GiB in all), which is what limited -ub at
+    // 256K.  The CUDA combine+norm matcher checks the fused outputs against block_out at run time
+    // and reads block_out from a copy when one of them reuses its buffer, so the pin is not needed.
+    // LLAMA_HC_PIN_BLOCK_OUT=1 restores it for A/B.  inject is tiny and stays pinned.
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, inject);
     w = ggml_scale(ctx0, w, 2.0f);
@@ -823,6 +1011,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
     ggml_tensor * Vcur = build_lora_mm(layer.wv, cur);
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            build_qsa_store_k(mctx_hyb, cur, il);
                 nullptr, nullptr,
     cur = build_lora_mm(layer.wo, cur);
             layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
@@ -1380,19 +1571,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
     // per stream: a cell index names a different token in each stream
         return env == nullptr || std::atoi(env) != 0;
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+static bool qwen4exp_qsa3_kv_type(ggml_type type) {
             return false;
+}
 
 // qsa3 works on F16 packs.  F16, BF16 and Q8_0 are fused directly into the launcher's pack kernel
 // from the natural contiguous KV view (zero extra compute buffer at 1M ctx and no intermediate
 // F32/F16 casts).  Other quantized types fall back to casting to F16 in the graph.
+    return ggml_cast(ctx0, ggml_cast(ctx0, raw, GGML_TYPE_F32), GGML_TYPE_F16);
+
+    if (!ggml_is_contiguous(t)) { t = ggml_cont(ctx0, t); }
+    return t;
+
+// Dense GQA self-attention restricted to the cells that top_k names.
+// The mask build below copies the MLA sparse path in llm_graph_context::build_attn.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             q_cur,
         ggml_tensor *             k_cur,
         ggml_tensor *             v_cur,
-        ggml_tensor *             sel,
-        ggml_tensor *             sel_rows,
-        int64_t                   n_sel,
+        ggml_tensor *             top_k,
         float                     kq_scale,
         int                       il) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
@@ -1400,10 +1599,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     if (inp->self_k_rot[il]) {
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
         k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+    // has already scored with its own query in build_qsa_top_k, so top_k is unaffected.
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
     }
 
     if (inp->self_v_rot[il]) {
         v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
     }
 
     // these nodes are added to the graph together so that they are not reordered
@@ -1424,9 +1627,61 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
+    // Fused sparse FA (top-k cells only) vs dense masked FA: see qwen4exp_qsa_sparse().
+    ggml_tensor * qsa_cell_vis = nullptr;
+    ggml_tensor * qsa_q_vis    = nullptr;
+            qsa_cell_vis = it_qsa->second->cell_vis;
+            qsa_q_vis    = it_qsa->second->q_vis;
+    const bool qsa_derive_vis = qsa_sparse && qsa_cell_vis != nullptr;
+    ggml_tensor * kq_mask_top_k = nullptr;
+
+    if (kq_mask != nullptr) {
+    // prepare new kq mask - starts filled with -INFINITY
+    ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
+
+    // reshape KQ mask into tensor with rows of size 1:
+    // [n_kv, n_batch, 1, n_stream] -> [1, n_kv, n_batch, n_stream]
+    kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3], kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+
+    // reshape top_k indices: [n_top_k, n_batch, 1, n_stream] -> [n_top_k, n_batch, n_stream, 1]
+    ggml_tensor * top_k_3d = ggml_view_4d(ctx0, top_k, top_k->ne[0], top_k->ne[1], top_k->ne[3], 1, top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
+
+    // prepare zero-filled tensor with rows of size 1: [1, n_top_k, n_batch, n_stream]
+    // this will be our source of zero values for unmasking top k mask elements
+    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
+    zeros = ggml_fill(ctx0, zeros, 0.0f);
+
+    // modify KQ mask by unmasking elements that are in top_k indices
+    // ggml_set_rows([1, n_kv, n_batch, n_stream], [1, n_top_k, n_batch, n_stream], [n_top_k, n_batch, n_stream, 1])
+    kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
+
+    // reshape to restore the original shape of KQ mask:
+    // [1, n_kv, n_batch, n_stream] -> [n_kv, n_batch, 1, n_stream]
+    kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3], kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
+
+    // combine with the original kq mask
+    kq_mask_top_k = ggml_add(ctx0, kq_mask_top_k, kq_mask);
+    }
+
+    // wip/kv-residency (TODO #118) B-A step 2: the ATTENDANCE POOL -- the sparse decode reads its K/V out
+    // of a compact device pool through a page table instead of the whole cache (`BA-POOL-DESIGN.md`).  The
+    // pool carries copies only; the CELL-indexed cache tensor (the pinned host mirror) stays authoritative,
+    // so the mask / visibility keys keep addressing cells and only the K/V gather is redirected.
+    //
+    // Decode band only: a prefill's union of selections is not sparse (every block is somebody's top-k), so
+    // a prefill chunks through the pool would thrash it and would need the capacity of the whole context.
+    // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
+    ggml_tensor * top_k_kv = nullptr;
+            ggml_build_forward_expand(gf, top_k_kv);
+    // ours: a batch that wrote the mirror without the resolve unmaps the pages it wrote (ggml_kv_pool_drop)
+            ggml_build_forward_expand(gf, drop);
+
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    ggml_tensor * k_raw = k;
+    ggml_tensor * v_raw = v;
+    ggml_tensor * cur;
 
     ggml_tensor * cur = nullptr;
     if (sel_rows) {
@@ -1437,12 +1692,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
         cb(sel, "kq_mask_qsa", il);
         const int64_t n_stream = k->ne[3];
+        ggml_tensor * q_p = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream,
+                q->nb[1], q->nb[2], q->nb[3]/n_stream, 0);
+        q_p = ggml_permute(ctx0, q_p, 0, 2, 1, 3);
+        k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+        v = ggml_permute(ctx0, v, 0, 2, 1, 3);
 
         // pad the queries to whole groups, the padding rows see no cells and are dropped
         // decode pads by 0 rows: every graph then has the nodes of the reserved prompt graph and reuses its allocation,
         // where a view of q in place of the pad would let q's memory be reused before the attention reads it
         q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
         cb(q, "q_qsa", il);
+        // kq_mask is null on the derived-visibility path (the graph never creates it): the kernel
+        // derives each cell's visibility from cell_vis/q_vis instead - see findings 2c
+        cur = ggml_flash_attn_qsa(ctx0, q_p, k, v, top_k, kq_mask, kq_scale, 0.0f,
+                qsa_cell_vis, qsa_q_vis);
+        if (top_k_kv != nullptr) {
+            // the K/V gather follows the page table; the mask / visibility keys stay at the cell ids
+            ggml_flash_attn_qsa_set_kv_idx(cur, top_k_kv);
+        }
+        // qsa3 (packed-block WMMA) needs the packed F16 layouts; it is prefill-only, so the whole
+        // W=1..8 decode/verify band keeps the VEC kernel and width purity holds by construction.
+        // Compile-time gate (see LLAMA_QSA3_ENABLE at the top of this file, default 1) plus the
+        // backend probe: never materialise the F16 packs when the acting device's qsa3 predicate
+        // will not read them (the runtime arch/env policy lives there; issue #59/#60).
+        constexpr bool qsa3_pack = LLAMA_QSA3_ENABLE != 0;
+            ggml_flash_attn_qsa_set_packed(cur, k16, v16);
 
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
@@ -1452,35 +1727,115 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
+        ggml_flash_attn_qsa_set_prec(cur, GGML_PREC_F32);
+        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+        cb(cur, "kqv_out", il);
 
         cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        // the rotation is its own inverse, so undo it on the value side of the output
+        if (ggml_tensor * v_rot = inp->self_v_rot[il]) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+        }
+
+        return cur;
     }
+
+    cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
     }
 
     return cur;
 }
 
+// Collapse the hc streams by their mean.  A DFlash/DSpark drafter taps the target's layer inputs and
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         const llama_memory_hybrid_idx_context * mctx_hyb,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
+        int *                     sections,
         int                       il) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+    // indexer reads the same block input as q/k/v; no context, no cache, or no ratio means dense.
+    // LLAMA_QSA_OFF=1 forces the dense no-indexer regime everywhere (a plain-dense reference:
+    // no indexer store, scoring or sparse selection at any layer) - a gate knob, default OFF.
+    const bool qsa = !qsa_off && mctx_hyb != nullptr && mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * sel = nullptr;
+    ggml_tensor * top_k = nullptr;
     if (qsa) {
         sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
+        // The selection keeps min(n_kv, top_k + ratio - 1) cells. While the cache holds no more
+        // cells than that, every cell is selected and the top-k mask is a no-op on the causal
+        // mask, so attend dense (same result) and only store this ubatch's indexer keys for
+        // when the context grows past the budget. Mirrors the reference "seqlen <= topk" path.
+        const int64_t r     = hparams.dsv4_compress_ratios[il];
+        const int64_t width = (int64_t) hparams.indexer_top_k + r - 1;
+        // LLAMA_QSA_DENSE_SHORTCUT: attend dense while every cell is still selected (n_kv <= the
+        // selection width).  **DEFAULT OFF as of 2026-09-19 = always QSA** (the env name matches B
+        // for cross-testing; LLAMA_QSA_DENSE_SHORTCUT=1 restores the dense shortcut).
+        //
+        // It was DEFAULT ON for B parity, on the reasoning that below the width the top-k selects
+        // every cell, so sparse attention saves no work while still paying the indexer + top-k.
+        // That stopped being true once qsa3 landed: measured at pp2048 (single ubatch, every cell
+        // selected, gfx1151) the qsa3 attention kernel is 137.8 ms vs 149.9 ms for the dense
+        // flash_attn_ext_f16 - i.e. qsa3 is already 8 % faster on the attention even when nothing
+        // is skipped.  The path only still lost because the indexer + top-k (20.9 ms) costs more
+        // than the kernel saves (12.1 ms), so the shortcut's net value had fallen to ~1 % at short
+        // prefill and ~0 at depth.  It also left a numerics discontinuity at n_kv == width and kept
+        // qsa3 out of every <= 2051-token validation (a `-c 2048` PPL exercise was silently dense).
+        // Removing the split makes the prefill attention path uniform and always exercised; the
+        // remaining gap is an indexer/top-k cost to attack, not a reason to keep two regimes.
+        //
+        // History (kept because it documents the alternative): the shortcut was once opt-in OFF
+        // while a llama-bench-only multi-ubatch artifact (pp4096+@0 slower with it on) lacked a root
+        // cause. Root-caused 2026-09-08/09: llama-bench's sync-free decode pipeline x ggml-gallocr's
+        // single-layout alloc-fallback doing an unconditional full-device sync on every dense/sparse
+        // topology flip (record: benchmarks/2026-09-10-*-shortcut-fix.md).  NOTE (2026-09-06): the
+        // follow-up that removed that sync (ggml_gallocr_reserve_n_probe - sync only when a buffer
+        // must grow) was UNSAFE across backends and has been reverted: a re-reserve re-points tensor
+        // addresses while the previous ubatch's kernels may still be in flight on other GPUs
+        // (cross-GPU race -> in-kernel spin / memory faults at multi-ubatch prefill, reproduced on
+        // 3x R9700 gfx1201).  The per-flip full-device sync is back (upstream behavior).  Note the
+        // dense path's numerics below the width equal the LLAMA_QSA_SPARSE_FA=0 masked-dense path -
+        // useful as a cross-check, and still reachable with LLAMA_QSA_DENSE_SHORTCUT=1.  Decode is
+        // unaffected by this default either way: it stays dense via qsa_dense_decode_until below.
+        //
+        // ARCH POLICY (2026-09-21, gfx1201 port): the WIP's always-QSA default (shortcut OFF) was
+        // measured on gfx1151, where qsa3 makes the sparse attention competitive below the
+        // selection width.  On gfx1201 the VEC QSA path is NOT: measured 2026-09-21, 3x R9700
+        // -sm tensor, IQ4_XS, -b/-ub 2048, restoring the shortcut took pp2048 1539.6 -> 2097.4,
+        // pp8192 2169.8 -> 2429.5, pp32768 2359.4 -> 2420.5 (+36 % / +12 % / +2.6 %).  The
+        // shortcut also gates the first ~2051 tokens of EVERY prefill, so it is not a pp2048-only
+        // effect.  Default the shortcut ON on every arch not measured to prefer always-QSA;
+        // gfx1151 keeps the WIP's measured always-QSA.  Revisit per arch once qsa3 (the
+        // packed-WMMA prefill) is ported - it is what made always-QSA viable on gfx1151.
+            const char * env = getenv("LLAMA_QSA_DENSE_SHORTCUT");
+            if (env != nullptr) return atoi(env) != 0;
+            if (env >= 0) {
+                return env;
+            }
+        static const int64_t qsa_dense_prefill_until = []() -> int64_t {
+            return env >= 0 ? env : 0;
+        }();
+        // the dense decode band and the verify width: a speculative verify batch must take the
+        // dense decode arm whenever the W=1 decode does (see QSA_DECODE_BAND above).  The widest
+        // batch that can be a verify is n_rs_seq + 1 (the rollback bound = the longest
+        // enabled draft + 1), so the effective band is at least that wide; it is 1 without
+        // speculation, which leaves the plain QSA_DECODE_BAND in charge.
+            build_qsa_store_k(mctx_hyb, cur, il);
+            build_qsa_store_k(mctx_hyb, cur, il);
+            build_qsa_store_k(mctx_hyb, cur, il);
     }
 
     // Each query head packs the query and gate together.
@@ -1509,6 +1864,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
+    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -1516,6 +1872,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // Apply IMRoPE
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
+    Qcur = ggml_rope_multi(
+            ctx0, Qcur, inp_pos, nullptr,
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow
+            );
+
+    Kcur = ggml_rope_multi(
+            ctx0, Kcur, inp_pos, nullptr,
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow
+            );
 
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
@@ -1532,10 +1899,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
     } else if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, top_k, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+        // ours: the dense arm wrote the mirror without the pool's resolve (see build_attn_qsa)
+                ggml_build_forward_expand(gf, drop);
     }
     cb(cur, "attn_pregate", il);
 
@@ -1741,6 +2111,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    static const bool shexp_first = [] { const char * e = getenv("LLAMA_SHEXP_FIRST"); return e == nullptr || atoi(e) != 0; }();
+    ggml_tensor * ffn_shexp = nullptr;
+    if (model.layers[il].ffn_up_shexp != nullptr) {
+        ffn_shexp =
+            build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL,
+                model.layers[il].ffn_gate_shexp, NULL,
+                model.layers[il].ffn_down_shexp, NULL,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
+        if (shexp_first) {
+            ggml_build_forward_expand(gf, ffn_shexp);
+        }
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1754,6 +2140,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
             nullptr, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
+
+    if (cur_full != nullptr) {
+        // sequence parallelism: this device's tokens of the routed sum (reduce-scattered when the scatter is the
+        // node right behind the reduce point, which the immediate expansion keeps it)
+        moe_out = ggml_token_scatter(ctx0, moe_out, reduce_scatter);
+        ggml_build_forward_expand(gf, moe_out);
+    }
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
@@ -1794,24 +2187,37 @@ public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
                         const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
     virtual ~llm_graph_input_qwen4exp_ple() = default;
+    llm_graph_input_ple(const llama_model_qwen4exp & pmodel,
+                        const llama_kv_cache_context * mctx,
+                        int n_threads) : pmodel(pmodel), mctx(mctx), n_threads(n_threads) {}
+    virtual ~llm_graph_input_ple() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
         return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        if (emb != nullptr) {
+            return emb->ne[1] == params.ubatch.n_tokens;
+        }
+        return rows->ne[0] == (int64_t) pmodel.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
 
     const llama_model & model;
+    const llama_model_qwen4exp & pmodel;
 
     // the predecessor tokens live in the attention KV cells (ext.tok), or in the ubatch if there is no memory
+    // the predecessor tokens live in the attention KV cells (ext.tok)
     const llama_kv_cache_context * mctx;
 
+    // the host gather's thread ceiling, from cparams.n_threads_batch (--threads/-tb), see set_input()
+    const int n_threads;
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<float> emb_scratch;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1894,6 +2300,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
+#endif
+
+        // the input sits in a host buffer: write the rows straight into it instead of copying the whole thing per prompt
+        // ubatch from the scratch (same bytes).  LLAMA_PLE_DIRECT=0: through the scratch and ggml_backend_tensor_set.
+        // the buffer follows ggml_backend_tensor_set()'s own rule (a view owns no buffer of its own)
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
