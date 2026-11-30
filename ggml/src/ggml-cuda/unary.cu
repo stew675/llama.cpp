@@ -1344,3 +1344,56 @@ int ggml_cuda_scale_unary_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
 // zero padding blocks (quantize_q8_1 quantizes those from 0).  y == nullptr: the Q8_1 copy was already written.
 // Verify width (T tokens): blockIdx.y = token t; o's token stride o_s2, z / dst rows of row_len = nh*ncols, the norm
 // weight one row, and Q8_1 row t starting at block t*(nblk_data + npad) as quantize_q8_1 lays a T-column activation out.
+static __global__ void ffn_act_q8_1_kernel(const float * x, const float scale, const float softcap, float * dst,
+        block_q8_1 * y, const int64_t k) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float v = tanhf(scale * x[i]) * softcap;
+    const float r = fmaxf(v, 0.0f);
+    float xi = r * r;
+    // quantize_q8_1 reads the value back from memory: keep it out of any later contraction
+    asm volatile("" : "+v"(xi));
+    dst[i] = xi;
+    if (y == nullptr) {
+        return;
+    }
+    float amax = fabsf(xi);
+    amax = warp_reduce_max<QK8_1>(amax);
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+    const int64_t ib  = i / QK8_1;
+    const int     iqs = (int) (i % QK8_1);
+    y[ib].qs[iqs] = q;
+    if (iqs > 0) {
+        return;
+    }
+    y[ib].ds = make_half2(d, d * sum);
+}
+
+void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const float scale, const float softcap,
+        ggml_tensor * dst, const ggml_tensor * mm) {
+    bool cached = false;
+    block_q8_1 * y = (block_q8_1 *) ggml_cuda_mm_q8_1_entry(ctx, mm, cached);
+    const int64_t k = ggml_nelements(dst);
+    GGML_ASSERT(k % MATRIX_ROW_PADDING == 0 && mm->src[1]->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_nelements(mm->src[1]) == k);
+    // Stale-source guard (see q8_1_src_range_ok): abort loudly instead of faulting on a reallocated compute buffer.
+    if (!ctx.q8_1_src_range_ok(x, x->data)) {
+        GGML_ABORT("fatal error");
+    }
+    static std::atomic<long long> n_mm{0}, n_mmid{0};
+    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+    if (log && (mm->op == GGML_OP_MUL_MAT_ID ? n_mmid : n_mm).fetch_add(1) == 0) {
+        fprintf(stderr, "ffn_act_q8_1: %s rows %lld x %lld\n", mm->op == GGML_OP_MUL_MAT_ID ? "MUL_MAT_ID" : "MUL_MAT",
+                (long long) (k / mm->src[1]->ne[0]), (long long) mm->src[1]->ne[0]);
+    }
+    const ggml_cuda_kernel_launch_params lp((dim3) (k / 256), (dim3) 256, 0, ctx.stream());
+    ggml_cuda_kernel_launch(ffn_act_q8_1_kernel, lp, (const float *) x->data, scale, softcap, (float *) dst->data,
+        cached ? nullptr : y, k);
+}
+
+// F32-only variant of the chain above (no Q8_1 side output).

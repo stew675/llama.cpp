@@ -156,6 +156,18 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
 // the arena may have been written) and returns true; the caller records its completion event.  A
 // geometry mismatch or an unusable table declines (false) so the caller uses the plain upload.  Kill
 // switch: `GGML_MOE_CACHE_STAGE=0` (the plain whole-table upload).
+struct moe_cache_l1_src {
+    const char *    arena;
+    const int32_t * prs;
+    int             slots;
+    size_t          stride;
+};
+bool moe_cache_has_prefill_l1_staged();
+bool moe_cache_get_prefill_l1(const struct ggml_tensor * weight_cpy, int device,
+                              const void ** arena_out, const int32_t ** prs_dev_out,
+                              int * prs_slots_out, size_t * expert_stride_out,
+                              bool count_hit = true);
+void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void * stream);
 size_t moe_cache_repair_copy(const struct ggml_tensor * weight_cpy, int device, void * stream);
 
 // Lock-free fast-path predicate: true iff at least one table has an unconsumed take-over promise.
