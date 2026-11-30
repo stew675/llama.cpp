@@ -376,6 +376,7 @@ struct table_t {
     bool        dr_pool_ok  = false;
     const void * dr_pool_ptr = nullptr;      // sub-mirror L2 pool pointer + generation reflected in dr_map_dev
     uint64_t     dr_pool_gen = 0;
+    const void * dr_last_ids    = nullptr;   // routing buffer and stream of the last take-over: a sibling joins a launch
     void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
 
     // Prefill residency snapshot (PRS): a small device copy of
@@ -1622,6 +1623,7 @@ std::string                         g_heat_path;
 std::string                         g_heat_path_fallback;   // used when the model dir is read-only
 bool                                g_heat_path_set   = false;
 bool                                g_heat_write_ok   = false; // the chosen sidecar was probed writable
+bool                                g_heat_frozen     = false; // load-only: the map is read-only, never overwritten
 bool                                g_heat_dead       = false; // too many soft-fails: off for this session
 int                                 g_heat_fails      = 0;
 int                                 g_heat_max_fails  = 3;
@@ -10017,6 +10019,7 @@ static void heat_map_open_locked(const char * model_path) {
         g_heat_path     = std::string(env_dir) + "/" + base_name + ".moe-heatmap";
         g_heat_write_ok = access(env_dir, W_OK) == 0;
     } else if (g_heat_frozen) {
+        g_heat_path     = primary;   // MOE_EXPERT_HEATMAP=load: load + seed, never write
         g_heat_write_ok = false;
     } else if (primary_readable && access(primary.c_str(), W_OK) != 0) {
         // A read-only heat map IS the freeze signal: load and seed from it, never overwrite it, and do
@@ -13160,6 +13163,56 @@ bool moe_cache_ready() {
 // `moe_cache_repair_copy` inside the capture, whose transient bounce ring and per-call host copies cannot
 // be baked into a replayed graph.  Decline capture and let this pass run directly so the repair happens
 // outside a capture.  Only promises already broken count -- a healthy promise is honoured in place.
+bool moe_cache_capture_safe(int device, const struct ggml_cgraph * cgraph) {
+    if (!moe_cache_has_pending_promises()) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unordered_set<const void *> broken;
+    for (const table_t & t : g_tables) {
+        if (t.device != device || t.taken_cpy == nullptr) {
+            continue;
+        }
+        const bool identity_ok = t.identity && t.arena != nullptr && t.slots >= t.n_experts;
+        const bool remap_ok    = t.arena != nullptr && t.slots > 0 && t.remap_dev != nullptr && t.remap_n_used > 0;
+        const bool servable    = g_enabled && !t.fill_failed && !(t.need_full && !identity_ok) &&
+                                 (identity_ok || remap_ok);
+        if (!servable) {
+            broken.insert(t.taken_cpy);
+        }
+    }
+    if (broken.empty() || cgraph == nullptr) {
+        return true;
+    }
+    for (int n = 0; n < cgraph->n_nodes; n++) {
+        const ggml_tensor * node = cgraph->nodes[n];
+        if (node == nullptr) {
+            continue;
+        }
+        for (int k = 0; k < GGML_MAX_SRC; k++) {
+            const ggml_tensor * s = node->src[k];
+            if (s != nullptr && broken.count((const void *) s) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// wip/umem-arena-guard: is this device's "VRAM" the same physical pool as host RAM?
+//
+// On an integrated GPU (an APU, e.g. gfx1151 / Strix Halo) `hipDeviceProp_t::totalGlobalMem` IS the
+// shared GTT window -- this box reports "Total VRAM: 124000 MiB" on a 128 GiB machine -- so the arena's
+// AUTO sizing ("free VRAM") reads the whole host pool, and the weights, the pinned host-expert master
+// and the arena all compete for one budget.  Measured (2026-10-19, 35B-A3B Q4_K_M, `-ncmoe 40`, no
+// explicit MIB): a 123 GiB box went to 121 GiB resident + 13 GiB of swap before the load finished.
+//
+// There is also nothing to win: an expert in the host master is already device-reachable through the
+// same physical memory, so a slot in the arena would hold a copy of bytes the device can read anyway.
+// The default is therefore OFF on a shared pool; the host-expert path (`-ncmoe`/`-cmoe`) is unaffected
+// and simply runs without the arena.  `MOE_EXPERT_CACHE_UNIFIED=1` re-enables it for platforms that do
+// partition the two pools (e.g. Windows, where an APU can be capped to a fixed VRAM carve-out), but
+// AUTO cannot size a shared pool, so that arm also requires an explicit `MOE_EXPERT_CACHE_MIB`.
 static bool moe_cache_shared_pool_device(int device) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return false;
@@ -13494,6 +13547,8 @@ static bool residency_audit_locked(int device) {
         }
         all += (int64_t) t.n_experts * (int64_t) t.expert_bytes;
     }
+    const int64_t cov_m = g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+    const int64_t all_m = g_res_host_mirror[device].load(std::memory_order_relaxed);
     if (cov != cov_m || all != all_m) {
         GGML_LOG_WARN("%s: dev=%d: the residency mirrors drifted from the table set (covered %.1f vs %.1f MiB, "
                       "host %.1f vs %.1f MiB) -- a `t.slots`/registration change is missing its accounting\n",
@@ -13580,6 +13635,9 @@ int64_t moe_cache_resident_bytes(int device) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return 0;
     }
+    return g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+}
+
 bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t * gather_read) {
     if (gather_read != nullptr) {
         *gather_read = moe_cache_gather_read(device);
@@ -13593,6 +13651,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t 
     // how many bytes come over the link in the steady state.  That capacity IS the device's resident expert bytes
     // (`g_arena_dev_bytes`, kept O(1) by `arena_bytes_delta`), so no second mirror is needed.  Lock-free -- see the
     // mirrors' comment.
+    const int64_t cov = g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+    const int64_t all = g_res_host_mirror[device].load(std::memory_order_relaxed);
     if (covered != nullptr) { *covered = cov; }
     if (host != nullptr)    { *host    = all; }
     return all > 0;
@@ -18975,6 +19035,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
 // Wait until `pending` reaches 0, working on the queue meanwhile (the caller is one of the readers).
 static void pf_read_wait(std::atomic<int> & pending) {
     pf_pool_t * P = pf_pool();
+    while (pending.load(std::memory_order_relaxed) != 0) {
         pf_job_t * job = nullptr;
         {
             std::lock_guard<std::mutex> lk(P->m);
@@ -18988,6 +19049,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
             continue;
         }
         std::unique_lock<std::mutex> lk(P->m);
+        if (pending.load(std::memory_order_relaxed) != 0) {
             P->done.wait_for(lk, std::chrono::milliseconds(1));
         }
     }
@@ -21819,6 +21881,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
     // `g_heat_prefill_ops` so a pre-prompt warmup pass does not consume the one-shot decision, and on the
     // pool so a run without `--host-experts pool` pays nothing.
     if (g_heat_on && g_pool_enabled && !g_pool_rank_done &&
+        g_heat_prefill_ops.load(std::memory_order_relaxed) > 0) {
         g_pool_rank_done = true;
         pool_rank_from_prefill_locked();
     }
@@ -25253,12 +25316,25 @@ static void report_locked() {
         // One census op per (layer, role, device) table per token; integer division loses at most
         // (n_band_tables - 1) ops.  The denominator comes from the sizing snapshot, not from the live
         // table set (which the model teardown has already freed by the time this report runs).
+        const int64_t n_band_tables = g_band_n_tables.load(std::memory_order_relaxed);
+        const int64_t band_tokens = n_band_tables > 0 ? g_band_ops.load(std::memory_order_relaxed) / n_band_tables : 0;
+        // W3-2: `g_band_ops` is counted at op DISPATCH, which a replayed CUDA graph skips, so under graph replay it
+        // counts captures (measured ~20 over a whole run) and inflated MiB/token ~40x.  The decode policy's own
+        // census runs once per table per decode call whatever the graph does; prefer it whenever it saw anything.
+        const int64_t policy_tokens = g_decode_tok_tables > 0 ? g_decode_tok_sum / g_decode_tok_tables : 0;
+        const int64_t policy_calls  = g_decode_tok_tables > 0 ? g_decode_call_sum / g_decode_tok_tables : 0;
+        const int64_t tokens = policy_tokens > 0 ? policy_tokens : band_tokens;
         GGML_LOG_INFO("%s: expert access: hits=%lld fills=%lld colds=%lld (hit=%.2f%% fill=%.2f%% cold=%.2f%%)\n",
                       __func__, (long long) g_acc_hits, (long long) g_acc_fills, (long long) g_acc_colds,
                       100.0 * (double) g_acc_hits / (double) acc, 100.0 * (double) g_acc_fills / (double) acc,
                       100.0 * (double) g_acc_colds / (double) acc);
+        GGML_LOG_INFO("%s: expert H2D traffic: fills=%.1f MiB cold-reads=%.1f MiB total=%.1f MiB over ~%lld tokens = %.2f MiB/token"
+                      " [token source: %s; decode calls ~%lld; dispatch-census estimate ~%lld tokens]\n",
                       __func__, (double) g_fill_bytes / (1024 * 1024), (double) g_cold_bytes / (1024 * 1024),
                       (double) bytes / (1024 * 1024), (long long) tokens,
+                      tokens > 0 ? (double) bytes / (1024 * 1024) / (double) tokens : 0.0,
+                      policy_tokens > 0 ? "decode policy" : "dispatch census", (long long) policy_calls,
+                      (long long) band_tokens);
         if (tokens > 0) {
             GGML_LOG_INFO("%s: expert traffic per token: %.1f MiB/token = %.0f KiB/token (fills %.0f, cold %.0f)\n",
                           __func__, (double) bytes / 1048576.0 / (double) tokens,

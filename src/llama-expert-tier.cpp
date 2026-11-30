@@ -3,6 +3,7 @@
 //
 // (patch-restructure T5 moved it VERBATIM out of `src/llama-model-loader.cpp`, which keeps upstream's loader
 // plus the seam lines that call in here; T7 split it into one TU per block -- the UMA GTT store (block 15) went
+// to `llama-expert-gtt.cpp`, because a block's patch may carry only its own code.)
 //
 // These are `llama_model_loader` members, so the move costs no interface; the helpers they need came along, and
 // `host_experts_available_bytes` is also declared in `llama-model-loader.h` because `load_all_data`'s seam

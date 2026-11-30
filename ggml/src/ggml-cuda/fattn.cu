@@ -9,6 +9,7 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 #include "fattn-prefill-rdna4.cuh"
+#include "fattn-prefill-rdna3.cuh"
 #include "ggml-cuda-moe-cache-hooks.cuh"
 #include "ggml-ext.h"
 
@@ -478,10 +479,11 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 
     // CDNA and RDNA: the cost of the sparse kernel grows with the number of gathered rows nq*n_kv_max,
     // the break even depends on the fraction of selected positions n_kv_max/n_kv. Tuned on gfx908, gfx1100 and gfx1201.
-    const int64_t n_gather = Q->ne[1]*int64_t(n_kv_max);
     // GREEDY-PURITY invariant 1: inside the decode/verify band (n_q <= 8) the arm must not depend on the
     // exact width, so the band evaluates the heuristic at the decode width (n_q = 1) -- a W=1 decode
     // and a W=k verify of the same state take the same sparse-vs-dense arm.  Prefill keeps its own width.
+    const int64_t n_q_band = Q->ne[1] <= 8 ? 1 : Q->ne[1];
+    const int64_t n_gather = n_q_band*int64_t(n_kv_max);
     if (GGML_CUDA_CC_IS_CDNA(cc)) {
         if (4*int64_t(n_kv_max) > n_kv) {
             return 2*n_gather <= n_kv;
@@ -533,9 +535,9 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
         if (DKQ == 256 && DV == 256) {
             if (gqa_ratio == 2) {
                 return (n_kv_max <= DKQ && n_kv >= 16384) ||
-                       (n_kv >= 32768 && (Q->ne[1] == 1 || n_kv_max <= 2*DKQ));
+                       (n_kv >= 32768 && (n_q_band == 1 || n_kv_max <= 2*DKQ));
             }
-            return n_kv >= 4096 && (Q->ne[1] == 1 || n_kv_max < n_kv/8);
+            return n_kv >= 4096 && (n_q_band == 1 || n_kv_max < n_kv/8);
         }
         if (DKQ == 320 && DV == 256) {
             return n_kv >= 65536 && gqa_ratio >= 64;
@@ -623,6 +625,55 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_K, type_V>(ctx, dst);
 }
 
+// ggml_cuda_flash_attn_ext_has_mask() lives in fattn-common.cuh since r268: the tile and band
+// launchers ask the same predicate as the kernel chooser and this dispatch (see its comment there).
+
+// Upstream 786da8594 (#32626), re-expressed on the delivery's dispatch: ONE function decides the mma
+// FA ncols2, so nothing that reads the decision can drift from the kernel the dispatch launches.
+// Its body is the union -- upstream's rule (the GQA optimisation's group split, capped by head size)
+// plus the delivery's own measured refinements, which are the arms inside it: the split-aware RDNA
+// rule and its RDNA4 GQA-stock refinement (both carry their measurements at the rule).
+// The RDNA band-WMMA cases are NOT a ncols2 value -- they choose a per-(head, geometry) instantiation
+// -- so they stay in the dispatch below, ahead of this call.
+static int ggml_cuda_fa_rdna4_gqa16_wmma_policy() {
+    static const int policy = [] {
+        const char * e = std::getenv("GGML_HIP_FA_GQA16_WMMA");
+        if (e == nullptr) {
+            return -1; // auto
+        }
+        return std::atoi(e) != 0 ? 1 : 0;
+    }();
+    return policy;
+}
+
+static bool ggml_cuda_fa_rdna4_gqa16_wmma_enabled() {
+    return ggml_cuda_fa_rdna4_gqa16_wmma_policy() != 0;
+}
+
+static constexpr bool ggml_cuda_fa_rdna4_gqa16_wmma_kv_ok(const ggml_type type_K, const ggml_type type_V) {
+    return (type_K == GGML_TYPE_F16  && type_V == GGML_TYPE_F16)  ||
+           (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) ||
+           (type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0) ||
+           (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q4_0);
+}
+
+// Auto (unset) takes the pair that measured a prefill win on gfx1201: q8_0-q8_0.  The f16-f16 and
+// q4_0-q4_0 prefill rows measured ~0.5-1 % slower at pp512/pp2048 on Muse Glimmer, so they remain
+// available behind GGML_HIP_FA_GQA16_WMMA=1 but are not the default; =0 disables the arm entirely.
+static bool ggml_cuda_fa_rdna4_gqa16_wmma_pair_selected(const ggml_type type_K, const ggml_type type_V) {
+    if (!ggml_cuda_fa_rdna4_gqa16_wmma_kv_ok(type_K, type_V)) {
+        return false;
+    }
+    const int p = ggml_cuda_fa_rdna4_gqa16_wmma_policy();
+    if (p == 0) {
+        return false;
+    }
+    if (p > 0) {
+        return true;
+    }
+    return type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0;
+}
+
 static constexpr int ggml_cuda_flash_attn_ext_mma_f16_ncols2_max(const int dkq) {
     switch (dkq) {
         case  40: return  1;
@@ -653,7 +704,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
     // a mask with a head dimension is not shared by the Q heads of a K/V head, an indexed bias is read per Q head (grouping it is slower on RDNA3)
-    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
+    // (upstream #32217 / #33180)
     bool use_gqa_opt = ggml_cuda_flash_attn_ext_has_mask(dst) && (mask == nullptr || mask->ne[2] == 1) &&
         max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
         !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc));
@@ -680,14 +731,44 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
-    const int ncols2_max = ggml_cuda_flash_attn_ext_mma_f16_ncols2_max(int(Q->ne[0]));
     // Head-128 GQA-16 prefill (Q > 8) on RDNA4: ncols2 = 16 folds the whole 16-head group in one
     // KV pass.  Deliberately PREFILL-ONLY: the delivery's decode/verify band (n_q <= 8) has a
     // width-purity contract (one kernel config and one KV split for every width, GREEDY-PURITY.md
     // §36), and a per-width ncols1 (1/2/4) or a query-width-dependent stream-k tile count breaks it.
     // The measured decode/verify arm was also slower than the existing tile/band path on gfx1201.
+    const bool gqa16_h128_prefill = ggml_cuda_fa_rdna4_gqa16_wmma_enabled() &&
+        GGML_CUDA_CC_IS_RDNA4(cc) && amd_wmma_available(cc) &&
+        Q->ne[0] == 128 && V->ne[0] == 128 && gqa_ratio % 16 == 0 && Q->ne[1] > 8 &&
+        ggml_cuda_fa_rdna4_gqa16_wmma_pair_selected(K->type, V->type);
+    const int ncols2_max = gqa16_h128_prefill ? 16 : ggml_cuda_flash_attn_ext_mma_f16_ncols2_max(int(Q->ne[0]));
 
-    // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
+    // 2026-09-14: split-aware RDNA ncols2.  Whole-card attention is compute-bound and prefers stock's
+    // AMD rule (minimize wasted compute: ncols2 divides the GQA ratio); tensor-split attention is
+    // per-GPU bandwidth-bound and prefers the wider generic ncols2 (fewer K/V re-reads).  The frontend
+    // sets the hint (llama_context: split_mode == LLAMA_SPLIT_MODE_TENSOR with > 1 GPU).
+    // Measured on 27B head-256: single 703.7 vs 664.8, tensor 1152.3 vs 1219.9 t/s.
+    // 2026-09-18 (issue #30): that split-aware rule is RDNA4-tuned.  On RDNA3_0 (gfx1100) the wider
+    // generic ncols2 loses deep prefill under tensor split (2x RX 7900 XTX, 27B Q8_0 f16 pp100K:
+    // 667.5 vs stock 805.0 t/s = ~17%, crossing stock between 8K and 32K), while decode is
+    // unaffected.  RDNA3_0 therefore keeps the stock AMD rule (minimize wasted compute) regardless
+    // of the tensor-split hint; RDNA4/RDNA3_5 keep the split-aware behaviour.
+    // 2026-11-27 (issue #381): RDNA4 keeps it too WHEN THE GROUP DIVIDES.  The split-aware rule is
+    // blind to the GQA ratio: with gqa_ratio 6 it picks ncols2 = 8 and pads the group of 6 to 8, so a
+    // quarter of the prefill KQ/VKQ work is padding (at ub 1024, 256 blocks of 64 columns per launch
+    // instead of 192).  The stock AMD rule divides the group (ncols2 = 2) and pads nothing.  On a mixed
+    // RX 9070 + RX 7900 GRE tensor split that is +4.7 % prefill at depth 32768 and +7.2 % at 81920 at
+    // no quality cost (the reporter's KLD point is the model's own ubatch-sensitivity, and the fork's
+    // 2 x gfx1201 q8_0 measurement already preferred ncols2 = 2 over 8, see
+    // archive/work/issue-30-mtp-decode-regression/MEASUREMENTS.md).  RDNA3_5's row is untouched.
+    // The switch moves the Q-row blocking of one GQA group (ncols1 = 64/ncols2, ncols unchanged) and
+    // through it the WORK-BALANCE KV split: ntiles_x = ceil(n_q/ncols1) feeds blocks_per_wave, so
+    // pick_parallel_blocks can land on a different number of partial KV blocks and the online-softmax
+    // combine adds a different number of partials.  So it is NOT bit-identical at prefill -- the
+    // reduction order of the partial sums moves, like any ncols1 change.  Measured (gfx1201,
+    // 3 x R9700 `-sm tensor`, q8_0 KV, this 27B head-256 GQA-6 model): same-seed greedy text identical
+    // on q8_0 and f16, and the prefill-logit point reads mean KLD 0.000542 / same-top-p 98.81 %
+    // (limits 0.005 / 98 %).
+    // GGML_CUDA_FA_RDNA4_GQA_STOCK=0 restores the split-aware rule.
     static const bool rdna4_gqa_stock = [] {
         const char * e = getenv("GGML_CUDA_FA_RDNA4_GQA_STOCK");
         return e == nullptr || atoi(e) != 0;
@@ -701,8 +782,11 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // smallest power of two above the ratio, which is what the delivery's former chain of >4/>2/>1
     // tests computed.  Both are capped by head size (upstream 786da8594).
     const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
+        (amd_wmma_available(cc) && !tensor_parallel && gqa_ratio % 2 == 0);
+
     int ncols2 = 1;
-    if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
+
+    if (divide_group) {
         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
             ncols2 *= 2;
         }
@@ -717,11 +801,16 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     return ncols2;
 }
 
+// Band-WMMA (see ggml_cuda_fattn_band_wmma_applies in fattn-common.cuh): the whole decode/verify
+// band (n_q = 1 included) on the WMMA kernel with the GQA group folded into ncols2 = 8.  Kernel
+// selection and the ncols2 decision (ggml_cuda_flash_attn_ext_mma_f16_get_ncols2) ask the shared
+// predicate and the same fold width, so they cannot disagree.
+// The K/V types are upstream 94a1e4b72's typed-instance threading (D104 option 1): every case below is
+// instantiated per (type_K, type_V) pair, so the dispatch carries them through.
 template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
-    const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
     if constexpr (DKQ == 128 && DV == 128) {
         // 128-dim heads (GGML_HIP_FA_BAND_WMMA_H128=0 turns them off): the 32-column block for every query width, two output tiles
         // for widths 5..8 (no 64-column band row for this head size yet).
@@ -758,7 +847,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
         }
     }
 
-    switch (ncols2) {
+    switch (ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst)) {
+        case 16:
+            if constexpr (DKQ == 128 && DV == 128 && ggml_cuda_fa_rdna4_gqa16_wmma_kv_ok(type_K, type_V)) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16, type_K, type_V>(ctx, dst);
+                break;
+            } else {
+                GGML_ABORT("fatal error");
+            }
         case 8:
             if constexpr (DKQ == 64 || DKQ == 80 || DKQ == 128 || DKQ == 256 || DKQ == 512) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
@@ -939,6 +1035,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
 // instance takes f16-f16 with the launcher's classic F16 conversion (the vec family's rule).
 // F32 is not a native type -- the launcher stages it -- so it selects f16.
 #define FATTN_MMA_CASE(TK, TV)                                                                          \
+    if constexpr (GGML_CUDA_FA_##TK##_##TV) {                                                           \
+        if (is_K_type_##TK && is_V_type_##TV) {                                                         \
+            ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_##TK, GGML_TYPE_##TV>(ctx, dst); \
+            return;                                                                                     \
+        }                                                                                               \
+    }
+
 #define FATTN_MMA_PAIRS_ROW(TK) \
     FATTN_MMA_CASE(TK, F16)     \
     FATTN_MMA_CASE(TK, Q4_0)    \
@@ -1201,9 +1304,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
     // The effective batch size for the kernel can be increased by gqa_ratio.
-    // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
-    //     or if the KV cache is not padded,
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask
     // has a head dimension, or if the KV cache is not padded,
     bool gqa_opt_applies = gqa_ratio >= 2 && ggml_cuda_flash_attn_ext_has_mask(dst) && (mask == nullptr || mask->ne[2] == 1) &&
@@ -1298,10 +1398,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        // before Turing and on AMD the mma kernel does not read K/V through kv_rows
-        if (kv_rows && !turing_mma_available(cc)) {
-            return BEST_FATTN_KERNEL_TILE;
-        }
         // tensor cores are only faster for sufficiently large matrices, from 64 columns, grouped Q heads count as columns
         // (upstream #33180: the indexed-bias MMA kernel exists for DKQ 64/128, grouped on Turing+/Volta; the delivery keeps its TILE fallback on AMD)
         if (volta_mma_available(cc) || turing_mma_available(cc)) {
@@ -1337,8 +1433,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
-            return BEST_FATTN_KERNEL_NONE;
         // The rows form is a compacted per-mask-column cell list, which only the MMA kernel's tile
         // loader follows (flash_attn_ext_f16_load_tile_rows).  On AMD that kernel exists for MFMA
         // (CDNA) and WMMA (RDNA3/3.5/4), but every one of its AMD instances is compiled out unless
@@ -1348,6 +1442,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         // launch an instance that would silently do nothing.
         const bool mma_rows = GGML_CUDA_CC_IS_NVIDIA(cc) ? turing_mma_available(cc) :
             (amd_mfma_available(cc) || amd_wmma_available(cc)) && gqa_opt_applies;
+        if (mma_rows && mask) {
+            // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
+            // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
             const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
                 (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
                 Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
@@ -1355,23 +1452,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
-        float logit_softcap = 0.0f;
-        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-
-        // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
-        // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
-        const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
-            (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
-            Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
-        if (vec_rows) {
-            return BEST_FATTN_KERNEL_VEC;
-        }
-        return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
-    }
-
-    // On RDNA4 and RDNA3 the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns, its configs were tuned on RDNA4.
-    if ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) && ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst)) {
-        return BEST_FATTN_KERNEL_TILE;
         return mma_rows && mask && Q->ne[0] != 40 && Q->ne[0] != 72 ?
             BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
@@ -1414,7 +1494,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+    const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
+    // This is the threshold quantity, and it is deliberately NOT
+    // ggml_cuda_flash_attn_ext_mma_f16_get_ncols2() (upstream 786da8594 substituted it here too, for
+    // "consistent selection").  They differ for GQA 5/6/7/12/20 -- ncols2 is the box (8 for GQA 5)
+    // where gqa_ratio_eff is the largest power of two dividing the ratio (1) -- and substituting
+    // upstream's ncols2 in the four mma-vs-tile thresholds below measured NEUTRAL (median 1.000,
+    // 122/134 FA shapes within +-2 %).  Nothing measured argues for the deviation, so the delivery's
+    // form stays (TRAPS.md T-31); the shared function decides ncols2 itself, not this threshold.
     int gqa_ratio_eff = 1;
     while (max_bias == 0.0f && (!mask || mask->ne[2] == 1) && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
         gqa_ratio_eff *= 2;
@@ -1424,10 +1511,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
 
     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
-        if (can_use_vector_kernel && Q->ne[1] * ncols2 <= 2) {
+        if (can_use_vector_kernel && Q->ne[1] * gqa_ratio_eff <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        if (Q->ne[1] * ncols2 <= 16) {
+        if (Q->ne[1] * gqa_ratio_eff <= 16) {
             return tile_kernel; // On Volta tensor cores are only faster for sufficiently large matrices.
         }
         return BEST_FATTN_KERNEL_MMA_F16;
@@ -1439,14 +1526,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
 #ifdef GGML_USE_HIP
+    // upstream `9eb67f8fe` (#32741): sparse tile FA is dispatched on CDNA and RDNA2/3/4 as well as GCN.
     // the sparse tile kernel needs ncols2 > 1, it also handles quantized K/V by converting them to f16
     // the conversion of all of K/V is slower than the vector kernel at small batch sizes unless the GQA ratio is large,
     // K/V are contiguous (fast conversion) and, on RDNA, the context is long
     const bool quantized_kv = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
     const bool fast_convert = ggml_is_contiguously_allocated(K) && ggml_is_contiguously_allocated(V) &&
         (!GGML_CUDA_CC_IS_RDNA(cc) || n_kv >= 8192);
+    // GREEDY-PURITY invariant 1: the quantized-cache width test uses the decode width across the
+    // whole decode/verify band, so the sparse-vs-dense arm is uniform there (prefill keeps its width).
+    const int64_t n_q_band = Q->ne[1] <= 8 ? 1 : Q->ne[1];
     if (tile_kernel != BEST_FATTN_KERNEL_NONE &&
-            gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || Q->ne[1] > 2 || (gqa_ratio >= 12 && fast_convert)) &&
+            gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || n_q_band > 2 || (gqa_ratio >= 12 && fast_convert)) &&
             ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, Q->ne[0], V->ne[0])) {
         return BEST_FATTN_KERNEL_TILE;
     }
@@ -1454,23 +1545,42 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // AMD MFMA needs a certain minimum batch size to outscale the tile kernel for large head sizes.
     if (amd_mfma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
-        if ((Q->ne[0] <= 64 && Q->ne[1] * ncols2 > 8)) {
+        if ((Q->ne[0] <= 64 && Q->ne[1] * gqa_ratio_eff > 8)) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
-        if ((Q->ne[0] <= 128 && Q->ne[1] * ncols2 > 16)) {
+        if ((Q->ne[0] <= 128 && Q->ne[1] * gqa_ratio_eff > 16)) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
-        if ((Q->ne[0] <= 256 && Q->ne[1] * ncols2 > 64)) {
+        if ((Q->ne[0] <= 256 && Q->ne[1] * gqa_ratio_eff > 64)) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
-        if (Q->ne[0] > 256 && gqa_opt_applies && Q->ne[1] * ncols2 > 128) {
+        if (Q->ne[0] > 256 && gqa_opt_applies && Q->ne[1] * gqa_ratio_eff > 128) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
     }
 
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
-    if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
-            Q->ne[1] * ncols2 > (Q->ne[0] <= 128 ? 8 : 16)) {
+    // Extended 2026-08-28/29 to heads beyond 128 behind per-arch caps (RDNA4 576, RDNA3_0 256, RDNA3_5 320);
+    // upstream's 2026-09-11 gfx1201 FA tuning (16378d93f) supplies the head>128 batch threshold (16)
+    // and the head-256 config cases; the per-arch cap and softcap guard are kept on top.
+    // RDNA4 WMMA has higher throughput than RDNA3; heads up to 576 (incl. the DKQ != DV shapes)
+    // are enabled by default there. RDNA3_0 (gfx1100-1103) verified 2026-08-28: FLASH_ATTN_EXT
+    // 4568/4568 vs CPU ref, gemma-4-12b head 240 pp2048 2263 vs 2226 (+1.7%), harness +14.2%
+    // at hsk=256/nh=8/nb=256, all other >128 shapes within +/-1% (neutral). 2026-09-18 (issue #30):
+    // the 2026-09-14 RDNA prefill tuning overwrote the RDNA3_0-side config rows with RDNA4 #28102
+    // values, which turned head 512 from the 2026-08-28 'neutral' into a 3.5-10% loss vs the tile
+    // kernel (gemma-4-26B-A4B, head 512, pp2048 @ d98304: f16 791 vs 819 tile, bf16 776 vs 851 tile,
+    // q8_0 784 vs 773 tile) -- and the tile kernel is exactly stock's choice there.  The RDNA3_0 cap
+    // is therefore back at 256 (the head-256 WMMA row is itself a +44-52% deep-prefill win over tile
+    // on gfx1100, so it stays); RDNA4 (576) and RDNA3_5 (320) are untouched. RDNA3_5 (gfx115x)
+    // verified 2026-08-29 on gfx1151 (Strix Halo iGPU): FLASH_ATTN_EXT 4568/4568 vs CPU ref with
+    // the cap lifted; harness wins at hsk=256 (+34%) and hsk=320 (+36%) prefill, but hsk=512
+    // (-5.6%) and hsk=576 (-7.4%) regress, so the default cap is 320 (covers Gemma4 240-head,
+    // Mistral4 MLA 320; DeepSeek-MLA 576 keeps the tile kernel). End-to-end gemma-4-12b head 240
+    // pp2048 +3.6%, pp4096 +6.7%, decode neutral. Set GGML_CUDA_FA_WMMA_256=0 to force
+    // the WMMA path off for heads > 128 (e.g. to compare against the tile kernel), or
+    // GGML_CUDA_FA_WMMA_MAX_HEAD to override the cap.
+    // read once as values: a cached getenv() pointer is unsafe on Windows (the CRT buffer is reused)
     static const bool wmma_256 = [] {
         const char * e = getenv("GGML_CUDA_FA_WMMA_256");
         return e == nullptr || std::atoi(e) != 0;
@@ -1494,27 +1604,31 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // Whole decode/verify band (n_q = 1 included) on WMMA with the folded GQA group, default on.
     // GGML_CUDA_FA_WMMA_256=0 / GGML_CUDA_FA_WMMA_MAX_HEAD stay the escape hatches, so they must
     // disable this exactly like the generic head>128 WMMA band below.
+    if (wmma_256 && Q->ne[0] <= wmma_max_head && ggml_cuda_fattn_band_wmma_applies(cc, dst)) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
-    // The WMMA kernel is still much faster than the tile kernel for this case:
-    if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
+    // RDNA4 dedicated head-128 GQA-16 prefill WMMA path: folds all 16 Q heads per KV head in a
+    // single KV pass (ncols2 = 16) for prefill-width batches (Q > 8).  Decode/verify (Q <= 8) keep
+    // the existing width-pure tile/band dispatch: that arm measured slower on gfx1201, and a
+    // width-dependent ncols1 / stream-k split would break the greedy-purity band invariant.
+    // Enabled by default on gfx120x for q8_0-q8_0 prefill; set GGML_HIP_FA_GQA16_WMMA=0 to disable,
+    // =1 to force it for f16-f16 / q4_0-q4_0 / q8_0-q4_0 as well (see the policy helper above).
+    if (ggml_cuda_fa_rdna4_gqa16_wmma_enabled() && GGML_CUDA_CC_IS_RDNA4(cc) && amd_wmma_available(cc) && gqa_opt_applies &&
+        Q->ne[0] == 128 && V->ne[0] == 128 && gqa_ratio % 16 == 0 && logit_softcap == 0.0f &&
+        Q->ne[1] > 8 &&
+        ggml_cuda_fa_rdna4_gqa16_wmma_pair_selected(K->type, V->type)) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    // If there are no tensor cores available, use the generic tile kernel:
-    if (can_use_vector_kernel) {
-        if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
-            if (Q->ne[1] == 1) {
-                if (!gqa_opt_applies) {
-                    return BEST_FATTN_KERNEL_VEC;
-                }
-            }
-        } else {
-            if (Q->ne[1] <= 2) {
-                return BEST_FATTN_KERNEL_VEC;
-            }
+    // Speculative verify batches (n_q = n_draft+1 <= 8) must stay on the tile
+    // kernel: decode (n_q = 1) never uses WMMA, so a WMMA verify batch would
+    // produce different logits than decode (GREEDY-PURITY band invariant).
+    // Upstream's head>128 gqa-eff threshold (16) is kept on top.
+    if ((amd_wmma_available(cc) && gqa_opt_applies && (Q->ne[0] <= wmma_max_head || rdna3_512)) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
+            Q->ne[1] * gqa_ratio_eff > (Q->ne[0] <= 128 ? 8 : 16) && Q->ne[1] > 8) {
+        // The kernel instantiates logit_softcap only for heads 128/256/512.
+        if (logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
     }
@@ -1579,6 +1693,16 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             // which stages BOTH operands through the classic conversion -- so the scratch is
             // reserved for both then.  ggml_cuda_fattn_type_pair_compiled is the same set the
             // dispatch's GGML_CUDA_FA_<T>_<T> guards test.
+            const bool      indexed_bias = ggml_flash_attn_ext_bias_is_indexed(dst);
+            const ggml_type tile_type    = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[device].cc, indexed_bias);
+            if (!indexed_bias && ggml_cuda_fattn_tile_kv_mixed_ok(K, V)) {
+                need_f16_K = false;
+                need_f16_V = false;
+            } else {
+                const bool tile_ok = ggml_cuda_fattn_type_pair_compiled(tile_type);
+                need_f16_K = !tile_ok || K->type != tile_type;
+                need_f16_V = !tile_ok || V->type != tile_type;
+            }
         } break;
         case BEST_FATTN_KERNEL_MMA_F16: {
             // V4 / block 15: a q8_0 (dequantized) or bf16 (converted) K/V cache is read natively by
@@ -1593,6 +1717,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             // allocation: the sentinel clobber the 7581-case FLASH_ATTN_EXT matrix found on a mixed
             // f16-q8_0 pair at nb=35.
             const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+            const bool native_pair = (K->type == V->type && ggml_cuda_fattn_type_pair_compiled(K->type)) ||
+                                     ggml_cuda_fattn_tile_kv_mixed_ok(K, V);
             need_f16_K = !(native_pair && ggml_cuda_fattn_kv_native_type(K) != FATTN_KV_NATIVE_NONE);
             need_f16_V = !(native_pair && (V_is_K_view ? ggml_cuda_fattn_kv_native_type(K)
                                                        : ggml_cuda_fattn_kv_native_type(V)) != FATTN_KV_NATIVE_NONE);
@@ -1665,6 +1791,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_flash_attn_ext_prefill_rdna4(ctx, dst);
         return;
     }
+    if (ggml_cuda_flash_attn_ext_prefill_rdna3_applies(ggml_cuda_get_device(), dst)) {
+        ggml_cuda_flash_attn_ext_prefill_rdna3(ctx, dst);
+        return;
+    }
     const best_fattn_kernel probe_kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
     ggml_cuda_fa_stage_probe(dst, probe_kernel);
     switch (probe_kernel) {
@@ -1690,6 +1820,47 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 // correctly.  `GGML_CUDA_FA_KV_MIXED=0` therefore declines the pair to the CPU rather than staging it.
 static bool ggml_cuda_fattn_mixed_pair_unservable(const ggml_tensor * K, const ggml_tensor * V) {
     return K->type != V->type && !ggml_cuda_fattn_tile_kv_mixed_ok(K, V);
+}
+
+bool ggml_cuda_flash_attn_ext_stage_eligible(const ggml_tensor * dst) {
+    if (dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT || dst->src[0] == nullptr ||
+            dst->src[1] == nullptr || dst->src[2] == nullptr) {
+        return false;
+    }
+    const int device = ggml_cuda_get_device();
+    if (ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_MMA_F16) {
+        return false;
+    }
+    if (ggml_cuda_flash_attn_ext_prefill_rdna4_applies(device, dst)) {
+        return false;   // the RDNA4 prefill path never carries the stage
+    }
+    if (ggml_cuda_flash_attn_ext_prefill_rdna3_applies(device, dst)) {
+        return false;   // the RDNA3_0 GQA-16 path reads K/V directly and never carries the stage
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const int cc = ggml_cuda_info().devices[device].cc;
+    // The launcher's native-read band (same predicate as launch_fattn): only a decode/verify launch (or
+    // any width on RDNA3_5, which reads the raw cache at prefill too) can reach the stage.
+    const bool prefill_stages = !GGML_CUDA_CC_IS_RDNA3_5(cc);
+    const bool native_width = Q->ne[1] <= 8 || !prefill_stages;
+    if (!native_width) {
+        return false;
+    }
+    // A native-read operand AND a K/V pair this build compiled for the MMA instance.  An uncompiled pair
+    // falls back to the f16-f16 instance, whose native capability is NONE, so the launcher never calls begin.
+    const bool V_is_K_view = V->view_src != nullptr &&
+        (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const int nat_k = ggml_cuda_fattn_kv_native_type(K);
+    const int nat_v = V_is_K_view ? nat_k : ggml_cuda_fattn_kv_native_type(V);
+    if (nat_k == FATTN_KV_NATIVE_NONE && nat_v == FATTN_KV_NATIVE_NONE) {
+        return false;
+    }
+    if (K->type == V->type) {
+        return ggml_cuda_fattn_type_pair_compiled(K->type);
+    }
+    return ggml_cuda_fattn_kv_pair_native_host(cc, K->type, V->type);
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {

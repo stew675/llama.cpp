@@ -67,6 +67,9 @@ public:
     // the tasks that still cannot start are deferred again in the same order
     void pop_deferred_tasks(int id_slot);
 
+    // Remove every deferred task and hand them back.  For a shutdown: a deferred task was never launched, so no
+    // slot, release or abort will ever answer it, and its HTTP worker waits on its result until something does.
+    std::vector<server_task> take_deferred_tasks();
 
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping

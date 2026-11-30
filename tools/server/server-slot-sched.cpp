@@ -6,12 +6,24 @@
 #include "llama.h"
 #include "log.h"
 
+extern "C" {
+#include "hash/xxhash/xxhash.h"
+}
+
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <regex>
+#include <vector>
+
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#endif
+
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -82,7 +94,7 @@ static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tm
 
 struct server_cache_disk_header {
     uint32_t magic   = 0x48434143; // "CACH"
-    uint32_t version = 2; // to be increased when the file format changes
+    uint32_t version = 3; // to be increased when the file format changes
 
     uint64_t n_tokens      = 0;
     uint64_t n_checkpoints = 0;
@@ -92,8 +104,12 @@ struct server_cache_disk_header {
     uint64_t size_main        = 0;
     uint64_t size_drft        = 0;
     uint64_t size_checkpoints = 0; // headers included
+
+    // XXH3-64 checksum over main, drft, and serialized checkpoints (headers + data);
+    // appended at the end so earlier header offsets stay unchanged
+    uint64_t payload_hash     = 0;
 };
-static_assert(sizeof(server_cache_disk_header) == 56, "unexpected header size");
+static_assert(sizeof(server_cache_disk_header) == 64, "unexpected header size");
 
 struct server_cache_disk_checkpoint {
     int64_t n_tokens = 0;
@@ -119,14 +135,54 @@ static std::string make_name(const std::string & compat, const server_tokens::pr
     return res + FILE_EXT;
 }
 
+static constexpr size_t CACHE_DISK_IO_CHUNK_BYTES = 64ull * 1024 * 1024; // 64 MiB
+
+struct server_cache_disk_hasher {
+    XXH3_state_t * state = nullptr;
+
+    server_cache_disk_hasher() : state(XXH3_createState()) {
+        if (!state || XXH3_64bits_reset(state) != XXH_OK) {
+            if (state) {
+                XXH3_freeState(state);
+                state = nullptr;
+            }
+            throw std::bad_alloc();
+        }
     }
+
+    ~server_cache_disk_hasher() {
+        if (state) {
+            XXH3_freeState(state);
+        }
+    }
+
+    server_cache_disk_hasher(const server_cache_disk_hasher &) = delete;
+    server_cache_disk_hasher & operator=(const server_cache_disk_hasher &) = delete;
+
+    void update(const void * data, size_t size) {
+        if (size > 0 && XXH3_64bits_update(state, data, size) != XXH_OK) {
+            throw std::runtime_error("payload hash update failed");
+        }
+    }
+
+    uint64_t digest() const {
+        return (uint64_t) XXH3_64bits_digest(state);
+    }
+};
+
 static void read_bytes(std::ifstream & in, void * data, size_t size) {
-    in.read((char *) data, size);
-    if (in.bad() || !in.is_open()) {
-        throw std::ios_base::failure("cannot read cache file");
-    }
-    if (!in.good()) {
-        throw std::runtime_error("unexpected end of file");
+    auto * ptr = (char *) data;
+    while (size > 0) {
+        const size_t chunk = std::min(size, CACHE_DISK_IO_CHUNK_BYTES);
+        in.read(ptr, (std::streamsize) chunk);
+        if (in.bad() || !in.is_open()) {
+            throw std::ios_base::failure("cannot read cache file");
+        }
+        if (!in.good() || (size_t) in.gcount() != chunk) {
+            throw std::runtime_error("unexpected end of file");
+        }
+        ptr  += chunk;
+        size -= chunk;
     }
 }
 
@@ -138,7 +194,16 @@ static void consume_bytes(uint64_t & remaining, uint64_t size) {
 }
 
 static void write_bytes(std::ofstream & out, const void * data, size_t size) {
-    out.write((const char *) data, size);
+    const auto * ptr = (const char *) data;
+    while (size > 0) {
+        const size_t chunk = std::min(size, CACHE_DISK_IO_CHUNK_BYTES);
+        out.write(ptr, (std::streamsize) chunk);
+        if (!out.good()) {
+            return;
+        }
+        ptr  += chunk;
+        size -= chunk;
+    }
 }
 
 // reads the header and the tokens, the stream is left at the start of the state
@@ -382,6 +447,30 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
 
     const int64_t t_start = ggml_time_us();
 
+    try {
+        server_cache_disk_hasher hasher;
+        hasher.update(state.data.main.data(), state.data.main.size());
+        hasher.update(state.data.drft.data(), state.data.drft.size());
+        for (const auto & ckpt : checkpoints) {
+            server_cache_disk_checkpoint ckpt_header;
+            ckpt_header.n_tokens  = ckpt->n_tokens;
+            ckpt_header.pos_min   = ckpt->pos_min;
+            ckpt_header.pos_max   = ckpt->pos_max;
+            ckpt_header.size_tgt  = ckpt->data_tgt.size();
+            ckpt_header.size_dft  = ckpt->data_dft.size();
+            ckpt_header.size_spec = ckpt->data_spec.size();
+
+            hasher.update(&ckpt_header, sizeof(ckpt_header));
+            hasher.update(ckpt->data_tgt.data(), ckpt->data_tgt.size());
+            hasher.update(ckpt->data_dft.data(), ckpt->data_dft.size());
+            hasher.update(ckpt->data_spec.data(), ckpt->data_spec.size());
+        }
+        header.payload_hash = hasher.digest();
+    } catch (const std::exception & e) {
+        SRV_ERR("failed to checksum '%s': %s\n", name.c_str(), e.what());
+        return false;
+    }
+
     const fs::path path     = dir / name;
     const fs::path path_tmp = dir / (name + FILE_EXT_TMP);
 
@@ -539,6 +628,10 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         read_bytes(in, res.data.main.data(), header.size_main);
         read_bytes(in, res.data.drft.data(), header.size_drft);
 
+        server_cache_disk_hasher hasher;
+        hasher.update(res.data.main.data(), header.size_main);
+        hasher.update(res.data.drft.data(), header.size_drft);
+
         uint64_t remaining = header.size_checkpoints;
         for (uint64_t i = 0; i < header.n_checkpoints; i++) {
             server_cache_disk_checkpoint ckpt_header;
@@ -547,6 +640,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
             consume_bytes(remaining, ckpt_header.size_tgt);
             consume_bytes(remaining, ckpt_header.size_dft);
             consume_bytes(remaining, ckpt_header.size_spec);
+            hasher.update(&ckpt_header, sizeof(ckpt_header));
 
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
             ckpt->n_tokens = ckpt_header.n_tokens;
@@ -558,12 +652,17 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
             read_bytes(in, ckpt->data_tgt.data(), ckpt_header.size_tgt);
             read_bytes(in, ckpt->data_dft.data(), ckpt_header.size_dft);
             read_bytes(in, ckpt->data_spec.data(), ckpt_header.size_spec);
+            hasher.update(ckpt->data_tgt.data(), ckpt_header.size_tgt);
+            hasher.update(ckpt->data_dft.data(), ckpt_header.size_dft);
+            hasher.update(ckpt->data_spec.data(), ckpt_header.size_spec);
 
             res.prompt.checkpoints.push_back(std::move(ckpt));
         }
         if (remaining != 0) {
             throw std::runtime_error("invalid checkpoint size");
         }
+        if (hasher.digest() != header.payload_hash) {
+            throw std::runtime_error("payload checksum mismatch");
         }
     } catch (const std::ios_base::failure & e) {
         SRV_WRN("skipping '%s': %s\n", it->name.c_str(), e.what());
@@ -609,6 +708,115 @@ static void compat_add_file(std::string & buf, const std::string & path) {
     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
 }
 
+static std::string compat_bounded_cstr(const char * s, size_t max_len) {
+    if (s == nullptr) {
+        return {};
+    }
+    const void * nul = std::memchr(s, '\0', max_len);
+    const size_t len = nul ? (size_t) ((const char *) nul - s) : max_len;
+    return std::string(s, len);
+}
+
+static void compat_add_devices(std::string & buf, const std::vector<ggml_backend_dev_t> & devices) {
+    compat_add(buf, (uint64_t) devices.size());
+    for (ggml_backend_dev_t dev : devices) {
+        const char * name = dev ? ggml_backend_dev_name(dev) : nullptr;
+        const char * desc = dev ? ggml_backend_dev_description(dev) : nullptr;
+        compat_add(buf, std::string(name ? name : ""));
+        compat_add(buf, std::string(desc ? desc : ""));
+    }
+}
+
+static void compat_add_buft_overrides(std::string & buf, const std::vector<llama_model_tensor_buft_override> & overrides) {
+    compat_add(buf, (uint64_t) overrides.size());
+    for (const auto & ov : overrides) {
+        compat_add(buf, std::string(ov.pattern ? ov.pattern : ""));
+        const char * bname = ov.buft ? ggml_backend_buft_name(ov.buft) : nullptr;
+        compat_add(buf, std::string(bname ? bname : ""));
+    }
+}
+
+static void compat_add_kv_overrides(std::string & buf, const std::vector<llama_model_kv_override> & overrides) {
+    compat_add(buf, (uint64_t) overrides.size());
+    for (const auto & ov : overrides) {
+        compat_add(buf, (int32_t) ov.tag);
+        compat_add(buf, compat_bounded_cstr(ov.key, sizeof(ov.key)));
+        switch (ov.tag) {
+            case LLAMA_KV_OVERRIDE_TYPE_INT:
+                compat_add(buf, ov.val_i64);
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_FLOAT:
+                compat_add(buf, ov.val_f64 == 0.0 ? 0.0 : ov.val_f64);
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_BOOL:
+                compat_add(buf, (uint8_t) (ov.val_bool ? 1 : 0));
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_STR:
+                compat_add(buf, compat_bounded_cstr(ov.val_str, sizeof(ov.val_str)));
+                break;
+        }
+    }
+}
+
+// every runtime environment variable in the delivery/backend namespaces, sorted by name so the
+// fingerprint is deterministic.  An allow-list of audited names is fragile: a newly added numeric,
+// kernel-selection or layout knob would silently bypass the cache compatibility check.  This covers
+// the environment as a whole; an unrelated change causes a cache miss, never a stale-state hit.
+static void compat_add_runtime_env(std::string & buf) {
+    static const char * const prefixes[] = {
+        "GGML_", "LLAMA_", "MOE_", "MTP_", "MTMD_", "HIP_", "ROCR_", "ROCBLAS_",
+        "HSA_", "AMD_", "GPU_", "CUDA_", "ROCM_", "OMP_", "KMP_", "HCC_",
+    };
+    static const char * const exact_names[] = {
+        "LD_LIBRARY_PATH", "LD_PRELOAD", "XDG_CACHE_HOME", "HOME", "USERPROFILE",
+    };
+    const auto matches = [](const std::string & name) {
+        for (const char * prefix : prefixes) {
+            const size_t n = std::strlen(prefix);
+            if (name.size() < n) {
+                continue;
+            }
+            bool ok = true;
+            for (size_t i = 0; ok && i < n; ++i) {
+                if ((char) std::toupper((unsigned char) name[i]) != prefix[i]) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                return true;
+            }
+        }
+        for (const char * exact : exact_names) {
+            if (name == exact) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+#if defined(_WIN32)
+    char ** env = _environ;
+#elif defined(__APPLE__)
+    char ** env = *_NSGetEnviron();
+#else
+    extern char ** environ;
+    char ** env = environ;
+#endif
+    std::vector<std::string> items;
+    for (char ** e = env; e != nullptr && *e != nullptr; ++e) {
+        const char * eq = std::strchr(*e, '=');
+        const std::string name(*e, eq ? (size_t) (eq - *e) : std::strlen(*e));
+        if (matches(name)) {
+            items.emplace_back(*e);
+        }
+    }
+    std::sort(items.begin(), items.end());
+    compat_add(buf, (uint64_t) items.size());
+    for (const auto & item : items) {
+        compat_add(buf, item);
+    }
+}
+
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
     std::string buf;
 
@@ -623,6 +831,13 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
         for (const auto type : params.speculative.types) {
             compat_add(buf, (int32_t) type);
         }
+        compat_add(buf, params.speculative.draft.n_gpu_layers);
+        compat_add(buf, params.speculative.draft.n_ubatch);
+        compat_add(buf, (int32_t) params.speculative.draft.n_cpu_moe);
+        compat_add(buf, params.speculative.draft.kv_window);
+        compat_add(buf, params.speculative.draft.mtp_vocab);
+        compat_add_devices(buf, params.speculative.draft.devices);
+        compat_add_buft_overrides(buf, params.speculative.draft.tensor_buft_overrides);
     }
 
     for (const auto & lora : params.lora_adapters) {
@@ -639,6 +854,27 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
 
     compat_add(buf, (uint8_t) params.swa_full);
 
+    // backend topology, split, overrides, batch geometry, and precision knobs
+    // (resolved n_threads / n_threads_batch are already hashed inside llama_state_seq_compat_id)
+    compat_add(buf, (int32_t) params.split_mode);
+    for (float s : params.tensor_split) {
+        compat_add(buf, s == 0.0f ? 0.0f : s);
+    }
+    compat_add(buf, params.n_gpu_layers);
+    compat_add(buf, (int32_t) params.n_cpu_moe);
+    compat_add(buf, params.main_gpu);
+    compat_add_devices(buf, params.devices);
+    compat_add_buft_overrides(buf, params.tensor_buft_overrides);
+    compat_add_kv_overrides(buf, params.kv_overrides);
+    compat_add(buf, params.n_batch);
+    compat_add(buf, params.n_ubatch);
+    compat_add(buf, params.wmma_verify);
+    compat_add(buf, params.kv_region_pool);
+    compat_add(buf, params.kv_resident_cells);
+
+    // runtime environment namespaces: every knob the delivery or a backend reads, including
+    // kernel-selection, residency, layout and numerics switches (no fixed allow-list)
+    compat_add_runtime_env(buf);
 
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
 }

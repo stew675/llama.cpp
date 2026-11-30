@@ -705,11 +705,9 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
 template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
-        const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, float * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
-        const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs) {
 #if defined(CP_ASYNC_AVAILABLE)
     constexpr int nwarps    = MMQ_FEW_NWARPS;
@@ -748,7 +746,6 @@ static __global__ void mul_mat_q_few(
     const int nchannels   = gridDim.y;
 
     int ncols = ncols_dst;
-    int64_t offset_dst = 0; // with has_ids, the pairs give the dst rows
     [[maybe_unused]] const int * pair = nullptr;
     if constexpr (has_ids) {
         ggml_cuda_pdl_sync(); // the pairs come from the preceding kernel
@@ -760,7 +757,6 @@ static __global__ void mul_mat_q_few(
         x += int64_t(pair[0])*stride_channel_x;
     } else {
         x   += int64_t(sample_dst/sample_ratio)*stride_sample_x + int64_t(channel_dst/channel_ratio)*stride_channel_x;
-        offset_dst = int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
         dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
     }
     const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*ncg*y_int4;
@@ -928,19 +924,8 @@ static __global__ void mul_mat_q_few(
         scale_x = x_scale ? *x_scale : 1.0f;
     }
 
-    // The type of dst is a runtime value: as a template parameter it would double the number of compiled kernels.
-    switch (type_dst) {
-        case GGML_TYPE_F32:
-            mmq_few_write_back<type, ncg, nmt, has_ids, fp4, GGML_TYPE_F32>(
-                sum, (float *) dst + offset_dst, row0, nrows_x, ncols, ncols_dst, stride_col_dst, stride_channel_dst, pair, y_scale, scale_x);
-            break;
-        case GGML_TYPE_BF16:
-            mmq_few_write_back<type, ncg, nmt, has_ids, fp4, GGML_TYPE_BF16>(
-                sum, (nv_bfloat16 *) dst + offset_dst, row0, nrows_x, ncols, ncols_dst, stride_col_dst, stride_channel_dst, pair, y_scale, scale_x);
-            break;
-        default:
-            __trap(); // the host code allows F32 and BF16 results only
 #pragma unroll
+    for (int m = 0; m < nmt; ++m) {
 #pragma unroll
         for (int c = 0; c < ncg; ++c) {
 #pragma unroll
@@ -965,7 +950,7 @@ static __global__ void mul_mat_q_few(
 #else
     GGML_UNUSED_VARS(x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_dst,
-        sample_ratio, stride_sample_x, stride_sample_dst, x_is_constant, pairs, type_dst);
+        sample_ratio, stride_sample_x, stride_sample_dst, x_is_constant, pairs);
     NO_DEVICE_CODE;
 #endif // defined(CP_ASYNC_AVAILABLE)
 }
@@ -1420,6 +1405,7 @@ static __global__ void mul_mat_q_few_wmma_wide(
     NO_DEVICE_CODE;
 #endif // defined(AMD_WMMA_AVAILABLE)
 }
+
 
 // ggml_is_constant (static in ggml.c) on the tensor that a view points to
 static bool mmq_few_is_constant(const ggml_tensor * src0) {

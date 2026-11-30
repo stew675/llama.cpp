@@ -59,14 +59,6 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
     }
 }
 
-bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor * dst) {
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
-
-    const bool compiled = (GGML_CUDA_FA_Q4_0_Q4_0 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
-                          (GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0);
-    if (!compiled || K->ne[0] % ggml_blck_size(K->type) != 0 || V->ne[0] % ggml_blck_size(V->type) != 0) {
-        return false;
 // ---------------------------------------------------------------------------------------------
 // The runtime K/V type select, in upstream 94a1e4b72's typed-instance form (D104).
 //
@@ -90,20 +82,12 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
 // launcher converting, exactly like the vec family.
 // ---------------------------------------------------------------------------------------------
 #define FATTN_TILE_CASE(TK)                                                                          \
+    if constexpr (GGML_CUDA_FA_##TK##_##TK) {                                                        \
         if (tile_type == GGML_TYPE_##TK) {                                                           \
             ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_##TK, GGML_TYPE_##TK>(ctx, dst); \
             return;                                                                                  \
         }                                                                                            \
     }
-
-#ifdef GGML_USE_HIP
-    return !ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
-#else
-    // with Turing tensor cores the kernel is compiled for quantized K/V only with an indexed bias, see flash_attn_tile
-    return !turing_mma_available(cc) || ggml_flash_attn_ext_bias_is_indexed(dst);
-#endif // GGML_USE_HIP
-}
-
 
 void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];

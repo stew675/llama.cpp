@@ -3,6 +3,7 @@
 // Split out of ggml-cuda.cu (an upstream hub); the API is declared in ggml-cuda-vmm.h.
 
 #include "ggml-cuda-vmm.h"
+#include "ggml-cuda-vmm-region.h"
 #include "common.cuh"
 #include "common-rdna-host.cuh"
 #include "ggml-cuda.h"
@@ -970,22 +971,140 @@ size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device) {
 // decides a cross-device copy that touches slab/VMM memory: true stages it through pinned host memory.
 // Same-device and invalid ordinals are left to the caller's existing grant logic (the VMM selftest probes an
 // ungranted ordinal and expects that answer).
+static bool ggml_cuda_peer_copy_must_stage(int src_physical, int dst_physical) {
+    if (src_physical == dst_physical) {
+        return false;
+    }
+    const ggml_cuda_device_info & info = ggml_cuda_info();
+    const bool valid_src = src_physical >= 0 && src_physical < GGML_CUDA_MAX_DEVICES &&
+                           info.physical_to_device[src_physical] >= 0;
+    const bool valid_dst = dst_physical >= 0 && dst_physical < GGML_CUDA_MAX_DEVICES &&
+                           info.physical_to_device[dst_physical] >= 0;
+    if (!valid_src || !valid_dst) {
+        return false;
+    }
+    const int cc_src = info.devices[info.physical_to_device[src_physical]].cc;
+    const int cc_dst = info.devices[info.physical_to_device[dst_physical]].cc;
+    if (GGML_CUDA_CC_IS_RDNA2(cc_src) || GGML_CUDA_CC_IS_RDNA2(cc_dst)) {
+        return true;
+    }
+    static std::once_flag   p2p_once;
+    static bool             can_p2p[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
+    std::call_once(p2p_once, [] {
+        int n = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        if (n > GGML_CUDA_MAX_DEVICES) {
+            n = GGML_CUDA_MAX_DEVICES;
+        }
+        for (int a = 0; a < n; ++a) {
+            for (int b = 0; b < n; ++b) {
+                if (a == b) {
+                    continue;
+                }
+                int ok = 0;
+                if (cudaDeviceCanAccessPeer(&ok, a, b) == cudaSuccess) {
+                    can_p2p[a][b] = ok != 0;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+    });
+    return !(can_p2p[src_physical][dst_physical] && can_p2p[dst_physical][src_physical]);
+}
+
+// May a raw cross-device peer copy run between `(src, src_physical)` and `(dst, dst_physical)` for `nbytes`?
+// A peer copy touching ANY slab range the driver's grants do not cover FAULTS the GPU (or access-violates
+// inside HIP) instead of returning an error, because the grant is best effort: three ~29 GiB slabs leave the
+// peers no free VRAM to build it, and Windows WDDM grants the OWNER access only.  Both endpoints are checked
+// against every live slab, and when either lies in one the query requires BOTH the process-wide grant
+// intersection (a copy fails while ANY live slab's grants are incomplete -- even between two fully granted
+// devices) AND both physical copy endpoints: asymmetric configs (one GPU holds an owner-only slab, its peer
+// fell back to plain `cudaMalloc`) are otherwise approved by a `pending` set that holds only the slabbed
+// device's bit.  Neither endpoint in a slab: plain memory peer copies stage inside the driver, so `true`.
+// false => stage the copy through pinned host memory.
+bool ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes) {
     if (nbytes == 0 || (dst == nullptr && src == nullptr)) {
         return true;
     }
+    if (ggml_cuda_peer_copy_must_stage(src_physical, dst_physical)) {
+        static std::set<std::pair<int, int>> staged_warned;
+        if (staged_warned.insert({ src_physical, dst_physical }).second) {
+            GGML_LOG_INFO("%s: peer copy %d -> %d stages through host memory (RDNA2 or no bidirectional P2P "
+                          "on this pair)\n", __func__, src_physical, dst_physical);
+        }
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(g_slab_mutex);
     int      n_live  = 0;
+    uint32_t pending = 0;                         // physical ordinals that have a live slab (matches s.peer_mask)
     uint32_t common  = ~0u;                       // INTERSECT of every live slab's grant mask
     bool     in_slab = false;
+    const uintptr_t d_lo = (uintptr_t) dst;
+    const uintptr_t d_hi = d_lo + nbytes - 1;
+    const uintptr_t src_lo = (uintptr_t) src;
+    const uintptr_t src_hi = src_lo + nbytes - 1;
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
         const ggml_cuda_slab & s = g_slabs[d];
         if (!s.inited || s.base == 0 || s.mapped == 0) {
             continue;
         }
         n_live++;
+        const int phys = ggml_cuda_get_physical_device(d);
+        if (phys >= 0 && phys < 32) {
+            pending |= 1u << (uint32_t) phys;
+        }
+        common &= s.peer_mask;
         const uintptr_t s_lo = (uintptr_t) s.base;
         const uintptr_t s_hi = s_lo + s.mapped - 1;
+        if ((dst != nullptr && d_hi >= s_lo && d_lo <= s_hi) ||
+            (src != nullptr && src_hi >= s_lo && src_lo <= s_hi)) {
             in_slab = true;
+        }
     }
+    if (n_live == 0 || !in_slab) {
+        // Neither endpoint sits inside a live slab: plain `cudaMalloc` peer copies stage inside the driver,
+        // unless an endpoint lies inside a live VMM region (e.g. `--kv-window`) whose grants are incomplete.
+        lock.unlock();
+        return ggml_cuda_vmm_region_peer_copy_ok(dst, dst_physical, src, src_physical, nbytes);
+    }
+    // An endpoint IS in a slab, so its peer-access grants decide it -- both PROCESS-WIDE (measured on three
+    // ~28 GiB slabs with masks {0,1,2} / {0,1} / {0}, a peer copy between 0 -> 1 still fails `invalid argument`
+    // while a third slab's grants are incomplete) AND for BOTH physical endpoints of this copy: when only one
+    // GPU has an owner-only slab and its peer fell back to plain `cudaMalloc` (e.g. Windows WDDM commit cap),
+    // `pending` alone holds only the slabbed device's bit and would falsely approve the ungranted peer.
+    // A wrong "yes" faults the GPU or access-violates in HIP (uncatchable, process-killing).
+    uint32_t need = pending;
+    if (src_physical >= 0 && src_physical < 32) {
+        need |= 1u << (uint32_t) src_physical;
+    }
+    if (dst_physical >= 0 && dst_physical < 32) {
+        need |= 1u << (uint32_t) dst_physical;
+    }
+    if ((common & need) != need) {
+        // The answer is "stage" -- a pinned-host round trip that is otherwise INVISIBLE: a wrong "no" only
+        // costs bandwidth, so no text hash and no census can see this decision.  Name it once per
+        // (src, dst) physical pair at -lv 4 (DIAGNOSTIC.md section 1.3), which is what makes the guard
+        // non-vacuous on a box whose grants are refused (measured: three ~27 GiB slabs refuse 3 of the 6
+        // ordered grants, and every cross-device copy then stages).
+        static std::set<std::pair<int, int>> staged_warned;
+        if (staged_warned.insert({ src_physical, dst_physical }).second) {
+            GGML_LOG_INFO("%s: peer copy %d -> %d touches slab memory whose grants do not cover both ends "
+                          "(granted 0x%x, needed 0x%x); staging it through host memory\n",
+                          __func__, src_physical, dst_physical, common, need);
+        }
+        return false;
+    }
+    lock.unlock();
+    return ggml_cuda_vmm_region_peer_copy_ok(dst, dst_physical, src, src_physical, nbytes);
+}
+
+// The slab declined because `work estimate + cache floor` does not fit on this device (see
+// `ggml_cuda_slab_min_arena_bytes`).  The expert cache must then stream from the host rather than build an
+// arena that a wide prefill would have to evict wholesale.
 bool ggml_cuda_slab_cache_unusable(int device) {
     std::lock_guard<std::mutex> lock(g_slab_mutex);
     return g_slabs[device].cache_unusable;
@@ -2005,6 +2124,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
 // boundary free for as long as the arena has slack, and a boundary move walks through empty chunks and
 // evicts nothing.  A bottom-up fill would put the very first table hard against the boundary and make
 // every growth of the work pool cost a table even when the arena is nearly empty.
+void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
     if (size == 0) {
         return nullptr;
     }
@@ -2027,6 +2147,9 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
         }
         return (void *) (uintptr_t) ((char *) s.base + (run_off + run_sz - want));
     }
+    return nullptr;   // the arena region is full (the work pool may take more, or the cache is capped)
+}
+
 void ggml_cuda_slab_arena_free(int device, void * ptr, size_t size) {
     if (ptr == nullptr || size == 0) {
         return;

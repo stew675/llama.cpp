@@ -222,6 +222,11 @@ bool moe_cache_ready();
 // during staging, or the `MOE_EXPERT_TAKEOVER_FAULT` diagnostic injected a fault), capture must decline and
 // the graph run directly so the repair fills the copy on this pass.  A stale promise is not a repair (issue
 // #327: it is dropped by `moe_cache_pass_end`), so pending promises with a servable table keep capture on.
+bool moe_cache_capture_safe(int device, const struct ggml_cgraph * cgraph);
+
+// True only when the cache has at least one registered routed expert table (i.e. it observed
+// host-resident expert weights and can participate in this run).  When false, the cache can never take
+// an input over, so its fusions must behave exactly as if it were disabled.
 bool moe_cache_has_tables();
 
 // True when preflight recorded per-device state or disabled the cache via the auto floor.

@@ -1587,6 +1587,9 @@ private:
 
     void destroy() {
         flush_prompt_cache();
+        if (prompt_cache && prompt_cache->disk) {
+            prompt_cache.reset();
+        }
 
         spec.reset();
         spec_init.reset();
@@ -1655,6 +1658,10 @@ private:
 
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
+    // Resolve the prompt-admission knobs once the parsed params are in hand.  The member initializers run at
+    // construction, BEFORE load_model() copies the caller's params into params_base, so anything that comes
+    // from a command-line option has to be resolved here.  Also the one place the legacy env aliases are read,
+    // so they can be reported once with the option that replaced them.
     void resolve_prefill_admission() {
         prefill_chunk = params_base.interactive_batch_size < -1 ? -1 : params_base.interactive_batch_size;
 
@@ -5227,6 +5234,10 @@ private:
 
         // the target's rollback window is a hard draft cap (NemoChonk under tensor split, lowered or requested):
         // cap the drafts at it, so none takes the checkpoint path
+        int spec_cap = INT_MAX;
+        if (spec && ctx_tgt != nullptr && llama_n_rs_seq_draft_cap(ctx_tgt)) {
+            spec_cap = (int) llama_n_rs_seq(ctx_tgt);
+        }
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
@@ -5253,7 +5264,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = std::min(slot.get_n_draft_max(), spec_cap);
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -5278,6 +5289,9 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
+                        // the drafters read the prompt only inside common_speculative_draft() below, before the batch
+                        // changes it: without media the slot's own token vector IS that prompt, so it is not copied every
+                        // step (issue #273: a 110K-token prompt cost ~0.1 ms per step to copy).
                         if (slot.prompt.tokens.has_mtmd) {
                             slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
                         }
@@ -6184,6 +6198,120 @@ private:
         // in the run (as LLAMA_TOKEN_NULL) and counted in the prompt start accounting; for a
         // mixed/embd batch the gather resolves predecessors by ubatch order, so use the same
         // pseudo-positions (first position + order offset) here.
+        if (batch.size() > 0) {
+            for (auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    continue;
+                }
+                std::vector<llama_token> btoks;
+                std::vector<llama_pos>   bpos;
+                int32_t n_slot_toks = 0;
+                bool has_embd = false;
+                for (int32_t i = 0; i < batch.size(); ++i) {
+                    const auto & bt = batch.tokens[i];
+                    if (bt.id_slot != slot.id) {
+                        continue;
+                    }
+                    const bool is_embd = bt.i_embd >= 0;
+                    if (is_embd) {
+                        has_embd = true;
+                    }
+                    btoks.push_back((is_embd || bt.token == LLAMA_TOKEN_NULL) ? LLAMA_TOKEN_NULL : bt.token);
+                    bpos.push_back(bt.pos[0]);
+                    n_slot_toks++;
+                }
+                if (btoks.empty()) {
+                    continue;
+                }
+                const int32_t start = (int32_t) slot.prompt.tokens.size() - n_slot_toks;
+                if (start < 0) {
+                    continue;
+                }
+                if (has_embd) {
+                    const llama_pos p_first = bpos[0];
+                    for (size_t j = 0; j < bpos.size(); ++j) {
+                        bpos[j] = p_first + (llama_pos) j;
+                    }
+                }
+                std::vector<llama_token> hist;
+                const int32_t h0 = std::max<int32_t>(0, start - 16);
+                for (int32_t i = h0; i < start; ++i) {
+                    hist.push_back(slot.prompt.tokens[i]);
+                }
+                llama_ple_prefetch req{};
+                req.tokens    = btoks.data();
+                req.pos       = bpos.data();
+                req.seq_id    = slot.id;
+                req.history   = hist.empty() ? nullptr : hist.data();
+                req.n_history = hist.size();
+                req.n_tokens  = btoks.size();
+                req.low_priority = false;
+                llama_context_prefetch_ple(ctx_tgt, &req);
+            }
+        }
+
+        // Next-chunk PLE read-ahead: predict the prompt chunk that follows this batch from its
+        // token ids and enqueue the fetch before this batch runs, so the current chunk's compute
+        // hides the fetch (the -b == -ub shape has one chunk per decode and no intra-batch
+        // runway; multi-ubatch and MTP verify stay on llama_context::decode()'s batch prefetch).
+        if (batch.size() > 0) {
+            for (auto & slot : slots) {
+                if (slot.state != SLOT_STATE_PROCESSING_PROMPT) {
+                    continue;
+                }
+                const auto & input_tokens = slot.task->tokens;
+                const int32_t start = slot.prompt.n_tokens();
+                const int32_t total = slot.task->n_tokens();
+                if (start >= total) {
+                    continue;
+                }
+                const int32_t n_max = std::min<int32_t>(total - start, n_batch > 0 ? n_batch : n_ubatch);
+                if (n_max <= 0) {
+                    continue;
+                }
+                std::vector<llama_token> tok;
+                tok.reserve((size_t) n_max);
+                for (int32_t i = start; i < start + n_max; ++i) {
+                    const llama_token t = input_tokens[i];
+                    if (t == LLAMA_TOKEN_NULL) {
+                        break;
+                    }
+                    tok.push_back(t);
+                }
+                if (tok.empty()) {
+                    continue;
+                }
+                std::vector<llama_pos> pos(tok.size());
+                const llama_pos p0 = slot.prompt.tokens.pos_next();
+                for (size_t i = 0; i < tok.size(); ++i) {
+                    pos[i] = p0 + (llama_pos) i;
+                }
+                // history: the contiguous processed tokens immediately before `start`; a media
+                // placeholder resets the run so no history is guessed across it
+                std::vector<llama_token> hist;
+                const int32_t h0 = std::max<int32_t>(0, start - 16);
+                for (int32_t i = h0; i < start; ++i) {
+                    const llama_token t = slot.prompt.tokens[i];
+                    if (t == LLAMA_TOKEN_NULL) {
+                        hist.clear();
+                        continue;
+                    }
+                    hist.push_back(t);
+                }
+                llama_ple_prefetch req{};
+                req.tokens    = tok.data();
+                req.pos       = pos.data();
+                req.seq_id    = slot.id;
+                req.history   = hist.empty() ? nullptr : hist.data();
+                req.n_history = hist.size();
+                req.n_tokens  = tok.size();
+                req.low_priority = true;
+                llama_context_prefetch_ple(ctx_tgt, &req);
+            }
+        }
+
+        // a step counts as a prefill step for the stretch budget only if it really carried prompt tokens: a
+        // prefill_now step with nothing left to place is a decode-only step and its duration is not a budget
         prefill_step_prev = prefill_now && (size_t) batch.size() > n_batch_decode;
     }
 
@@ -7063,11 +7191,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (chat_session.has_template()) {
+        if (chat_session.has_template() && !prompt.is_array()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
             inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
-        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
-            // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr && prompt.is_string()) {
+            // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+            // A chat prompt can also arrive as tokens (the tool-text protection of oaicompat_chat_params_parse): the
+            // token array is the prompt, and re-tokenizing the session here would ignore it (this branch used to come
+            // first, so a vision server read the protected text as real special tokens plus the marks that used to
+            // delimit it).  It carries no media, so it takes the generic path below instead of the mtmd one.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
             // Everything else, including multimodal completions.
@@ -8144,6 +8276,8 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        // a prompt with tool text kept as text comes back as tokens: show it as the text it is, without the BOS / EOS the
+        // tokenizer added (the rendered text never holds them)
         json & prompt = data.at("prompt");
         if (prompt.is_array()) {
             llama_tokens toks = prompt.get<llama_tokens>();

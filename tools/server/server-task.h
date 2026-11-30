@@ -125,8 +125,10 @@ struct task_params {
     common_chat_format      chat_format      = COMMON_CHAT_FORMAT_CONTENT_ONLY;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_NONE;
 
-    // message spans for checkpointing
-    common_chat_msg_spans message_spans;
+    // message spans for checkpointing, and the delimiters they were computed from (so a token splice can
+    // recompute them)
+    common_chat_msg_spans      message_spans;
+    common_chat_msg_delimiters message_delimiters;
 
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
@@ -328,7 +330,8 @@ struct server_task {
         session.apply_sampling(params.sampling);
         params.chat_format = session.format();
         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
-        params.message_spans = tokens.find_message_spans(session.message_delimiters());
+        params.message_delimiters = session.message_delimiters();
+        params.message_spans = tokens.find_message_spans(params.message_delimiters);
     }
 
     void add_child(int id_parent, int id_child) {
