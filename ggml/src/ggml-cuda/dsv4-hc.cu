@@ -3,7 +3,17 @@
 #include "common-rdna-host.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "mmb.cuh"
 
+// RNE f32 -> bf16, bit-identical to mmb.cu's mmb_f2bf.
+static __device__ __forceinline__ uint16_t dsv4_f2bf(float f) {
+    uint32_t u = __float_as_uint(f);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+// Explicitly rounded mul/add: the unfused chain runs every MUL and ADD as its own kernel, so each
+// product is rounded before the add and the fused kernels must not contract them into FMAs.
 static __device__ __forceinline__ float dsv4_mul_rn(const float a, const float b) {
 }
 
@@ -130,6 +140,8 @@ static __global__ void dsv4_hc_pre(
         const float * w_scale_in,
         const float * w_base,
         float w_scale_out,
+        float w_bias_out,
+        uint16_t * dst16 = nullptr,
         bool    store_f32 = true) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -147,9 +159,30 @@ static __global__ void dsv4_hc_pre(
     float sum = 0.0f;
     for (int64_t ih = 0; ih < hc; ++ih) {
         const float xv = ggml_cuda_cast<float>(x[i0*sx0 + ih*sx1 + it*sx2]);
+        float xv;
+        if constexpr (xbf16) {
+            // HC16: the xn producer skipped its F32 store; read the bf16 copy instead (exact
+            // expansion of the RNE-rounded value, so only the F32->bf16 rounding is new).
+            const uint16_t h = GGML_CUDA_NT_LOAD((const uint16_t *) x + i0*sx0 + ih*sx1 + it*sx2);
+            xv = __uint_as_float(((uint32_t) h) << 16);
+        } else {
+            xv = ggml_cuda_cast<float>(x[i0*sx0 + ih*sx1 + it*sx2]);
+        }
         float wv;
         if constexpr (gated) {
             wv = 1.0f / (1.0f + expf(-ggml_cuda_cast<float>(weights[i0*sw0 + ih*sw1 + it*sw2])));
+            float wr;
+            if constexpr (wbf16) {
+                // the producer (MMB dense) wrote the gate into its pinned BF16 slot; expand the
+                // bf16 back to f32 exactly (round-to-nearest-even on the way in, so this reproduces
+                // the value the producer rounded to -- a numerics change vs the F32 chain, approved
+                // as a prefill re-baseline).
+                const uint16_t h = GGML_CUDA_NT_LOAD((const uint16_t *) weights + i0*sw0 + ih*sw1 + it*sw2);
+                wr = __uint_as_float(((uint32_t) h) << 16);
+            } else {
+                wr = ggml_cuda_cast<float>(weights[i0*sw0 + ih*sw1 + it*sw2]);
+            }
+            wv = 1.0f / (1.0f + expf(-wr));
         } else if constexpr (affine) {
             const float v = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]) * w_scale_in[0] + w_base[ih];
             wv = w_scale_out / (1.0f + expf(-v)) + w_bias_out;
@@ -160,7 +193,14 @@ static __global__ void dsv4_hc_pre(
     }
 
     dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+    if (store_f32) dsv4_hc_store(dst + i0*sd0 + it*sd1, v);
+    if (dst16 != nullptr) {
+        GGML_CUDA_NT_STORE(dsv4_f2bf(v), dst16 + i0*sd0 + it*sd1);
+    }
 }
+
+// Vectorized float4 fast path for contiguous inner dimension (sx0=sw0=sd0=1, n_embd%4==0, 16-byte aligned).
+// Eliminates 64-bit integer div/mod per element and uses 128-bit coalesced loads/stores; mathematically bit-exact.
 static __global__ void dsv4_hc_pre_f32_vec4(
         bool    store_f32) {
 }
@@ -335,6 +375,17 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
+    const ggml_tensor * w_root = weights->view_src ? weights->view_src : weights;
+    const uint16_t * w16 = (std::is_same_v<T, float> && gated && ggml_cuda_mmb_is_bf16_only(w_root)) ? ggml_cuda_mmb_cache_lookup(w_root) : nullptr;
+
+    // HC16: the normalized stream xn (src[0]) may have been marked BF16-only by the graph optimizer
+    // when every consumer (this op and the two F32 inject GEMMs) reads the bf16 copy.  Then its
+    // producer skipped the F32 store and only the bf16 slot holds data.  NOTE: x is a double view
+    // (mul -> reshape_2d -> reshape_3d) and the mark is on the mul root, so walk the whole view chain.
+    const ggml_tensor * x_root = x;
+    while (x_root->view_src) x_root = x_root->view_src;
+    const uint16_t * x16 = (std::is_same_v<T, float> && ggml_cuda_mmb_is_bf16_only(x_root)) ? ggml_cuda_mmb_cache_lookup(x_root) : nullptr;
+
     const int block_size = 256;
     const int64_t nr = n_embd * n_tokens;
     const dim3 block_dims(block_size, 1, 1);
@@ -344,6 +395,35 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     GGML_ASSERT(!(gated && affine));
 
     auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
+    auto kernel = gated ? (w16 ? (x16 ? dsv4_hc_pre<true, T, true, true, false>  : dsv4_hc_pre<true, T, true, false, false>)
+                               : (x16 ? dsv4_hc_pre<true, T, false, true, false> : dsv4_hc_pre<true, T, false, false, false>))
+                        : (affine ? (x16 ? dsv4_hc_pre<false, T, false, true, true> : dsv4_hc_pre<false, T, false, false, true>)
+                                  : (x16 ? dsv4_hc_pre<false, T, false, true, false> : dsv4_hc_pre<false, T, false, false, false>));
+    const void * xptr = x16 ? (const void *) x16 : (const void *) x->data;
+    const void * wptr = w16 ? (const void *) w16 : (const void *) weights->data;
+    // HC16: if this mixed stream is an MMB GEMM activation, also emit the BF16 copy the GEMM will
+    // read (RNE-rounded exactly as mmb_cvt_f32_bf16), so it skips its own conversion pass.  The F32
+    // output is still written, so every other consumer is unaffected (bit-identical).
+    uint16_t * dst16 = nullptr;
+    bool store_f32 = true;
+    if constexpr (std::is_same_v<T, float>) {
+            const dim3 vgrid((n_embd4 + block_size - 1) / block_size, (unsigned int) n_tokens, 1);
+            const ggml_cuda_kernel_launch_params vlp = ggml_cuda_kernel_launch_params(vgrid, block_dims, 0, ctx.stream());
+            if (gated) {
+                ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<true>, vlp,
+                    (const float *) xptr, (const float *) wptr, (float *) dst->data, n_embd4, (int) hc,
+                    (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
+                    (int64_t) (nbw0 / sizeof(float)), (int64_t) (nbw1 / 16), (int64_t) (nbw2 / 16),
+                    (int64_t) (nbd1 / 16), scale, dst16, store_f32);
+            } else {
+                ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<false>, vlp,
+                    (const float *) xptr, (const float *) wptr, (float *) dst->data, n_embd4, (int) hc,
+                    (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
+                    (int64_t) (nbw0 / sizeof(float)), (int64_t) (nbw1 / sizeof(float)), 0LL,
+                    (int64_t) (nbd1 / 16), scale, dst16, store_f32);
+            }
+            return;
+    }
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
