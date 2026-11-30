@@ -48,7 +48,26 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+// GGML_OP_FLASH_ATTN_EXT src[] allocation policy (re-base 261130, decision D101 option A):
+//   upstream owns src[0..5] - q, k, v, mask, sinks, kv_rows - and upstream may APPEND after them
+//   (the indexed bias is src[6]=table, src[7]=indices);
+//   THE FORK'S EXTENSIONS LIVE AT THE TOP OF THE RANGE, above anything upstream has taken, so an
+//   upstream commit that appends a slot can never land on a fork slot.  That is the point of the
+//   split: the fork's assignment is ours to keep at the top, upstream's numbering stays
+//   byte-identical to upstream's, and a new upstream slot then costs no relocation at all.
+// Keep GGML_MAX_SRC above the highest fork slot (the static_assert below enforces it), and mind the
+// struct-alignment rule: ggml.c asserts sizeof(struct ggml_tensor) % GGML_MEM_ALIGN == 0, and src[] is
+// the last member, so GGML_MAX_SRC must move in PAIRS (10 -> 12, not 10 -> 11: 11 leaves the size at
+// 8 mod 16 and the assert fires).
+#define GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS 8
+#define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO   9
+#define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI  10
+#define GGML_MAX_SRC            12
+
+#ifdef __cplusplus
+static_assert(GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI < GGML_MAX_SRC,
+              "the fork's FLASH_ATTN_EXT slots must stay inside GGML_MAX_SRC");
+#endif
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -417,6 +436,13 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_FLASH_ATTN_QSA,
+        GGML_OP_KV_POOL,
+        GGML_OP_INDEXER_TOPK,
+        GGML_OP_INDEXER_SCORE,
+        GGML_OP_INDEXER_FILL,
+        GGML_OP_HC_MIX,
+        GGML_OP_HC_COMBINE,
 
         GGML_OP_UNARY,
 
@@ -434,6 +460,8 @@ extern "C" {
         GGML_OP_GLU,
 
         GGML_OP_SLEEP,
+        GGML_OP_ALL_GATHER,
+        GGML_OP_TOKEN_SCATTER,
 
         GGML_OP_SIGMOID_BACK,
 
@@ -2494,10 +2522,21 @@ extern "C" {
     //
     // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
     //
-    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
+    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by K state
+    // snapshots, most-recent first (slot 0 = final state, slot s = state s tokens back). K == 1
+    // keeps only the final state; when n_tokens < K only slots 0..n_tokens-1 are written.
+    // when n_tokens > K only slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
     //
-    // replay (optional, set all of pend_k, pend_v, pend_gb and n_rep, or none): first runs the pending tokens of the
-    // previous ubatch, so that a rollback only drops pending tokens instead of restoring a snapshot
+    // op params: [0] = K, [1] = n_pend (replay only, 0 without), [2] = keep (replay only).
+    // The delivery's rollback is the REPLAY form (ggml_gated_delta_net_ext below, campaign TODO #401); the
+    // K-snapshot form is upstream's deprecated one and is kept for upstream's callers and tests.
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
     //   pend_k  : [S_k, H_k, n_pend, n_seqs]
     //   pend_v  : [S_v, H_v, n_pend, n_seqs]
     //   pend_gb : [g0, H_v, 2*n_pend, n_seqs], the gates of the n_pend tokens, then their betas (in element 0)
@@ -2518,19 +2557,6 @@ extern "C" {
             struct ggml_tensor  * n_rep,
             bool                  keep);
 
-    // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
-    // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
-    // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
-    GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_gated_delta_net(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * q,
-            struct ggml_tensor  * k,
-            struct ggml_tensor  * v,
-            struct ggml_tensor  * g,
-            struct ggml_tensor  * beta,
-            struct ggml_tensor  * state,
-            int64_t               K),
-        "use ggml_gated_delta_net_ext instead");
 
     // DSA lightning indexer
     //
@@ -2807,7 +2833,6 @@ extern "C" {
     GGML_API struct ggml_tensor *  ggml_graph_node   (struct ggml_cgraph * cgraph, int i); // if i < 0, returns nodes[n_nodes + i]
     GGML_API struct ggml_tensor ** ggml_graph_nodes  (struct ggml_cgraph * cgraph);
     GGML_API int                   ggml_graph_n_nodes(struct ggml_cgraph * cgraph);
-
     GGML_API void   ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor);
 
     GGML_API size_t ggml_graph_overhead(void);

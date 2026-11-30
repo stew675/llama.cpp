@@ -42,6 +42,9 @@ static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne
     ggml_cuda_pdl_sync();
     cpy_1(cx + x_offset, cdst + dst_offset);
 }
+void ggml_cuda_cpy_2d_rows(char * dst, const char * src, size_t width, size_t height,
+                           size_t spitch, size_t dpitch, cudaStream_t stream) {
+}
 
 template <typename T>
 static __global__ void cpy_scalar_transpose(const char * cx, char * cdst, const int64_t ne,

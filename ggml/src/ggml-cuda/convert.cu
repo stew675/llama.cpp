@@ -10,6 +10,7 @@
 
 #define CUDA_Q8_0_NE_ALIGN 2048
 
+
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ y,
         const int64_t ne00, const int64_t ne01,
@@ -153,6 +154,7 @@ static __global__ void dequantize_block_q4_1(const void * __restrict__ vx, dst_t
 }
 
 //================================== k-quants
+
 
 template<typename dst_t>
 static __global__ void dequantize_block_q2_K(const void * __restrict__ vx, dst_t * __restrict__ yy) {
@@ -310,6 +312,8 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
         const bool need_check = true;
         dequantize_block_q8_0_f16<need_check, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
     }
+}
+
 }
 
 template<typename dst_t>

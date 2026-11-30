@@ -25,6 +25,8 @@ struct llama_file {
     size_t tell() const;
     size_t size() const;
 
+    const std::string & path() const;
+
     int file_id() const; // fileno overload
 
     void seek(size_t offset, int whence) const;
@@ -38,7 +40,6 @@ struct llama_file {
     void write_u32(uint32_t val) const;
 
     size_t read_alignment() const;
-    const char * path() const;
     bool has_direct_io() const;
 private:
     struct impl;
@@ -72,6 +73,14 @@ struct llama_mlock {
 
     void init(void * ptr);
     void grow_to(size_t target_size);
+
+    // Lock [offset, offset+len) of the range `init` was given, independently of the contiguous grow_to()
+    // sweep.  grow_to() locks everything from the start of the mapping up to its target, which is the right
+    // shape for a load that pins a whole file and the wrong one where a range in between must stay
+    // UNLOCKED -- the `-lme` host-expert holes, which are pageable by contract and are the reason the tier
+    // fits at all (TODO #333).  Granularity-aligned outwards, like grow_to(); the two modes are not mixed
+    // on one object.  `size()` is the pinned byte count in both modes.
+    static size_t granularity();
 
     static const bool SUPPORTED;
 

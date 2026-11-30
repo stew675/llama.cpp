@@ -4,6 +4,7 @@
 
 #include "common-context.cuh"
 
+
 #include <algorithm>
 #include <unordered_map>
 #include <utility>
@@ -62,6 +63,7 @@ struct ggml_cuda_graph {
         void *   extra_data;
     };
     std::vector<node_properties> node_props;
+    };
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);

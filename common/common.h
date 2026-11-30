@@ -389,6 +389,9 @@ struct common_params_speculative_ngram_mod {
     int32_t n_min = 48;
 };
 
+struct common_params_speculative_ngram_v2 {
+};
+
 struct common_params_speculative_ngram_map {
     uint16_t size_n   = 12; // ngram size for lookup
     uint16_t size_m   = 48; // mgram size for speculative tokens
@@ -642,6 +645,7 @@ struct common_params {
         bool cpu_share     = false;
     } moe_cache_fit_keep;
 
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)
@@ -690,6 +694,7 @@ struct common_params {
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
+
 
     // llama-connect params
     bool        server_connect      = false;
@@ -975,6 +980,7 @@ std::string common_get_env(const std::string & name);
 void        common_set_env(const std::string & name, const std::string & value);
 
 //
+//
 // Filesystem utils
 //
 
@@ -1066,6 +1072,7 @@ struct common_init_result {
 
     llama_model * model();
     llama_context * context();
+
 
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();
@@ -1271,6 +1278,7 @@ std::vector<llama_token> common_tokenize(
            const std::string & text,
                         bool   add_special,
                         bool   parse_special = false);
+
 
 // tokenizes a token into a piece, optionally renders special/control tokens
 // should work similar to Python's `tokenizer.id_to_piece`

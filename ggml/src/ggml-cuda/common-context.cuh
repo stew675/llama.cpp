@@ -158,6 +158,14 @@ struct ggml_tensor_extra_gpu {
 // defined in graph.cuh
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
+void * ggml_cuda_slab_arena_alloc_transient(int device, size_t size);
+// wip/flash-next-prefill: reset the transport region's bump cursor; call ONLY when no stage slot is live.  A slot
+// block sits inside the work band, which `arena_free` cannot reclaim, so this is what makes the region reusable
+// across the many prefills one server process issues.
+bool ggml_cuda_fusion_disabled();
+
+// The per-graph READER COUNTS (TODO #379, defined in ggml-cuda-try-fuse.cuh): one pass over a graph that fills
+// every tensor's reader count, so a fusion matcher's whole-graph count is a lookup.
 
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
@@ -195,6 +203,7 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
 
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
@@ -236,8 +245,12 @@ struct ggml_backend_cuda_context {
 
     explicit ggml_backend_cuda_context(int device);
 
+        size_t size   = 0;
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
+        if (cudaMalloc(&p, size) != cudaSuccess) {
+            return nullptr;
+        }
 
     ~ggml_backend_cuda_context();
 

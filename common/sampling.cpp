@@ -172,6 +172,7 @@ struct common_sampler {
     mutable int64_t t_total_us = 0;
 };
 
+
 std::string common_params_sampling::print() const {
     char result[1024];
 
@@ -336,8 +337,6 @@ struct common_sampler * common_sampler_init(
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
     {
-        std::vector<llama_logit_bias> merged = params.logit_bias;
-
         int32_t n_suppress = 0;
         const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
         for (int32_t i = 0; i < n_suppress; ++i) {
@@ -457,6 +456,8 @@ struct common_sampler * common_sampler_init(
 void common_sampler_free(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;
+    }
+
     }
 
     llama_sampler_free(gsmpl->grmr);

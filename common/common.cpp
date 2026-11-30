@@ -974,6 +974,16 @@ void common_set_env(const std::string & name, const std::string & value) {
 #endif
 }
 
+            if (line.size() > indent.size()) {
+        }
+    while (pos <= tags_csv.size()) {
+        if (!tag.empty()) {
+            for (const auto & f : common_optional_features()) {
+                if (tag == f.tag) {
+                }
+            }
+            if (hit == nullptr) {
+        if (comma == std::string::npos) {
 #if !defined(_WIN32)
 static std::filesystem::path get_home_directory() {
     std::filesystem::path home = common_get_env("HOME");
@@ -1273,6 +1283,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
     return info;
 }
+static common_draft_reserve common_draft_reserve_derive(const common_params & params) {
+            params.speculative.draft.kv_window);
+    if (r.ok) {
 
 void common_moe_cache_fit(common_params & params) {
     if (!params.moe_cache_fit) {
@@ -1751,178 +1764,16 @@ void common_moe_cache_fit(common_params & params) {
     }
 }
 
-void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
-    if (!params.fit_params) {
-        return;
-    }
-
-    COM_TRC("%s", "fitting params to device memory ...\n");
-    COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
-
-    // the draft context is created from the same base params and follows the main context, fit both together
     const bool has_draft = params.speculative.has_dft();
     const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
-
-    common_params params_dft = common_base_params_to_speculative(params);
-
-    auto mparams_dft = common_model_params_to_llama(params_dft);
-    auto cparams_dft = common_context_params_to_llama(params_dft);
-    if (spec_mtp) {
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-    }
-    cparams_dft.n_rs_seq = 0;
-
-    const common_fit_extra_model extra = {
-        /*.paths_model    =*/ params_dft.model.get_paths(),
-        /*.mparams        =*/ &mparams_dft,
-        /*.cparams        =*/ &cparams_dft,
-        /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
-        /*.shares_compute =*/ params.speculative.draft.ctx_paired,
-    };
-
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
-        params.tensor_split,
-        params.tensor_buft_overrides.data(),
-        params.fit_params_target.data(),
-        params.fit_params_min_ctx,
-        has_draft || spec_mtp ? &extra : nullptr,
-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
-}
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
-    pimpl(new impl{}) {
-    common_moe_cache_fit(params);
-
-    auto mparams = common_model_params_to_llama(params);
-    auto cparams = common_context_params_to_llama(params);
-
-    common_fit_apply(params, mparams, cparams);
-
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
-    if (model == NULL) {
-        return;
-    }
-
-    pimpl->model.reset(model);
-
-    if (model_only) {
-        return;
-    }
-
-    const llama_vocab * vocab = llama_model_get_vocab(model);
-
-    // these decision models return a score for each token via the embeddings output
-    // TODO: maybe improve this in the future
-    const auto decision_type = common_get_decision_type(model);
-    // minicpm-ocr-jev reads its class scores from the pooled output, the pooling type is the one of the GGUF
-    if (decision_type == COMMON_DECISION_TYPE_LAYA || decision_type == COMMON_DECISION_TYPE_KEV || decision_type == COMMON_DECISION_TYPE_CLEF ||
-        decision_type == COMMON_DECISION_TYPE_CLEF_OMNI ||
-        decision_type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || decision_type == COMMON_DECISION_TYPE_VLLM_DECISION2 ||
-        decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
-        const auto pooling_type = decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV ? LLAMA_POOLING_TYPE_UNSPECIFIED : LLAMA_POOLING_TYPE_NONE;
-
-        params.embedding    = true;
-        params.pooling_type = pooling_type;
-
-        cparams.embeddings            = true;
-        cparams.pooling_type          = pooling_type;
-        cparams.n_outputs_max         = cparams.n_batch;
-        cparams.n_outputs_max_per_seq = 1;
-
-        LOG_INF("%s", "decision model reads the embeddings output, enabling embedding mode\n");
-    }
-
-    // 0 is n_batch
-    if ((decision_type == COMMON_DECISION_TYPE_LFM3_D1 || decision_type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) && cparams.n_outputs_max != 0) {
-        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_MAX_OUTPUTS);
-    }
-
-    if (llama_model_classifier_free_guidance(model)) {
-        params.kv_unified   = true;
-        cparams.kv_unified  = true;
-        cparams.n_seq_max  *= 2;
-    }
-
-    // embeddings need the whole batch in one ubatch, so n_batch must not be larger than n_ubatch
-    // (server.cpp does this check for --embedding, but before the model is loaded)
-    if (cparams.embeddings && cparams.n_batch > cparams.n_ubatch) {
-        LOG_WRN("embeddings enabled: setting n_batch = n_ubatch = %u\n", cparams.n_ubatch);
-        cparams.n_batch = cparams.n_ubatch;
-        params.n_batch  = params.n_ubatch;
-    }
-
-    // load and optionally apply lora adapters
-    for (auto & la : params.lora_adapters) {
-        llama_adapter_lora_ptr lora;
-        lora.reset(llama_adapter_lora_init(model, la.path.c_str()));
-        if (lora == nullptr) {
-            COM_ERR("failed to load lora adapter '%s'\n", la.path.c_str());
-            return;
-        }
-
-        char buf[1024];
-        la.ptr = lora.get();
-        llama_adapter_meta_val_str(la.ptr, "adapter.lora.task_name", buf, sizeof(buf));
-        la.task_name = buf;
-        llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf));
-        la.prompt_prefix = buf;
-        pimpl->lora.emplace_back(std::move(lora)); // copy to list of loaded adapters
-    }
-
-    // updates params.sampling
-    // TODO: fix naming
-    common_init_sampler_from_model(model, params.sampling);
-
-    if (params.sampling.ignore_eos && llama_vocab_eos(vocab) == LLAMA_TOKEN_NULL) {
-        COM_WRN("%s", "vocab does not have an EOS token, ignoring --ignore-eos\n");
-        params.sampling.ignore_eos = false;
-    }
-
-    // initialize once
-    for (llama_token i = 0; i < llama_vocab_n_tokens(vocab); i++) {
-        if (llama_vocab_is_eog(vocab, i)) {
-            COM_TRC("added %s logit bias = %f\n", common_token_to_piece(vocab, i).c_str(), -INFINITY);
-            params.sampling.logit_bias_eog.push_back({i, -INFINITY});
-        }
-    }
-
-    if (params.sampling.ignore_eos) {
-        // add EOG biases to the active set of logit biases
-        params.sampling.logit_bias.insert(
-                params.sampling.logit_bias.end(),
-                params.sampling.logit_bias_eog.begin(), params.sampling.logit_bias_eog.end());
-    }
-
-    // init the backend samplers as part of the context creation
-    pimpl->samplers.resize(cparams.n_seq_max);
-    pimpl->samplers_seq_config.resize(cparams.n_seq_max);
-
-    for (int i = 0; i < (int) cparams.n_seq_max; ++i) {
-        pimpl->samplers[i].reset(common_sampler_init(model, params.sampling));
-        pimpl->samplers_seq_config[i] = { i, common_sampler_get(pimpl->samplers[i].get()) };
-    }
-
-    if (params.sampling.backend_sampling) {
-        cparams.samplers   = pimpl->samplers_seq_config.data();
-        cparams.n_samplers = pimpl->samplers_seq_config.size();
-    }
-
-    llama_context * lctx = llama_init_from_model(model, cparams);
-    if (lctx == NULL) {
-        COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
-        return;
-    }
-
-    pimpl->context.reset(lctx);
-
-    set_process_priority(params.cpuparams.priority);
-
-    pimpl->threadpools.init(lctx, params);
-}
 
 llama_model * common_init_result::model() {
     return pimpl->model.get();
+}
+llama_model * common_init_result::take_draft_model() {
 }
 
 llama_context * common_init_result::context() {
@@ -2073,7 +1924,6 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     }
 
     return res;
-}
 
 common_init_result::~common_init_result() = default;
 
@@ -2210,6 +2060,7 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
+
 
     if (!params.devices.empty()) {
         mparams.devices = params.devices.data();
@@ -2410,6 +2261,8 @@ std::vector<llama_token> common_tokenize(
         result.resize(n_tokens);
     }
     return result;
+std::vector<llama_token> common_tokenize(
+     const std::vector<std::pair<size_t, size_t>> & text_only) {
 }
 
 std::string common_token_to_piece(const struct llama_context * ctx, llama_token token, bool special) {

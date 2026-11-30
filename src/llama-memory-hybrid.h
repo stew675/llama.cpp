@@ -75,6 +75,7 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+
     uint32_t n_layers_in_file() const override;
 
     // state write/load

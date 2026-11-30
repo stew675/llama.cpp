@@ -4,6 +4,7 @@
 #include "common-math.cuh"
 #include "quantize-unpack.cuh"
 
+
 #include <cstdint>
 
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
@@ -142,6 +143,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_imp
 }
 
 #define VDR_Q8_0_Q8_1_MMVQ 2
+
 
 template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_q8_1_impl(
     const int * v, const int * u, const T & d8_0, const T & d8_1) {
@@ -377,6 +379,14 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
 
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
+
+    }
+
+    const float2 dm5f = __half22float2(dm5);
+
+    return dm5f.x*sumf_d - dm5f.y*sumf_m;
+}
+
 
     }
 
@@ -871,6 +881,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     }
 
     return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
+}
 }
 
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(

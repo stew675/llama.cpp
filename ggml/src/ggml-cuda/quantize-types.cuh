@@ -217,6 +217,7 @@ enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_DS4,
 };
 
+
 static constexpr int QK8_1_MMQ  = 4*QK8_1;
 static constexpr int QK_FP4_MMQ = 2*QK8_1_MMQ;
 

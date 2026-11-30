@@ -435,6 +435,11 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
         default:
             GGML_ASSERT(false && "fatal error");
     }
+static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
+}
+static void topk_moe_census(const int device, const bool folded, const int n_experts, const int n_rows,
+                            const ggml_type type, const bool padded) {
+    }
 }
 
 void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
@@ -464,6 +469,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     const int n_expert_used = weights->ne[1];
 
     const bool with_norm = denom != nullptr;
+    float clamp_val = -INFINITY;
 
     // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
     float clamp_val = -INFINITY;

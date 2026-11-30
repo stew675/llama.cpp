@@ -17,6 +17,8 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
 #endif
 }
 
+    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
+    }
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
     typename T_y = float, typename T_dst = float>
 static __global__ void mul_mat_vec_f(
@@ -89,11 +91,9 @@ static __global__ void mul_mat_vec_f(
     if constexpr (has_fusion) {
         use_gate = fusion.gate != nullptr;
         use_bias = fusion.x_bias != nullptr;
-        if constexpr (!std::is_same_v<T_dst, float> && !is_multi_token_id) {
             // a BF16 result can have a BF16 bias (e.g. the residual), MUL_MAT_ID gets an F32 one
             use_bias_bf16 = use_bias && fusion.x_bias_type == GGML_TYPE_BF16;
             use_bias      = use_bias && !use_bias_bf16;
-        }
         use_gate_bias = fusion.gate_bias != nullptr;
         if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
             use_scale = fusion.x_scale != nullptr;
@@ -411,7 +411,6 @@ static __global__ void mul_mat_vec_f(
     if (tid >= ncols_dst) {
         return;
     }
-
     float value = sumf[tid];
 
     if constexpr (has_fusion) {
@@ -1156,4 +1155,6 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
         default:
             return false;
     }
+}
+int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 }

@@ -400,6 +400,7 @@ struct server_chat_params {
     bool prompt_hints = true;
 };
 
+
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
 

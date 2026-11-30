@@ -201,6 +201,7 @@ public:
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
 
+
             assert(shift[idx] == 0);
         }
 
@@ -229,6 +230,7 @@ public:
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
+
 
             if (pos[idx] != -1) {
                 seq_pos_add(i + j);
@@ -260,6 +262,7 @@ public:
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
+
 
             if (pos[idx] != -1) {
                 seq_pos_add(idx);
@@ -382,6 +385,8 @@ public:
         assert(seq_id >= 0);
 
         return seq[i].test(seq_id);
+    }
+
     }
 
     // the (pos, cell) pairs of sequence seq_id, ordered by position

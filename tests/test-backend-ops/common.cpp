@@ -97,7 +97,13 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
         static const size_t n_threads = std::max<size_t>(1, std::min<size_t>(nels/1024, std::min<size_t>(4, N_THREADS/2)));
 
         auto init_thread = [&](size_t start, size_t end) {
-            thread_local std::default_random_engine gen(std::random_device{}());
+            // LLAMA_TEST_SEED=<n> makes the test data deterministic so two kernel arms (or two
+            // builds) can be compared element by element; unset, every run draws fresh data.
+            static const unsigned test_seed = []() {
+                const char * e = getenv("LLAMA_TEST_SEED");
+                return e != nullptr ? unsigned(strtoul(e, nullptr, 10)) : 0u;
+            }();
+            thread_local std::default_random_engine gen(test_seed != 0 ? test_seed : std::random_device{}());
             std::uniform_real_distribution<float> distribution(min, max);
             for (size_t i = start; i < end; i++) {
                 data[i] = distribution(gen);
@@ -1054,6 +1060,7 @@ test_group test_op_group(ggml_op op) {
             return TEST_GROUP_CONV;
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
+        case GGML_OP_FLASH_ATTN_QSA:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_SOFT_MAX_BACK:
         case GGML_OP_ROPE:
@@ -1338,14 +1345,71 @@ test_status_t test_case::eval(ggml_backend_t backend1,
             }
         }
 
+        if (getenv("GDN_DBG_SAVE") != nullptr && (int64_t) f1.size() > 100000) {
+            FILE * ff = fopen("/tmp/gdn_dev.bin", "wb");
+            if (ff) { fwrite(f1.data(), sizeof(float), f1.size(), ff); fclose(ff); }
+        }
         double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+        // LLAMA_TEST_OP_NMSE=1 prints the error magnitude of every case, not just the failures:
+        // a kernel-family switch has to be judged by how far each arm is from the CPU reference,
+        // which the pass/fail verdict at a fixed threshold cannot express.
+        if (getenv("LLAMA_TEST_OP_NMSE") != nullptr) {
+            printf("[NMSE] %-22s %s err=%.9g max=%.9g\n", ggml_op_desc(t1), ud->tc->vars().c_str(),
+                   err, ud->tc->max_err(ud->backend1));
+        }
         if (err > ud->tc->max_err(ud->backend1)) {
             printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
-            //for (int i = 0; i < (int) f1.size(); i++) {
-            //    printf("%5d %9.6f %9.6f, diff = %9.6f\n", i, f1[i], f2[i], f1[i] - f2[i]);
-            //}
-            //printf("\n");
-            //exit(1);
+            // GDN bf16 debug: dump the first mismatches with indices + a diff histogram
+            if (getenv("GDN_DBG_DUMP") != nullptr) {
+                // find the 16 largest |diff| elements and print them with indices
+                struct dg { int idx; float d; } top[16];
+                for (int i = 0; i < 16; ++i) top[i].d = -1.0f;
+                for (int i = 0; i < (int) f1.size(); ++i) {
+                    const float d = fabsf(f1[i] - f2[i]);
+                    for (int j = 0; j < 16; ++j) {
+                        if (d > top[j].d) {
+                            for (int k = 15; k > j; --k) top[k] = top[k-1];
+                            top[j] = {i, d};
+                            break;
+                        }
+                    }
+                }
+                printf("\n  largest diffs (attn size %d):", (int) f1.size() / 2);
+                for (int j = 0; j < 16; ++j)
+                    printf("\n  [%d] dev=%.6f cpu=%.6f", top[j].idx, f1[top[j].idx], f2[top[j].idx]);
+                if (getenv("GDN_DBG_DUMP") != nullptr) {
+                    // top attn diffs (first half of the tensor)
+                    const int64_t nattn2 = (int64_t) f1.size() / 2;
+                    struct dg2 { int64_t idx; float d; } top2[8];
+                    for (int i = 0; i < 8; ++i) top2[i].d = -1.0f;
+                    for (int64_t i = 0; i < nattn2; ++i) {
+                        const float d = fabsf(f1[i] - f2[i]);
+                        for (int j = 0; j < 8; ++j)
+                            if (d > top2[j].d) {
+                                for (int k = 7; k > j; --k) top2[k] = top2[k-1];
+                                top2[j] = {i, d};
+                                break;
+                            }
+                    }
+                    printf("\n  top attn diffs:");
+                    for (int j = 0; j < 8; ++j)
+                        printf("\n  [%lld] dev=%.6f cpu=%.6f", (long long) top2[j].idx, f1[top2[j].idx], f2[top2[j].idx]);
+                }
+                // attn vs state stats: max |dev|, max |cpu| per part
+                const int64_t nattn = (int64_t) f1.size() / 2;
+                float ma_dev_a = 0, ma_cpu_a = 0, ma_dev_s = 0, ma_cpu_s = 0;
+                for (int64_t i = 0; i < nattn; ++i) {
+                    ma_dev_a = fmaxf(ma_dev_a, fabsf(f1[i]));
+                    ma_cpu_a = fmaxf(ma_cpu_a, fabsf(f2[i]));
+                }
+                for (int64_t i = nattn; i < (int64_t) f1.size(); ++i) {
+                    ma_dev_s = fmaxf(ma_dev_s, fabsf(f1[i]));
+                    ma_cpu_s = fmaxf(ma_cpu_s, fabsf(f2[i]));
+                }
+                printf("\n  attn: max|dev|=%.4f max|cpu|=%.4f | state: max|dev|=%.4f max|cpu|=%.4f\n",
+                       ma_dev_a, ma_cpu_a, ma_dev_s, ma_cpu_s);
+                printf("\n");
+            }
             ud->ok = false;
         }
         return true;
