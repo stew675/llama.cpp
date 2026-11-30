@@ -107,6 +107,7 @@ struct llama_memory_context_i {
     // spilled leading cells be prefetched into a device staging ring (`--kv-window`)?  The graph asks this once
     // per attention layer, so the declare hook below is unreachable on a cache that has no spill: false on every
     // default run, and false for the recurrent caches (their "KV" is a state, not a cell grid).
+    virtual bool kv_stage_active() const { return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
@@ -162,6 +163,11 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // wip/kv-residency (TODO #118) B-A: the ATTENDANCE POOL's footprint -- the compact device pool that is
+    // VRAM and the pinned host mirror that holds the whole context.  Both 0 when the pool is off.  It is not
+    // derivable from `memory_breakdown()`: the mirror and the pool live behind different buffer types AND
+    // the mirror's bytes are reported against the host bucket (memory_breakdown() charges them there so
+    // `--fit` sizes a context around the pool), so `--fit` could not tell a pooled cache from a plain one.
     virtual void kv_pool_bytes(size_t & vram, size_t & ram) const {
         vram = 0;
         ram  = 0;

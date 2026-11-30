@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <vector>
 
 // One mapping.  Mixed backing (A2) needs mappings of *different* sizes inside one reservation -- a 2 MiB
@@ -195,6 +197,83 @@ static bool vmm_canary_on() {
     return on;
 }
 
+// The SLIDE RESERVE: one map unit of VRAM per device, taken when a windowed region commits its window
+// (`ggml_cuda_vmm_region_prepare_window`) and spent only when the card is otherwise full.  A slide needs one
+// spare unit at the moment it runs: the flip frees the trailing unit, the hold (below) takes it, and the new
+// unit above the window needs a second one.  At the VRAM limit -- the ggml pools and the optional staging
+// buffers take every free byte between batches -- that second unit is not there, the map is refused and the
+// batch aborts (grow_regions).  `vmm_map` frees the reserve only after its own first attempt failed and
+// takes it back after the hold is released, so the window's footprint is unchanged.
+static std::mutex g_vmm_reserve_mtx;
+static void *     g_vmm_reserve[GGML_CUDA_MAX_DEVICES]       = {};
+static size_t     g_vmm_reserve_bytes[GGML_CUDA_MAX_DEVICES] = {};
+static int        g_vmm_window_refs[GGML_CUDA_MAX_DEVICES]   = {};
+static std::vector<ggml_cuda_vmm_region *> g_vmm_window_regions;
+
+// Release the reserve of `device` if it covers `bytes`; true = released (the caller retries its allocation).
+static bool vmm_reserve_release(int device, size_t bytes) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    vmm_bind_device(device);
+    std::lock_guard<std::mutex> lock(g_vmm_reserve_mtx);
+    if (g_vmm_reserve[device] == nullptr || g_vmm_reserve_bytes[device] < bytes) {
+        return false;
+    }
+    (void) cudaFree(g_vmm_reserve[device]);
+    (void) cudaGetLastError();
+    g_vmm_reserve[device] = nullptr;
+    return true;
+}
+
+// (Re)take the reserve of `device` at its recorded size; false = the card had no room (logged once).
+static bool vmm_reserve_take(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    vmm_bind_device(device);
+    std::lock_guard<std::mutex> lock(g_vmm_reserve_mtx);
+    if (g_vmm_reserve_bytes[device] == 0) {
+        return false;
+    }
+    if (g_vmm_reserve[device] != nullptr) {
+        return true;
+    }
+    void * p = nullptr;
+    if (cudaMalloc(&p, g_vmm_reserve_bytes[device]) != cudaSuccess) {
+        (void) cudaGetLastError();
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            GGML_LOG_WARN("%s: device %d: the windowed KV's %.2f MiB slide reserve could not be (re)taken; a "
+                          "slide at the VRAM limit may be refused\n", __func__, device,
+                          g_vmm_reserve_bytes[device] / 1048576.0);
+        }
+        return false;
+    }
+    g_vmm_reserve[device] = p;
+    return true;
+}
+
+// Spends the reserve on demand and gives it back on scope exit.  Declared BEFORE the quarantine hold in
+// `vmm_map`, so it is destroyed AFTER it: the unit the hold kept is free again when the reserve is retaken.
+struct vmm_reserve_spend {
+    int  device = -1;
+    bool spent  = false;
+    bool spend(int dev, size_t bytes) {
+        if (spent || !vmm_reserve_release(dev, bytes)) {
+            return false;
+        }
+        device = dev;
+        spent  = true;
+        return true;
+    }
+    ~vmm_reserve_spend() {
+        if (spent) {
+            (void) vmm_reserve_take(device);
+        }
+    }
+};
+
 bool vmm_quarantine_enabled() {
     static const bool on = [] {
         const char * e = getenv("LLAMA_KV_REGION_QUARANTINE");
@@ -212,8 +291,12 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host 
     // Take the physical an imminent `cuMemUnmap` released out of the pool before creating this mapping: see
     // the hazard note above.  Held across `cuMemCreate`/`cuMemMap`/`cuMemSetAccess` and released on return.
     const bool quarantine = vmm_quarantine_enabled();
+    vmm_reserve_spend   reserve;   // destroyed after `hold`: see vmm_reserve_spend
     vmm_quarantine_hold hold;
-    if (quarantine && !hold.acquire(bytes)) {
+    // The hold is always tried FIRST, so a just-released physical that is free still goes into it; only when
+    // the card has no unit left (the released physical is not free as a whole, or there was no release) is
+    // the slide reserve spent on the hold.
+    if (quarantine && !hold.acquire(bytes) && !(reserve.spend(r->device, bytes) && hold.acquire(bytes))) {
         GGML_LOG_ERROR("%s: device %d: could not reserve a %.2f MiB hold for the map at %.2f MiB.  The hold is "
                        "what keeps a VMM host-location mapping in this reservation from being zeroed by the "
                        "driver (LLAMA_KV_REGION_QUARANTINE); mapping without it is a silent wrong answer, so the "
@@ -232,7 +315,12 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host 
     CUmemGenericAllocationHandle handle = 0;
     if (cuMemCreate(&handle, bytes, &prop, 0) != cudaSuccess) {
         (void) cudaGetLastError();
-        return false;
+        // a device-located create at the VRAM limit: spend the slide reserve (if the hold did not already) and
+        // retry once.  The hold still keeps whatever an unmap released, so the quarantine is unchanged.
+        if (host || !reserve.spend(r->device, bytes) || cuMemCreate(&handle, bytes, &prop, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
     }
     const CUdeviceptr addr = (CUdeviceptr) ((uintptr_t) r->base + addr_off);
     if (cuMemMap(addr, bytes, 0, handle, 0) != cudaSuccess) {
@@ -490,6 +578,52 @@ static bool vmm_ensure_dev_stage(ggml_cuda_vmm_region * r, size_t bytes) {
         r->dev_stage_bytes = bytes;
     }
     return true;
+}
+
+// Allocate what a slide of this region will need up front, while the card still has room: both staging
+// scratches at `stage_bytes` (one mapping is at most one unit) and the device's slide reserve of one unit.
+// Called when a windowed region commits its window; idempotent.  false = something could not be taken (the
+// window still works while the card has free memory).
+bool ggml_cuda_vmm_region_prepare_window(ggml_cuda_vmm_region * r, size_t stage_bytes) {
+    if (r == nullptr || stage_bytes == 0) {
+        return false;
+    }
+    vmm_bind_device(r->device);
+    bool ok = vmm_ensure_stage(r, stage_bytes) && vmm_ensure_dev_stage(r, stage_bytes);
+    if (r->device >= 0 && r->device < GGML_CUDA_MAX_DEVICES) {
+        {
+            std::lock_guard<std::mutex> lock(g_vmm_reserve_mtx);
+            if (std::find(g_vmm_window_regions.begin(), g_vmm_window_regions.end(), r) == g_vmm_window_regions.end()) {
+                g_vmm_window_regions.push_back(r);
+                g_vmm_window_refs[r->device]++;
+                if (g_vmm_reserve_bytes[r->device] < r->unit) {
+                    if (g_vmm_reserve[r->device] != nullptr) {
+                        (void) cudaFree(g_vmm_reserve[r->device]);
+                        (void) cudaGetLastError();
+                        g_vmm_reserve[r->device] = nullptr;
+                    }
+                    g_vmm_reserve_bytes[r->device] = r->unit;
+                }
+            }
+        }
+        ok = vmm_reserve_take(r->device) && ok;
+    }
+    return ok;
+}
+
+// Retake the device's slide reserve if an earlier retake failed (cheap when it is held).
+void ggml_cuda_vmm_region_reserve_retake(ggml_cuda_vmm_region * r) {
+    if (r == nullptr || r->device < 0 || r->device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_vmm_reserve_mtx);
+        if (g_vmm_reserve_bytes[r->device] == 0 || g_vmm_reserve[r->device] != nullptr) {
+            return;
+        }
+    }
+    vmm_bind_device(r->device);
+    (void) vmm_reserve_take(r->device);
 }
 
 // Stage a mapping's bytes to the pinned scratch, unmap it and drop its table entry (updating the counters).
@@ -923,6 +1057,23 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
         return;
     }
     vmm_bind_device(r->device);   // `cuMemUnmap`/`cuMemAddressFree` are driver calls (issue #275)
+    {
+        std::lock_guard<std::mutex> lock(g_vmm_reserve_mtx);
+        auto it = std::find(g_vmm_window_regions.begin(), g_vmm_window_regions.end(), r);
+        if (it != g_vmm_window_regions.end()) {
+            g_vmm_window_regions.erase(it);
+            if (r->device >= 0 && r->device < GGML_CUDA_MAX_DEVICES && g_vmm_window_refs[r->device] > 0) {
+                if (--g_vmm_window_refs[r->device] == 0) {
+                    if (g_vmm_reserve[r->device] != nullptr) {
+                        (void) cudaFree(g_vmm_reserve[r->device]);
+                        (void) cudaGetLastError();
+                        g_vmm_reserve[r->device] = nullptr;
+                    }
+                    g_vmm_reserve_bytes[r->device] = 0;
+                }
+            }
+        }
+    }
     if (const char * dump = getenv("LLAMA_KV_REGION_DUMP")) {
         if (dump[0] != '\0') {
             fprintf(stderr, "KVREGION_FREE dev=%d maps=%zu mapped=%.2f host=%.2f dump=%s\n", r->device,

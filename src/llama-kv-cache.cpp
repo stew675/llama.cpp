@@ -423,6 +423,7 @@ llama_kv_cache::llama_kv_cache(
 
     // patch-restructure T5: the pool's table/counter initialisation and its census live in
     // llama-kv-region.cpp
+    kv_pool_init_tables(no_alloc, __func__);
 
     {
         const size_t memory_size_k = size_k_bytes();
@@ -589,6 +590,7 @@ void llama_kv_cache::clear(bool data) {
         }
         // wip/kv-residency (TODO #118) B-A: the buffer clear zeroes the page table, and 0 is a VALID slot --
         // so a pooled cache has to put its "not resident" marker back (-1).
+        kv_pool_invalidate();
     }
 }
 
@@ -644,7 +646,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
 
-        const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
+        // patch-restructure T5: the parked-aware scan lives in llama-kv-region.cpp
         const uint32_t new_head = seq_rm_scan(cells, seq_id, p0, p1);
 
         // If we freed up a slot, set head to it so searching can start there.
@@ -663,8 +665,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
             uint32_t new_head = cells.size();
 
-            for (uint32_t i = 0; i < cells.size(); ++i) {
             const uint32_t i_end = cells.used_max_p1();
+            for (uint32_t i = cells.used_min(); i < i_end; ++i) {
                 if (!cells.pos_in(i, p0, p1)) {
                     continue;
                 }
@@ -681,6 +683,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 head = new_head;
             }
         }
+
         park_refresh_if_any();
     }
 
@@ -1850,6 +1853,11 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
 void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
     // wip/kv-residency (TODO #118) B-A: a shift rewrites cells in place WITHOUT going through the writers
     // (`set_rows`), so every residency claim is dropped: the pool pages would otherwise hold unshifted bytes.
+    const_cast<llama_kv_cache *>(this)->kv_pool_invalidate();
+    // ... and the overlapped stage's spill mirror holds the pre-shift bytes too (issue #635).
+    for (const auto & [_, buf] : ctxs_bufs) {
+        llama_kv_stage_dirty_buffer(buf.get());
+    }
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
     int32_t * data = (int32_t *) dst->data;
@@ -3028,6 +3036,21 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
     auto & cells = v_cells[strm];
 
+    // A windowed KV decides each write's backing from the CURRENT spill boundary, which only a batch's
+    // `apply()` advances.  A restore of a long sequence (prompt cache, slot load) would otherwise write every
+    // restored cell past the window into new VRAM: refused at the VRAM limit, and a larger resident footprint
+    // than the window allows when it is not.  `state_read_meta()` has placed the cells, so slide the window
+    // to the extent they now occupy first, exactly as the next batch's `apply()` would.
+    if (kv_region && cell_count > 0) {
+        uint32_t used = 0;
+        for (const auto & vc : v_cells) {
+            used = std::max(used, parked.empty() ? vc.used_max_p1() : vc.used_max_p1_below(park_bound()));
+        }
+        if (used > 0) {
+            grow_regions(std::min<uint32_t>(GGML_PAD(used, 256), cells.size()), used);
+        }
+    }
+
     // batch the scatter reads per contiguous run of destination indices
     // from inclusive, to exclusive - same convention as cell_ranges_t
     // contiguous cells yield a single run covering the whole block
@@ -3191,6 +3214,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             }
         }
     }
+
+    // wip/kv-residency (TODO #118) B-A: a restore writes cells directly, so no residency claim survives it
+    kv_pool_invalidate();
 
     return true;
 }
@@ -3372,8 +3398,18 @@ bool llama_kv_cache_context::apply() {
     // wip/kv-residency (TODO #117): this is the last point before the graph is built, and `n_kv` is the PADDED
     // extent its views use -- so it is also exactly the extent the region must have mapped.  Growing to the
     // used cells instead would leave a kernel reading unmapped VA (a GPU fault, not an error).  The used
-    // extent goes along as the windowed KV's spill boundary (issue #314 F7).
-    kv->grow_regions(n_kv, kv->get_n_kv_used(sinfos[i_cur]));
+    // extent goes along as the windowed KV's spill boundary (issue #314 F7).  The batch's lowest written
+    // cell goes along too, so the overlapped stage can invalidate its spill mirror when this batch rewrites
+    // a spilled cell (issue #635).
+    uint32_t first_written = UINT32_MAX;
+    for (uint32_t s = 0; s < sinfos[i_cur].n_stream(); ++s) {
+        for (const uint32_t idx : sinfos[i_cur].idxs[s]) {
+            if (idx < first_written) {
+                first_written = idx;
+            }
+        }
+    }
+    kv->grow_regions(n_kv, kv->get_n_kv_used(sinfos[i_cur]), first_written);
 
     return true;
 }
