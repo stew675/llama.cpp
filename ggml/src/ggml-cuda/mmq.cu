@@ -1,5 +1,7 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "mmq-moe-kq-f16.cuh"
+#include "mmb.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
@@ -432,8 +434,13 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         // ONE compaction for both arms: the ids mapping is tile-width independent (only the seams are not),
         // so the second arm's layout is re-emitted from the bounds this call writes instead of walking `ids`
         // again -- the duplicate launch measured +94 launches and ~2.7 % of 30B-A3B prefill (TODO #301).
+        // No dst: this is the delivery's two-dst pair fusion, so the helper's skipped-slot (id -1) zeroing
+        // would cover only one of the two outputs.  No graph in this tree emits an id of -1 (upstream's
+        // sentinel reaches the backend from test-backend-ops and from models this delivery does not serve),
+        // and a test can never select the pair fusion, so the arm is unreachable here.
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec_0.get(), expert_bounds.get(),
-            src0s[0]->ne[2], ne12, n_expert_used, ne11, /*tile_width=*/J_best_i[0], si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+            src0s[0]->ne[2], ne12, n_expert_used, ne11, /*tile_width=*/J_best_i[0], si1, sis1, /*write_inverse =*/ dedup_bcast,
+            /*dst =*/ nullptr, /*nrows =*/ 0, /*stride_channel_dst =*/ 0, /*stride_col_dst =*/ 0, stream);
         CUDA_CHECK(cudaGetLastError());
         if (J_best_i[1] == J_best_i[0]) {
             // identical tile width => identical seams, so arm 1 reuses arm 0's tile_spec
@@ -443,6 +450,11 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 /*tile_width=*/J_best_i[1], stream);
             CUDA_CHECK(cudaGetLastError());
         }
+    }
+    // routed-expert GEMM in f16 (mmq-moe-kq-f16.cuh, GGML_CUDA_MOE_KQ_F16=1): Q4_K / Q5_K / Q6_K gate and up straight from src1 in f16, no q8_1 quantize, no MMQ
+    if (ggml_cuda_moe_kq_f16_mul_mat_id(ctx, src0s, dsts, 2, src1, n_expert_used, ids_dst.get(), expert_bounds.get(),
+            GGML_CUDA_CC_IS_RDNA4(cc), stream)) {
+        return;
     }
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
     {
@@ -708,6 +720,16 @@ void ggml_cuda_mul_mat_q(
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(), expert_bounds.get(),
             ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, stream);
         CUDA_CHECK(cudaGetLastError());
+    }
+
+    // routed-expert GEMM in f16 (mmq-moe-kq-f16.cuh, GGML_CUDA_MOE_KQ_F16=1): a Q4_K / Q5_K / Q6_K expert matrix straight from src1 in f16, no q8_1 quantize, no MMQ
+    {
+        const ggml_tensor * w0[1] = { src0 };
+        ggml_tensor * d0[1] = { dst };
+        if (ggml_cuda_moe_kq_f16_mul_mat_id(ctx, w0, d0, 1, src1, n_expert_used, ids_dst.get(), expert_bounds.get(),
+                !swiglu && !use_native_fp4 && !fusion && GGML_CUDA_CC_IS_RDNA4(cc), stream)) {
+            return;
+        }
     }
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
@@ -1034,6 +1056,13 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
     const bool both_muls = node->src[0] && node->src[1] && node_next && node_next->src[0] && node_next->src[1] &&
         node_next->op == node->op;
     const bool mmb_pair_taken = both_muls &&
+        (node->op == GGML_OP_MUL_MAT_ID
+            ? (node->src[2] && node_next->src[2] &&
+               ggml_cuda_mmb_supported_mmid(node->src[0], node->src[1], node->src[2], node) &&
+               ggml_cuda_mmb_supported_mmid(node_next->src[0], node_next->src[1], node_next->src[2], node_next))
+            : (node->op == GGML_OP_MUL_MAT &&
+               ggml_cuda_mmb_supported_mm(node->src[0], node->src[1], node) &&
+               ggml_cuda_mmb_supported_mm(node_next->src[0], node_next->src[1], node_next)));
     if (pair_off || mmb_pair_taken ||
             !(node->op == GGML_OP_MUL_MAT_ID ? !disable_pair_routed : (node->op == GGML_OP_MUL_MAT && !disable_pair_dense)) ||
             i + 1 >= cgraph->n_nodes) {
@@ -1104,12 +1133,16 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
     // an MMB reader, in which case folding this GLU into the mmq quantize would read a dead F32 row).
     const ggml_tensor * down = cgraph->nodes[i + 1];
     const bool mmb_glu_taken = down->op == GGML_OP_MUL_MAT_ID && down->src[0] && down->src[1] && down->src[2] &&
+        ggml_cuda_mmb_supported_mmid(down->src[0], down->src[1], down->src[2], down);
     if (mmb_glu_taken) {
         return 0;
     }
     ggml_tensor * next = cgraph->nodes[i + 1];
     // the fused launch IS the down matmul's node, so a weight scale on the down has to be refused here: this fold
     // applies none, and the graph node that would have (ggml_cuda_op_mul_mat_scale) is the one it elides (#405, T-47)
+    if (ggml_cuda_mm_scaled(next)) {
+        return 0;
+    }
     const bool has_ids = next->op == GGML_OP_MUL_MAT_ID;
     if (!(has_ids || next->op == GGML_OP_MUL_MAT)) {
         return 0;
@@ -1173,6 +1206,9 @@ int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, c
         return 0;
     }
     ggml_tensor * next = cgraph->nodes[i + 1];
+    if (ggml_cuda_mm_scaled(next)) {
+        return 0;   // ... and no weight scale is threaded into this fold either (#405, T-47)
+    }
     const ggml_tensor * a = node->src[0];
     const ggml_tensor * b = node->src[1];
     const auto rows_ok = [](const ggml_tensor * t) {

@@ -62,6 +62,7 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
 #endif
 
 #include "mmvq-vecdot.cuh"
+#include "mmvq-moe.cuh"
 
 
 #include "mmvq-rdna.cuh"
@@ -1009,6 +1010,7 @@ static __global__ void mul_mat_vec_q(
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
                             vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        tmp_gate[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[j][i]) : warp_reduce_sum<warp_size>(tmp_gate[j][i]);
                     }
                 }
             }
@@ -1030,6 +1032,11 @@ static __global__ void mul_mat_vec_q(
                     // one write per warp (upstream ec3dac264's rule, as in mmvf.cu): with a lane-0-only
                     // reduction the other lanes' values are not the sum, and an unguarded write would
                     // race a different value into the same slot
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                tmp_shared_gate[threadIdx.y-1][j][i] = tmp_gate[j][i];
+                            }
+                        }
                     }
                 }
             }
@@ -2232,11 +2239,20 @@ void ggml_cuda_mul_mat_vec_q(
         // the down matmul's own weight scale: this launch consumes the output in-register, so it must apply what the
         // graph's post-pass (ggml_cuda_op_mul_mat_scale) would have applied after this launch (issue #408).  It is the
         // RAW routing ids that index a per-expert scale -- the expert-cache remap would index it by slot.
+        fusion_local.red_wscale = ctx.mwr_fold_wscale ? (const float *) ctx.mwr_fold_wscale->data : nullptr;
+        fusion_local.red_wscale_per_expert = ctx.mwr_fold_wscale_per_expert;
+        if (ctx.mwr_fold_wscale_per_expert) {
+            GGML_ASSERT(ctx.mwr_fold_ids != nullptr);
+            fusion_local.red_ids        = (const int32_t *) ctx.mwr_fold_ids->data;
+            fusion_local.red_ids_stride = (uint32_t) (ctx.mwr_fold_ids->nb[0] / sizeof(int32_t));
+        }
         fusion_local.red_cnt   = ctx.moe_red_counters();
         // the reduction's arithmetic is ONE knob, and both it and the census are decided by the family that owns
         // the reduction (moe-weighted-reduction.cu) when it arms the fold -- carried here in the context so this
         // launcher names no kernel-family symbol (patch-restructure T4, LAYER-MAP.md §5.2).
         fusion_local.red_contract = ctx.mwr_fold_contract;
+        if (ctx.mwr_fold_log) GGML_LOG_INFO("MWR FOLD %s (weight scale: %s)\n", dst->name,
+                ctx.mwr_fold_wscale == nullptr ? "none" : (ctx.mwr_fold_wscale_per_expert ? "per-expert" : "per-tensor"));
         ctx.mwr_done_graph = ctx.mwr_fold_graph;
         ctx.mwr_done_idx   = ctx.mwr_fold_idx;
     }

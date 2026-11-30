@@ -6,6 +6,11 @@
 // Rows that one CUDA block handles.
 #define TOPK_MOE_ROWS_PER_BLOCK 8
 
+// sum_rows' short path width (CUDA_REDUCE_ROWS_SHORT_NCOLS in reduce_rows.cuh): at or below it the generic
+// reduction is a sequential loop, above it a warp/block tree.  The gating-weight sum must match it -- see the
+// normalization in topk-moe.cu.
+#define TOPK_MOE_SUM_ROWS_SHORT_NCOLS 8
+
 struct ggml_cuda_topk_moe_args {
     bool sigmoid{};
     bool sqrt_softplus{};
@@ -32,4 +37,14 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * weights,
                                    const ggml_tensor * logits,
                                    const ggml_tensor * ids);
+
+bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * router, const ggml_tensor * logits,
+                                  const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args);
+
+void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
+                                  const ggml_tensor *             router,
+                                  ggml_tensor *                   weights,
+                                  ggml_tensor *                   ids,
                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
+                                  const ggml_tensor *             scale,
+                                  const ggml_cuda_topk_moe_args & args);

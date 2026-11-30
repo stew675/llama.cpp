@@ -1,5 +1,6 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
+#include "ggml-moe-weighted-reduction.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
@@ -38,6 +39,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mmb.cuh"
 #include "ggml-cuda/cpy-batch.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
@@ -327,6 +329,8 @@ static void ggml_cuda_oom_warn(int device, size_t size) {
 // prefill needs was invisible in the old accounting.  Relaxed max, one update per allocation.
 static std::atomic<bool>   g_free_min_set[GGML_CUDA_MAX_DEVICES];
 
+size_t ggml_cuda_free_min_bytes(int device) {
+    }
 void ggml_cuda_free_min_sample(int device, size_t free_b) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return;
@@ -1402,9 +1406,12 @@ static std::atomic<int> ggml_cuda_lock_counter;
 static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);   // GGML_CUDA_ASYNC_INPUT_LAZY_DONE, below
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    ggml_cuda_mmb_release_all();
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+    // wip/slab-transient-absorption: steady-state accounting for the headroom campaign (gated on
+    // GGML_CUDA_SLAB_STATS).  Printed before the transients are released, so it reports the live layout.
     ggml_cuda_slab_log_stats(device, "context-exit");
 
     if (q8_1_arena != nullptr) {
@@ -1443,6 +1450,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             GGML_LOG_WARN("TQ_CENSUS dev=%d mul_mat small=%llu mma=%llu get_rows=%llu vec=%llu vec_fused=%llu\n", device,
                           (unsigned long long) tq_census[0], (unsigned long long) tq_census[1], (unsigned long long) tq_census[2],
                           (unsigned long long) tq_census[3], (unsigned long long) tq_census[4]);
+        }
+    }
+    {
+        // the routed-expert k-quant GEMM census (GGML_CUDA_MOE_KQ_CENSUS=1): see moe_kq_census in common.cuh
+        static const bool census = [] { const char * e = getenv("GGML_CUDA_MOE_KQ_CENSUS"); return e != nullptr && atoi(e) != 0; }();
+        if (census) {
+            GGML_LOG_WARN("MOE_KQ_CENSUS dev=%d int8=%llu mmq_j=%llu mmq_q4=%llu mmq_in_place=%llu mmq_other=%llu f16=%llu f16_declined=%llu\n",
+                          device, (unsigned long long) moe_kq_census[0], (unsigned long long) moe_kq_census[1],
+                          (unsigned long long) moe_kq_census[2], (unsigned long long) moe_kq_census[3],
+                          (unsigned long long) moe_kq_census[4], (unsigned long long) moe_kq_census[5],
+                          (unsigned long long) moe_kq_census[6]);
         }
     }
     h2d_stage_free();
@@ -5114,6 +5132,9 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     const int64_t ne11 = src1->ne[1];
+    if (ggml_cuda_mmb_supported_mm(src0, src1, dst)) {
+        return false;
+    }
     const int64_t ne11_mmvf = ne11 <= MMVF_MAX_BATCH_SIZE_FLAT ? 1 : ne11;
     if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11_mmvf, /*mul_mat_id =*/ false) || src0->ne[1] == 1) {
         return false;
@@ -5172,6 +5193,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+
+    if (ggml_cuda_mmb_supported_mm(src0, src1, dst)) {
+        return false;   // MMB does not fold the weight scale
+    }
 
     // Speculative verify batches (ne11 = n_q <= 8) must run the same kernel as
     // decode (ne11 = 1): decode uses the MMVF kernel, while a larger batch can
@@ -5400,6 +5425,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return false;
         }
 
+        if (ggml_cuda_mmb_supported_mmid(src0, src1, ids, dst)) {
+            ggml_cuda_mul_mat_id_mmb(ctx, src0, src1, ids, dst);
             return false;
         }
 
@@ -5451,6 +5478,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                 const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
                 assert(expert_to_use >= -1 && expert_to_use < ne02);
+                // an id may repeat within a row: each occurrence is a separate dst column with its own src1 column
                 if (expert_to_use == i02) {
                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                     ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
@@ -5546,6 +5574,21 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
         nb1, nb2, nb3, stream);
+
+    // The cuBLAS BF16 arm reserves a GRAPH-LIVED `bf16_src1_cache` block on the pool stack, while this function
+    // holds three PLAIN pool allocations (`ids_buf_dev`, `src1_sorted`, `dst_sorted`) across the matmul calls
+    // above.  The device pool is a LIFO, so a graph-lived block allocated above a plain temporary makes that
+    // temporary's destructor free out of order -- the `pool free OUT OF ORDER` abort at the VMM pool's free
+    // (ggml_cuda_pool_vmm).  bf16_src1_cache_put()'s own rule (reserve the block before the plain allocations
+    // of ITS scope) cannot see these three, so drop the cache here, while it is still the newest live block:
+    // the pop is LIFO-correct and the destructors below then unwind.
+    //
+    // This is the only scope in the backend that holds plain pool blocks across a matmul, and it is reached
+    // whenever compute_type is BF16 with a src0 that needs its own conversion: an F8_E4M3 or NVFP4 expert
+    // table at BF16 compute (a BF16 *weight* skips the src0 conversion, which is why only a converted src0
+    // trips it), an F16 src0 under `GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16`, or a device whose
+    // `prefer_fp32_acc` selects BF16.  Measured on gfx1201: `test-backend-ops -o MUL_MAT_ID` aborts here
+    // without this line and passes 1097/1097 with it.
     ctx.bf16_src1_cache_clear();
     return false;
 }
@@ -7227,11 +7270,21 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_fattn_new_graph_eval(*cuda_ctx);
     cuda_ctx->mwr_done_graph = nullptr;
     cuda_ctx->bf16_src1_cache_clear();
+    ggml_cuda_mmb_set_active_ctx(cuda_ctx);
+    ggml_cuda_mmb_begin_graph();
+
+    // wip/slab-transient-absorption (step 2b-2): the two per-graph activation caches must not OUTLIVE the
+    // graph.  They are cleared at the start of the next compute anyway, so releasing them at scope exit (on
+    // every return path) loses no hit the next graph would have made -- and it means no MMB/BF16 pool block
+    // is live ACROSS a graph boundary, which is what makes them safe to serve from the slab's wide band: the
+    // band is released at the prefill -> decode drop, i.e. between graphs, and a block still live there would
+    // be a silent use-after-free (the `POOL_WIDE_LEAK` tripwire in `ggml_cuda_slab_stage_set`).
     struct per_graph_cache_yield {
         ggml_backend_cuda_context * c;
         ~per_graph_cache_yield() {
             // diagnostic (GGML_CUDA_POOL_STACK_CENSUS): what the graph retained until its end
             c->pool_stack_census();
+            ggml_cuda_mmb_yield_caches(c);
             c->bf16_src1_cache_clear();
             // every per-graph pool block is now marked dead; drain the pool stack top-first (a VMM pool
             // asserts LIFO on free, and the caches evict/grow in an order it cannot accept)
@@ -7389,6 +7442,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     cuda_ctx->capturing = false;
     if (t_gc) { g_ev_rest_us += ggml_time_us() - g_loop_start; }
 
+    ggml_cuda_mmb_compute_done();
     return GGML_STATUS_SUCCESS;
 }
 

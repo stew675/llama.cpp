@@ -4,6 +4,7 @@
 #include "common.cuh"
 #include "mmid.cuh"
 #include "unary.cuh"
+#include "mmq-moe-kq.cuh"
 
 #include <climits>
 #include <cstdint>
@@ -1860,10 +1861,41 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
         const int descriptor_blocks = (args.ncols_dst + J - 1) / J;
         const dim3 block_nums_compact(nti, descriptor_blocks, args.nsamples_y);
+        // routed-expert GEMM in int8 (mmq-moe-kq.cuh): Q4_K / Q5_K experts on RDNA4, same output; GGML_CUDA_MOE_KQ_GEMM_CHECK=1 checks it
+        // against this kernel.  Q6_K is NOT offered: this kernel's Q6_K variant measured 2.3x slower than this one (mmq-moe-kq.cu),
+        // so Q6_K always comes here.
+        [[maybe_unused]] ggml_cuda_moe_kq_args mkq_args = {};
+        [[maybe_unused]] int mkq_mode = 0;
+        if constexpr ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) && (J != 32 || prec_src1 != GGML_PREC_Q8)) {
+            ctx.moe_kq_census[J != 32 ? 1 : 2]++;
+        }
+        if constexpr ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) && J == 32 && prec_src1 == GGML_PREC_Q8) {
+            mkq_mode = routed_src.on || args.nsamples_y != 1 || !GGML_CUDA_CC_IS_RDNA4(cc) ? 0 : ggml_cuda_moe_kq_mode();
+            if (mkq_mode != 0) {
+                mkq_args = { args.x, args.y, args.ids_dst, args.expert_bounds, descriptors.get(), max_descriptors, descriptor_blocks,
+                        args.dst, int(args.nrows_x), int(args.stride_row_x), int64_t(args.stride_channel_x), int(args.ncols_y),
+                        int(args.nrows_dst), int(args.ncols_x / ggml_cuda_type_traits<type>::qk),
+                        int64_t(args.ncols_dst) * int64_t(args.nrows_dst), type == GGML_TYPE_Q5_K ? 1 : 0,
+                        int(n_experts_ids) };
+            }
+            if (mkq_mode == 1 && ggml_cuda_moe_kq_launch(mkq_args, stream)) {
+                ctx.moe_kq_census[0]++;
+                return;
+            }
+            ctx.moe_kq_census[mkq_mode == 2 ? 0 : routed_src.on ? 3 : 4]++;
+        }
+        if constexpr (type == GGML_TYPE_Q6_K && J == 32 && prec_src1 == GGML_PREC_Q8) {
+            ctx.moe_kq_census[4]++;   // Q6_K at J = 32: left to this kernel on purpose (measured loss in the int8 one)
+        }
         mul_mat_q_routed_compact<type, J, fallback, prec_src1><<<block_nums_compact, block_dims, nbytes_shared, stream>>>
             (args.x, args.y, args.ids_dst, args.expert_bounds, descriptors.get(), max_descriptors, args.dst, args.y_scale,
              blocks_per_ne00_fd, args.nrows_x, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, args.stride_channel_x, sample_ratio_fd, args.stride_sample_x, routed_src);
+        if constexpr ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) && J == 32 && prec_src1 == GGML_PREC_Q8) {
+            if (mkq_mode == 2) {
+                ggml_cuda_moe_kq_check(ctx, mkq_args, stream);
+            }
+        }
         return;
     }
 
