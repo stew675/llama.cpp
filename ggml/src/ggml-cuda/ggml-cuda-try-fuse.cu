@@ -3,6 +3,7 @@ static bool ggml_cuda_rdna3_5_dense_glu_disabled() {
 static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     if (ggml_cuda_mm_scaled(tensor)) {
         return false;   // the weight scale is a matmul operand now, and these arms do not apply it (#405)
+    // D105 / T-33: this predicate gates the DELIVERY's fused MMVF arms (a MUL / GLU / scale epilogue
     // 09c141064 added for it (which reads the pairs through its T_y template parameter) -- no delivery
     return true;
     // zero (or select no row), so refuse it here and leave the chain unfused.
@@ -21,6 +22,8 @@ static int ggml_cuda_qk_pair_k_at(const ggml_cgraph * cgraph, const int i, const
         const ggml_tensor * denom   = nullptr;
 static const ggml_tensor * ggml_cuda_get_mul_mat_scale(const ggml_tensor * scale_node, const ggml_tensor * mm_node) {
 static int ggml_cuda_tq_try_fuse(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i) {
+// fused op chains of the Inkling 2 graph (inkling2.cuh, ggml_cuda_op_l2_clip)
+
 static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const char * a0 = (const char *) a->data;
     const char * b0 = (const char *) b->data;
@@ -34,6 +37,10 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
 
     const ggml_tensor * x = node->src[0];
     const ggml_tensor * w = has_w ? node->src[1] : nullptr;
+    if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    if (has_w && (!ggml_are_same_shape(x, node) || w->type != GGML_TYPE_F32 || w->nb[0] != sizeof(float) ||
                   w->ne[0] != x->ne[0] || !ggml_cuda_can_bcast_to(w, x, 1))) {
         return 0;
     }
@@ -63,6 +70,7 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
 
     const ggml_tensor * up   = nd[5];
 
+    const auto is_mul_of = [](const ggml_tensor * t, const ggml_tensor * a, const ggml_tensor * b) {
         if (nd[k]->type != GGML_TYPE_F32) {
 
     const float s[4] = {
@@ -76,6 +84,8 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     const ggml_tensor * stack = cc->src[0];
     const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
         if (t->type != GGML_TYPE_F32) {
+    }
+    if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
         mm2->ne[0] != Q || mm2->ne[1] != ne || mm2->ne[2] != T || !ggml_is_contiguous(mm2)) {
         return 0;
     }
@@ -101,14 +111,22 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     const ggml_tensor * wg   = nd[8]->src[0];
     ggml_tensor *       dst  = nd[11];
 
+    const int64_t rank = wd->ne[1];
+
     if (T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS || !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_are_same_shape(cur, msg) ||
         cur->ne[2] != 1 || cur->ne[3] != 1 || !ggml_are_same_shape(cur, dst) || !ggml_is_contiguous(dst) ||
+        !ggml_is_contiguous(down) || down->ne[0] != rank || down->ne[1] != T) {
+        return 0;
     }
     for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ cur, msg, wd, wf, wg, down, dst }) {
         if (t->type != GGML_TYPE_F32) {
     }
     for (const ggml_tensor * w : { wd, wf, wg }) {
         if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
+    }
+    if (wd->ne[0] != 2*ne || wf->ne[0] != rank || wg->ne[0] != rank || wf->ne[1] != ne || wg->ne[1] != ne) {
+        return 0;
+    }
     const int outs[] = { i + 3, i + n - 1 };
     if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outs, 2) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 2) ||
         ggml_cuda_tensors_overlap(dst, down)) {
@@ -123,6 +141,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     const ggml_tensor * past = cc->src[0];
     const ggml_tensor * xin  = cc->src[1];
 
+    if (cc->type != GGML_TYPE_F32 || past->type != GGML_TYPE_F32 || past->nb[0] != sizeof(float) || cc->ne[3] != 1 ||
         !ggml_is_contiguous(cc) || xin->op != GGML_OP_TRANSPOSE || xin->src[0]->op != GGML_OP_RESHAPE) {
         return 0;
     }
@@ -146,9 +165,16 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         const int64_t n_slots = ar->ne[0];
             ggml_get_op_params_f32(sb, 0) != -1.0f || ggml_get_op_params_f32(sb, 1) != (float) (n_slots - 1) ||
             cs->src[0] != sb || cs->type != GGML_TYPE_I32 || ord->view_src != cs ||
+            ord->view_offs != (size_t) (n_slots - kw)*sizeof(int32_t) || kw < 1 || kw > n_slots || kw > Ts) {
         if (win->view_src != cc || win->ne[0] != K1 || win->ne[1] != kw || win->ne[2] != C || win->ne[3] != S ||
+            win->nb[0] != sizeof(float) || win->nb[1] != sizeof(float) || win->nb[2] != cc->nb[1] || win->nb[3] != cc->nb[2] ||
+            win->view_offs != (size_t) (Ts - (kw - 1))*sizeof(float)) {
+        if (sr->src[0] != win || sr->src[1] != ord || sr->src[2] != sl || sl->type != GGML_TYPE_F32 || sl->nb[0] != sizeof(float) ||
             sl->ne[0] != K1 || sl->ne[1] != n_slots || sl->ne[2] != C || sl->ne[3] != S) {
         st_idx = k + 6;
+        slot_s = sl->nb[1]/sizeof(float);
+        ch_s   = sl->nb[2]/sizeof(float);
+        seq_s  = sl->nb[3]/sizeof(float);
         add_node(k);     // windows
         st_idx = k + 2;
     const int cpy_idx = st_idx;
@@ -159,11 +185,13 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     // the input-dependent taps, one per lag
     const ggml_tensor * dyn     = nullptr;
     int64_t             n_heads = 0;
+                win->view_src != cc || win->view_offs != (size_t) (K1 - lag)*sizeof(float) || win->ne[0] != Ts || win->ne[1] != C ||
                 add_node(k + m);
             }
                 n_heads = d3->ne[1];
                 if (dyn->type != GGML_TYPE_F32 || !ggml_is_contiguous(dyn) || dyn->ne[0] != K*n_heads || n_heads < 1 || C % n_heads != 0) {
                     return 0;
+                tap->view_src != dyn || tap->view_offs != dyn->view_offs + (size_t) lag*sizeof(float) || tap->ne[0] != 1 ||
                 tap->ne[1] != n_heads || tap->nb[1] != dyn->nb[0]*K || tap->nb[2] != dyn->nb[1] ||
                 wr->ne[0] != C/n_heads || wr->ne[1] != n_heads ||
             }
