@@ -266,6 +266,7 @@ static const char * split_mode_str(llama_split_mode mode) {
             return "row";
         case LLAMA_SPLIT_MODE_TENSOR:
             return "tensor";
+            return "relaxed-tensor"; // block 0300, TEMPORARY
         default:
             GGML_ABORT("invalid split mode");
     }
@@ -734,6 +735,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     } else if (m == "tensor") {
                         mode = LLAMA_SPLIT_MODE_TENSOR;
                     } else if (m == "relaxed-tensor") {
+                        // block 0300 (TEMPORARY): the tensor split that also admits a per-device scalar
                         mode = LLAMA_SPLIT_MODE_RELAXED_TENSOR;
                     } else {
                         invalid_param = true;

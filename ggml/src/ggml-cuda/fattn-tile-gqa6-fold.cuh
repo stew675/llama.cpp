@@ -77,6 +77,7 @@ static __device__ __forceinline__ void flash_attn_tile_gqa6_fold_iter_KQ(
         flash_attn_tile_load_tile_native<type_KV, warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
             (kv_q8.K + int64_t(k_VKQ_0)*kv_q8.stride_K, KV_tmp, kv_q8.stride_K, k_KQ_0, k_VKQ_sup);
     } else {
+        // Same loader spine as the tile kernel it is a copy of (fattn-common.cuh's matrix, D104).
         constexpr int stride_tile_K = std::is_same_v<T_KV_tmp, float> ? nbatch_K + cpy_ne : nbatch_K/2 + cpy_ne;
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, false, false, false, T_KV, T_KV_tmp>
             (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, nullptr);
@@ -1159,6 +1160,7 @@ static void launch_fattn_tile_gqa6_fold(ggml_backend_cuda_context & ctx, ggml_te
     fattn_kernel_t fattn_kernel = flash_attn_tile_gqa6_fold<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, type_KV, true>;
 
     constexpr int unfolded_ncols2 = 2;
+    // the reference geometry is the ordinary (non-biased, no-rows) tile kernel the fold pins against
     fattn_kernel_t unfolded_kernel =
         flash_attn_tile<DKQ, DV, 1, unfolded_ncols2, use_logit_softcap, false, type_KV, type_KV, false>;
     const int unfolded_nwarps =

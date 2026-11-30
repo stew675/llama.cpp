@@ -115,6 +115,7 @@ with open("fattn-tile-gqa6-fold-dkq256-dv256-q8_0.cu", "w") as f:
             f.write(SOURCE_FATTN_VEC.format(type_k=type_k, type_v=type_v))
 
 # NO head-size is skipped here, including 40 and 72: upstream's head-agnostic
+# `fattn-mma-f16-instance-ncols1_*-ncols2_*.cu` files (which carried those two heads in the block's own
 # tree) do not exist on this base -- the R09r repair replaced them with this typed set, and
 # dispatch's unconditional head-40/72 cases (D5-a: skipping them deletes 32 needed files and returns 32
 # undefined symbols).  Regenerating must reproduce the tree byte for byte; that is the invariant R09r
@@ -126,6 +127,8 @@ with open("fattn-tile-gqa6-fold-dkq256-dv256-q8_0.cu", "w") as f:
 
                 # One TU per (pair, ncols1, ncols2) carrying EVERY head size inside it: upstream
                 # volume -- the priority accepts it).  The delivery grouped per head as well, because
+                # its UNTYPED TU duplicated the whole kernel chain once per K/V type (8-case files
+                # ~200 s each); a typed TU instantiates one pair, so the heads can share it again.
                 with open(f"fattn-mma-f16-instance-{tk}-{tv}-ncols1_{ncols1}-ncols2_{ncols2}.cu", "w") as f:
                     for head_size_kq in HEAD_SIZES_KQ:
                         # Skip compilation of unused ncols2 values for niche head sizes:
@@ -142,6 +145,7 @@ with open("fattn-tile-gqa6-fold-dkq256-dv256-q8_0.cu", "w") as f:
                         head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
                         f.write(SOURCE_FATTN_MMA_CASE.format(ncols1=ncols1, ncols2=ncols2,
                                                              head_size_kq=head_size_kq, head_size_v=head_size_v,
+        # The RDNA4 band's own 64-column block (query widths 5..8): a CASE of its own (band_wide), and it
         # is dispatched for every K/V type, so every pair carries it.
         with open(f"fattn-mma-f16-band-{tk}-{tv}-wide-ncols1_8-ncols2_8-dkq256-dv256.cu", "w") as f:
         # (see ggml_cuda_flash_attn_ext_mma_f16_band_fetch_ahead_kernel in fattn-mma-f16.cuh).  Only the

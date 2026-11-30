@@ -422,6 +422,7 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
 // unchanged.
 // It stays a function of its own BESIDE the loader matrix (fattn-common.cuh) rather than becoming a
 // typed instances stage every non-F16 pair through the F16 conversion), and this loader is addressed
+// Forcing it into the matrix would distort both, and the mechanism is the point (T-32/M2, block 15).
 template<ggml_type type_KV, int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
 static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
@@ -501,6 +502,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
 }
 
 // Native BF16 tiles with FP32 math need the packed BF16 dot (RDNA3+, device pass only).
+// F16 tiles, which is what the delivery's single-type kernel did when its two operands disagreed
 // (they never did: the launcher chose one type for both).
 static constexpr __host__ __device__ bool ggml_cuda_fattn_tile_use_bf16() {
 #ifdef V_DOT2_F32_BF16_AVAILABLE
@@ -541,6 +543,7 @@ static __device__ __forceinline__ void flash_attn_tile_rescale_VKQ(T_acc * const
 // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
 // Upstream's `ec3dac264`-era sparse tile arm is a **GCN-only** capability and the delivery ships it INERT
 // RDNA build never instantiates `flash_attn_tile<..., use_sparse = true>` at all (see also the
+// `#ifndef GCN` NO_DEVICE_CODE guard inside the kernel, and `shall_use_sparse`'s own
 static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
         const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
     return DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
@@ -1154,6 +1157,7 @@ static __global__ void flash_attn_tile(
     // the typed pointers index in T_K / T_V elements and the byte-addressed native operands multiply
     const T_V * V_h2 = (const T_V *) (V + off_V); // K and V have same shape
 
+    // tile kernel reads bf16 natively through its own T_K/T_V, so it never needs the bf16 arm here, and
     constexpr int kv_native_self_K = ggml_cuda_fattn_native_type_from_kernel<type_K>();
     constexpr int kv_native_self_V = ggml_cuda_fattn_native_type_from_kernel<type_V>();
     constexpr bool kv_is_native_K  = kv_native_self_K != FATTN_KV_NATIVE_NONE;
@@ -1577,6 +1581,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     const bool need_f16_V = V->type != type_V;
 
     // The instance's own native read type, per operand.  FATTN_KV_NATIVE_NONE = the launcher stages.
+    // FLASH_ATTN_EXT).  bf16 is read natively via the kernel's own T_K/T_V (its `kv_q8` type is NONE),
     // but the launcher must still be told not to stage it.
     // kv_native_kernel override for the whole launch: a diagonal instance (the only pair the host
     constexpr int kv_native_cap_K =
@@ -1593,6 +1598,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     // Upstream `bb5aacd61` (#30370): the GCN sparse tile arm.  This dispatch is compiled ONLY for GCN,
     // so on RDNA no `flash_attn_tile<..., use_sparse = true>` instantiation exists at all and the arm
     // the indirection-capable STAGED tile pair, so it forces `need_f16_K/V` and the native-read
+    // capability to NONE -- the kernel's native (V4) arm has no indirect form.
     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(DKQ, DV, ncols2, use_logit_softcap)) {
         if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, ncols2, cc) / warp_size;

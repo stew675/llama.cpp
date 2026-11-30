@@ -598,6 +598,8 @@ struct ggml_cuda_unroll<1> {
 
 // ---- the warp SUM-reduction implementation selector: ONE choice for EVERY call site ---------------
 // Three implementations of the warp sum reduction live here and exactly one is compiled per build, so
+// no kernel can mix two reduction orders -- two arms are two different fp32 associations, not a style:
+//
 //   * the delivery's DPP XOR butterfly (the DEFAULT on RDNA3/RDNA4, `GGML_CUDA_DPP_XOR` below): the XOR
 //     butterfly with DPP `row_xmask` for offsets 1-8 and `permlanex16` for 16, i.e. the same partner,
 //     the same offset and the same ORDER as `__shfl_xor` (16,8,4,2,1), so it is bit-identical to it;

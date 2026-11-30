@@ -15,6 +15,7 @@
 // HIP clang's default is -ffp-contract=fast-honor-pragmas, so a plain `a*b + c` becomes v_fmac_f32, and
 // `__fmul_rn` is NOT a fix: HIP lowers it to a plain op and contracts that too (GREEDY-PURITY.md §102.2).
 // An epilogue that stands in for two graph nodes (a MUL and an ADD, as the shared-expert output chain does)
+// therefore pins its rounding here, the same way ple_mul_rn / gm_mul_rn / hc_mul_rn do in their own files.
 // On a non-AMD backend __fmul_rn/__fadd_rn are the exact form (nvcc never contracts them, and clang-CUDA's
 // plain `fast` ignores the pragma, so this keeps CUDA's arithmetic as it was).
 #if defined(__HIP_PLATFORM_AMD__)
@@ -946,6 +947,7 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
                 if (threadIdx.y > 0) {
+                    // race a different value into the same slot
                     if (threadIdx.x % warp_size == 0) {
                         if constexpr (has_fusion) {
                             if (use_gate) {

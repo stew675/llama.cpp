@@ -7,9 +7,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     // folded into the launch, including the shared-expert gate/beta pair), and those read src1 as scalar
     // floats.  A BF16 src1 therefore declines the FUSION and takes the plain MMVF launch upstream
     // 09c141064 added for it (which reads the pairs through its T_y template parameter) -- no delivery
+    // kernel ever sees BF16 arithmetic.
     if (src1->type != GGML_TYPE_F32) {
     const int64_t ne11  = is_mul_mat_id ? src1->ne[2] : src1->ne[1];
     return true;
+    // upstream 922cff91e: a degenerate section list makes the kernel's `sector = (iw/2) % sect_dims` divide by
     // zero (or select no row), so refuse it here and leave the chain unfused.
         int sections[4];
         const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
@@ -22,6 +24,7 @@ void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_
 bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx) {
 bool ggml_cuda_gdn_conv_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx) {
         //check RESHAPE->SUM_ROWS->CLAMP|SCALE->DIV->RESHAPE
+        static const std::vector<ggml_op> norm_ops = { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS };
         const bool          is_clamp = denom->op == GGML_OP_CLAMP;
         const bool          is_bias  = denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
             args.norm = false;
@@ -76,6 +79,9 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
             if (dst->src[0] != sc || f->type != GGML_TYPE_F32 || f->ne[0] != 1 || f->ne[1] != 1 || !ggml_cuda_can_bcast_to(f, dst, 2)) {
                 continue;
             }
+        }
+
+        // a block reads its row before it writes it, so dst may be x itself but must not overlap it otherwise
         const bool x_in_place = x->data == dst->data && ggml_is_contiguous(x);
         if ((!x_in_place && ggml_cuda_tensors_overlap(x, dst)) || (w && ggml_cuda_tensors_overlap(w, dst)) ||
             (f && ggml_cuda_tensors_overlap(f, dst))) {
@@ -100,11 +106,18 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         !ggml_are_same_shape(gate, up) || !ggml_are_same_shape(gate, nd[9]) || !ggml_is_contiguous(nd[9])) {
         return 0;
         if (nd[k]->type != GGML_TYPE_F32) {
+    const int     idxs[]   = { i, i + 1, i + 2, i + 3, i + 4, i + 6, i + 7, i + 8, i + 9 };
+    const ggml_op ops_ext[] = { ops[0], ops[1], ops[2], ops[3], ops[4], ops[6], ops[7], ops[8], ops[9] };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 9, ops_ext, &out, 1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
+        return 0;
+    }
 
     const float s[4] = {
     const float b[4] = {
 
     ggml_cuda_op_situ(*cuda_ctx, gate, up, s, b, nd[9]);
+
+// depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX, TRANSPOSE -> CONT -> MUL_MAT
 static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const bool          has_norm = node->op == GGML_OP_RMS_NORM;
 
@@ -115,9 +128,16 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
 
     const ggml_tensor * stack = cc->src[0];
     const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
+    const ggml_tensor * query = has_rep ? rep->src[0] : mm1->src[1];
+
+    if (mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
+    const int64_t Q  = query->ne[1];
+
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ stack, cur, query, cc, mm1, sm, mm2 }) {
         if (t->type != GGML_TYPE_F32) {
     }
     if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
+        !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 || (!has_rep && T != 1) ||
         mm2->ne[0] != Q || mm2->ne[1] != ne || mm2->ne[2] != T || !ggml_is_contiguous(mm2)) {
         return 0;
     }
@@ -126,6 +146,7 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     }
 
     const float eps = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
+    ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), mm2);
 static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static constexpr ggml_op ops[] = {
     constexpr int n = sizeof(ops)/sizeof(ops[0]);
@@ -166,6 +187,8 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     }
 
     ggml_cuda_op_loop_ctrl(*cuda_ctx, cur, msg, ggml_get_op_params_f32(nd[1], 0), wd, wg, wf, nd[3], dst);
+
+// short conv: CONCAT(past, cur^T) -> the state store -> SSM_CONV -> RESHAPE -> [taps] -> ADD(cur) -> SCALE [-> ADD]
 static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     constexpr int MAX_NODES = 8 + 7*GGML_CUDA_SHORT_CONV_MAX_K;
 
@@ -186,6 +209,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     ggml_op ops[MAX_NODES];
     int     n_sub = 0;
     auto    add_node = [&](int k) {
+        idxs[n_sub] = k;
         n_sub++;
     };
 
@@ -206,6 +230,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         if (win->view_src != cc || win->ne[0] != K1 || win->ne[1] != kw || win->ne[2] != C || win->ne[3] != S ||
             win->nb[0] != sizeof(float) || win->nb[1] != sizeof(float) || win->nb[2] != cc->nb[1] || win->nb[3] != cc->nb[2] ||
             win->view_offs != (size_t) (Ts - (kw - 1))*sizeof(float)) {
+        // SET_ROWS: src[0] the rows, src[1] the indices, src[2] the destination
         if (sr->src[0] != win || sr->src[1] != ord || sr->src[2] != sl || sl->type != GGML_TYPE_F32 || sl->nb[0] != sizeof(float) ||
             sl->ne[0] != K1 || sl->ne[1] != n_slots || sl->ne[2] != C || sl->ne[3] != S) {
         st_idx = k + 6;
@@ -254,10 +279,16 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
             ggml_is_contiguous(add) && add->type == GGML_TYPE_F32) {
             int     outs[] = { cpy_idx, k };
             add_node(k);
+            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs, 2)) {
                 n_sub--;
             }
         }
     const int outs[] = { cpy_idx, k - 1 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs, 2)) {
+        return 0;
+    }
+
+    // the kernel reads past, cur, w, the taps and the residual and writes the state and dst. a thread reads the residual
     const bool cur_in_place = cur->data == dst->data;
     if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
         (resid && resid->data != dst->data && ggml_cuda_tensors_overlap(resid, dst)) ||
@@ -307,6 +338,7 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     // the Inkling 2 chain fusions (short conv, depth mix, loop controller, l2 clip, situ) -- re-homed from
+    // upstream's fusion.cu, which this delivery does not carry (block 10 owns the one dispatcher).  Placed
     // behind the delivery's ordering-critical early-outs above, as upstream places it behind its own.
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -315,6 +347,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             // a scaled gate/up pair is NOT fused here: the weight scale is a MUL_MAT operand since upstream
             // a38695013 and these blocks do not thread it into fusion_data, so fusing would drop it.  The plain
             // upstream a38695013: for a dense MUL_MAT src[2] is the weight scale, not ids
+            // a scaled gate/up pair is NOT fused here (see the bias block above): the scale is a MUL_MAT
             if (ggml_get_src_scale(gate, 0) || ggml_get_src_scale(up, 0)) {
                 continue;
             }
