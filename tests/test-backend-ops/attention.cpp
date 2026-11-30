@@ -1921,6 +1921,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // RDNA4 dedicated head-128 GQA-16 WMMA prefill path (ncols2 = 16, Q > 8): the whole 16-head
     // group in one KV pass on f16/q8_0/q4_0, next to the decode/verify widths that stay on the
     // width-pure tile path.
+    for (int nb : {1, 3, 8, 32}) {
+        for (int kv : {512, 2048}) {
+            for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+                test_cases.emplace_back(new test_flash_attn_ext(
+                            128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+            }
+        }
+    }
+
+    // RDNA3_0 dedicated head-128 GQA-16 q8_0 / iq4_nl prefill path (Q >= 192): a packed mask with finite
+    // biases and a fully-masked interior run, and the derived mask form with a hole.
     for (int nb : {1, 4, 8}) {
         }
     }
@@ -1996,6 +2007,27 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     // the same shape over prompt batches (the RDNA4 prefill kernel, GGML_CUDA_PP_ATTN=1): q8_0 K with q8_0 or q4_0 V,
     // packed and derived masks, partial query blocks, and a KV longer than one merged part (6144 keys)
+    for (ggml_type type_V : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int kv : { 512, 4096, 16384 }) {
+            for (int nb : { 32, 77, 512 }) {
+                for (bool derived : { false, true }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                                                                    GGML_TYPE_Q8_0, type_V, {0, 1, 2, 3}, true, false, 0, 0, 1, false, derived));
+                }
+            }
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 77, true, false, 0, 0, GGML_PREC_F32,
+                                                            GGML_TYPE_Q8_0, type_V, {0, 2, 1, 3}));
+        }
+    }
+
+    // The same band shape with a packed-mask interior hole (GGML_CUDA_FA_BAND_SKIP, block 05): the
+    // band's round-robin KV split must skip only a 256-cell group that is -INF for every row of its
+    // tile, and a skipped iteration must leave the online-softmax accumulators and the P partials
+    // exactly as an own-no-iteration block leaves them.  mask_hole makes cells [1024, 1280) -INF for
+    // every row, i.e. exactly one group.  The CPU reference is the oracle: a bitmap read from the
+    // wrong (stream, tile) row, or a skip that also drops the last unmasked iteration, mismatches
+    // here (verified by mutating the group test to skip one visible group: 14/14 FAIL).  kv 4096 x
+    // {1, 2, 3, 8} rows covers the fetch-ahead band rows (ncols1 4 and 8) and the fixup tail.
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
         for (int nb : { 1, 2, 3, 8 }) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false, 0, 0, 1, false, false, false, true));
@@ -2257,6 +2289,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     // WIP NemoChonk prefill campaign (STEP 1) op-level shape: head 256, 16 Q heads per KV head,
     // q8_0/q8_0, sparse top-k mask, prefill width (nb=16) and 8192 KV cells (the sparse-MQA shape).
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1}, 8192, 16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2048));
 
     // sparse mask + quantized cache
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
@@ -2798,6 +2831,11 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
 
     // head 128 GQA 16 (Muse Glimmer): the dedicated ncols2 = 16 WMMA prefill path (Q > 8)
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, false));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 32768, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+
     // sparse decode at long context
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
