@@ -190,6 +190,11 @@ bool moe_cache_explicit_small_budget();
 // anything was re-armed.
 bool moe_cache_rearm();
 
+// --bimodal: enter the complete-layer prefill arena layout (evict partial tables, pin as
+// many complete identity layers above the prefill band as fit).  Leave via `moe_cache_rearm()`.
+bool moe_cache_bimodal_enter();
+bool moe_cache_bimodal_active();
+
 // OPEN 2 (TODO #42): evict every table whose arena lies inside the slab range `[lo, hi)`, so the slab can
 // reassign those chunks to the work pool (the movable-boundary design's boundary move).  This is the ONLY
 // loss of resident entries: the tables that live in the taken chunks go non-resident -- their storage is
@@ -222,6 +227,11 @@ bool moe_cache_ready();
 // during staging, or the `MOE_EXPERT_TAKEOVER_FAULT` diagnostic injected a fault), capture must decline and
 // the graph run directly so the repair fills the copy on this pass.  A stale promise is not a repair (issue
 // #327: it is dropped by `moe_cache_pass_end`), so pending promises with a servable table keep capture on.
+bool moe_cache_capture_safe(int device, const struct ggml_cgraph * cgraph);
+
+// True only when the cache has at least one registered routed expert table (i.e. it observed
+// host-resident expert weights and can participate in this run).  When false, the cache can never take
+// an input over, so its fusions must behave exactly as if it were disabled.
 bool moe_cache_has_tables();
 
 // True when preflight recorded per-device state or disabled the cache via the auto floor.
@@ -309,6 +319,13 @@ void moe_cache_set_host_pool(bool on);
 // otherwise comes out of the expert arena when the wide (prefill) compute view is placed.  Query only;
 // never allocates.
 bool moe_cache_host_pool_requested();
+
+// wip/host-expert-coverage step 3: the RESOLVED host-pool verdict (MIRROR / NEAR-MIRROR / COMPLEMENT /
+// NONE, slots/n_experts/coverage and the effective fill mode), for the device API and the server's
+// /props field.  Returns true when this backend answered.
+bool moe_cache_host_pool_verdict(char * state, size_t state_len, int * slots, int * n_experts,
+                                 double * coverage_pct, char * fill_mode, size_t fill_len);
+bool moe_cache_host_pool_layout_reported();
 
 // wip/host-expert-tier: the persisted per-expert heat prior, exposed to the model loader so the pinned
 // host-master tier can be filled in DESCENDING HOTNESS (the budget is usually smaller than the host

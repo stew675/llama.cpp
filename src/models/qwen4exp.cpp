@@ -1089,6 +1089,60 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     return ggml_scale(ctx, acc, 1.0f / (float) hc);
 }
 
+// Capability probes for the BF16-stream fused HC ops (the CUDA kernels implement the exact-shape
+// BF16 replay; the CPU reference is F32-only).  The probe uses the layer's acting device, so a
+// shape/arch the back-end cannot serve keeps the unfused chain instead of building an unsupported op.
+static bool hc_mix_stream_supported(const llama_model & model, int il, int64_t n_embd, int64_t hc, int64_t nt,
+        ggml_type st, int64_t hc_lr, ggml_type w_dt, ggml_type w_ut, ggml_type w_it, bool has_inject, float eps) {
+    ggml_backend_dev_t dev = model.dev_layer(il >= 0 ? il : 0);
+    if (dev == nullptr) {
+        return false;
+    }
+    const ggml_init_params params = {
+        /*.mem_size   =*/ 8*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (ctx == nullptr) {
+        return false;
+    }
+    const int64_t hc_dim = n_embd*hc;
+    ggml_tensor * x        = ggml_new_tensor_3d(ctx, st, n_embd, hc, nt);
+    ggml_tensor * w_norm   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hc_dim);
+    ggml_tensor * w_down   = ggml_new_tensor_2d(ctx, w_dt, hc_dim, hc_lr);
+    ggml_tensor * w_up     = ggml_new_tensor_2d(ctx, w_ut, hc_lr, hc_dim);
+    ggml_tensor * w_inject = has_inject ? ggml_new_tensor_2d(ctx, w_it, hc_dim, hc) : nullptr;
+    ggml_tensor * op = ggml_hc_mix(ctx, x, w_norm, w_down, w_up, w_inject, hc, eps);
+    const bool ok = ggml_backend_dev_supports_op(dev, op);
+    ggml_free(ctx);
+    return ok;
+}
+
+static bool hc_combine_stream_supported(const llama_model & model, int il, int64_t n_embd, int64_t hc, int64_t nt,
+        ggml_type st) {
+    ggml_backend_dev_t dev = model.dev_layer(il >= 0 ? il : 0);
+    if (dev == nullptr) {
+        return false;
+    }
+    const ggml_init_params params = {
+        /*.mem_size   =*/ 4*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (ctx == nullptr) {
+        return false;
+    }
+    ggml_tensor * residual  = ggml_new_tensor_3d(ctx, st, n_embd, hc, nt);
+    ggml_tensor * block_out = ggml_new_tensor_2d(ctx, st, n_embd, nt);
+    ggml_tensor * inject    = ggml_new_tensor_2d(ctx, st, hc, nt);
+    ggml_tensor * op = ggml_hc_combine(ctx, residual, block_out, inject, hc);
+    const bool ok = ggml_backend_dev_supports_op(dev, op);
+    ggml_free(ctx);
+    return ok;
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // Returns the mixed [n_embd, T] stream; `inject` gets the [hc, T] scatter weights.
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
@@ -1157,10 +1211,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
                         (w_inject_f == nullptr || w_inject_f->type == GGML_TYPE_Q8_0) &&
                         w_up->buffer != nullptr && !ggml_backend_buffer_is_host(w_up->buffer) &&
                         w_down_buf->buffer != nullptr && !ggml_backend_buffer_is_host(w_down_buf->buffer);
-    // the fused HC ops take F32 streams only; under --act-type bf16 the streams are BF16 and the
-    // unfused chain below (with the BF16 weights and upstream's type plumbing) serves them
-    const bool fused_ok = x->type == GGML_TYPE_F32 && (fused_bf16 || (w_down_f != nullptr && w_down_f->type == GGML_TYPE_Q8_0 && (w_up->type == GGML_TYPE_Q8_0 || up_q6k) &&
-                          (w_inject_f == nullptr || w_inject_f->type == GGML_TYPE_F32 || w_inject_f->type == GGML_TYPE_Q8_0)));
+    // The fused HC ops take F32 or BF16 streams (the BF16 stream form replays the unfused BF16 chain's
+    // per-op BF16 roundings); shapes/back-ends without the BF16-stream kernels keep the unfused chain.
+    const bool fused_q = w_down_f != nullptr && w_down_f->type == GGML_TYPE_Q8_0 && (w_up->type == GGML_TYPE_Q8_0 || up_q6k) &&
+                         (w_inject_f == nullptr || w_inject_f->type == GGML_TYPE_F32 || w_inject_f->type == GGML_TYPE_Q8_0);
+    bool fused_ok = false;
+    if (x->type == GGML_TYPE_F32) {
+        fused_ok = fused_bf16 || fused_q;
+    } else if (x->type == GGML_TYPE_BF16) {
+        if (fused_bf16) {
+            fused_ok = hc_mix_stream_supported(model, il, n_embd, hc, nt > 0 ? nt : 1, GGML_TYPE_BF16, w_down_f->ne[1],
+                    GGML_TYPE_BF16, GGML_TYPE_BF16, GGML_TYPE_BF16, w_inject_f != nullptr, hparams.f_norm_rms_eps);
+        } else if (fused_q && (w_inject_f == nullptr || w_inject_f->type == GGML_TYPE_Q8_0)) {
+            fused_ok = hc_mix_stream_supported(model, il, n_embd, hc, nt > 0 ? nt : 1, GGML_TYPE_BF16, w_down_f->ne[1],
+                    GGML_TYPE_Q8_0, w_up->type, GGML_TYPE_Q8_0, w_inject_f != nullptr, hparams.f_norm_rms_eps);
+        }
+    }
     // nt == 0 appears in the reservation-only graphs (the old nt == 1 gate excluded them).
     // The band covers decode AND short prefill chunks: a <= HC_FUSED_MAX_TOKENS-token batch
     // cannot be told apart from a verify batch, and both must use the decode arithmetic.
@@ -1181,11 +1247,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         }
         ggml_tensor * mixed;
         if (planar) {
-            mixed = ggml_view_2d(ctx0, dst_t, n_embd, nt, ggml_row_size(GGML_TYPE_F32, n_embd), 0);
+            mixed = ggml_view_2d(ctx0, dst_t, n_embd, nt, ggml_row_size(dst_t->type, n_embd), 0);
         } else if (w_inject_f) {
             // mixed = the head of dst [n_embd]; inject = the tail [hc]
             mixed = ggml_view_2d(ctx0, dst_t, n_embd, nt,
-                    ggml_row_size(GGML_TYPE_F32, out_n), 0);
+                    ggml_row_size(dst_t->type, out_n), 0);
             // the head view is strided (its row also holds the inject tail), and the
             // batched consumers (build_moe_ffn) reshape their input, so the verify
             // band needs a contiguous copy; nt == 1 does not take that path, so the
@@ -1200,9 +1266,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         cb(mixed, "hc_mixed", il);
         if (inject && w_inject_f) {
             *inject = planar
-                ? ggml_view_2d(ctx0, dst_t, hc, nt, ggml_row_size(GGML_TYPE_F32, hc), ggml_row_size(GGML_TYPE_F32, n_embd*nt))
+                ? ggml_view_2d(ctx0, dst_t, hc, nt, ggml_row_size(dst_t->type, hc), ggml_row_size(dst_t->type, n_embd*nt))
                 : ggml_view_2d(ctx0, dst_t, hc, nt,
-                    ggml_row_size(GGML_TYPE_F32, out_n), ggml_row_size(GGML_TYPE_F32, n_embd));
+                    ggml_row_size(dst_t->type, out_n), ggml_row_size(dst_t->type, n_embd));
             cb(*inject, "hc_inject", il);
         } else if (inject) {
             *inject = nullptr;
@@ -1309,7 +1375,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     // nt == 0: reservation-only graph (see build_hc_mix)
     // a BF16-mixer model (its mixers run the fused op up to HC_BF16_MAX_TOKENS) fuses the combine over the same band
     const bool bf16_hc = model.hc_head_down != nullptr && model.hc_head_down->type == GGML_TYPE_BF16;
-    if (residual->type == GGML_TYPE_F32 && nt > 0 && nt <= (bf16_hc ? HC_BF16_MAX_TOKENS : HC_FUSED_MAX_TOKENS) && cparams.fused_hc_combine) {
+    const bool stream_ok = residual->type == GGML_TYPE_F32 ||
+        (residual->type == GGML_TYPE_BF16 &&
+         hc_combine_stream_supported(model, il, n_embd, hc, nt > 0 ? nt : 1, GGML_TYPE_BF16));
+    if (stream_ok && nt > 0 && nt <= (bf16_hc ? HC_BF16_MAX_TOKENS : HC_FUSED_MAX_TOKENS) && cparams.fused_hc_combine) {
         ggml_tensor * cur = ggml_hc_combine(ctx0, residual, block_out, inject, hc);
         cb(cur, "hc_combine", il);
         return cur;
@@ -3374,6 +3443,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
     ggml_tensor * top_k_kv = nullptr;
     if (qsa_sparse && mctx_cur->has_kv_pool()) {
+        const int64_t pool_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_seq + 1);
         if (n_tokens <= pool_band && mctx_cur->kv_pool_serves((uint32_t) n_tokens)) {
             top_k_kv = mctx_cur->build_kv_pool_resolve(ctx0, top_k, inp->get_k_idxs(), il);
             ggml_build_forward_expand(gf, top_k_kv);
@@ -3573,6 +3643,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         // batch that can be a verify is n_rs_seq + 1 (the rollback bound = the longest
         // enabled draft + 1), so the effective band is at least that wide; it is 1 without
         // speculation, which leaves the plain QSA_DECODE_BAND in charge.
+        const int64_t qsa_decode_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_seq + 1);
         if (shortcut && n_kv <= width) {
             build_qsa_store_k(mctx_hyb, cur, il);
         } else if (qsa_dense_decode_until > 0 && n_tokens <= qsa_decode_band && n_kv < qsa_dense_decode_until &&
@@ -4541,9 +4612,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
 
-    build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
     // no rollback depth (no speculator): one state row, one tail write
     const size_t row_size = ggml_row_size(conv_states_all->type, row_total);
+    ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
+            state_cols, channels, n_seqs,
+            conv_input->nb[1], conv_input->nb[2],
+            ggml_row_size(conv_input->type, conv_input->ne[0] - state_cols));
+
+    ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
+            state_cols * channels, n_seqs,
+            conv_states_all->nb[1],
+            kv_head * row_size);
+
+    // copy the strided tail straight into the row (one copy, a 2D memcpy on CUDA) instead of cont + cpy;
+    // LLAMA_CONV_TAIL_CONT=1 restores the intermediate contiguous copy for A/B
+    static const bool tail_cont = [] { const char * e = getenv("LLAMA_CONV_TAIL_CONT"); return e != nullptr && atoi(e) != 0; }();
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_cont ? ggml_cont(ctx0, tail) : tail, dst));
 
     return conv_input;
 }

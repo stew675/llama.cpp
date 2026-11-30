@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -250,15 +251,179 @@ static void test_server_prompt_cache_disk(testing & t) {
     const auto        state    = make_cache_state(n_tok, 1, 1000);
     const auto &      tokens   = state.prompt.tokens;
 
+    struct scoped_env_var {
+        std::string name;
+        bool        had_old = false;
+        std::string old_val;
+
+        scoped_env_var(const char * key, const char * val) : name(key) {
+            if (const char * prev = std::getenv(key)) {
+                had_old = true;
+                old_val = prev;
+            }
+            set_value(val);
+        }
+
+        ~scoped_env_var() {
+            set_value(had_old ? old_val.c_str() : nullptr);
+        }
+
+        void set_value(const char * val) const {
+#ifdef _WIN32
+            _putenv_s(name.c_str(), val ? val : "");
+#else
+            if (val != nullptr) {
+                setenv(name.c_str(), val, 1);
+            } else {
+                unsetenv(name.c_str());
+            }
+#endif
+        }
+    };
+
     {
         common_params params;
         const auto plain = server_prompt_cache_disk_compat(params, 1, std::nullopt);
+        t.assert_equal("compat id length", (size_t) 16, plain.size());
         t.assert_true("different target layout", server_prompt_cache_disk_compat(params, 2, std::nullopt) != plain);
+
+        {
+            common_params p = params;
+            p.split_mode = LLAMA_SPLIT_MODE_ROW;
+            t.assert_true("compat split_mode", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+        {
+            common_params p = params;
+            p.tensor_split[0] = 0.5f;
+            t.assert_true("compat tensor_split", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+        {
+            common_params p = params;
+            p.n_gpu_layers = 20;
+            t.assert_true("compat n_gpu_layers", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+        {
+            common_params p = params;
+            p.n_cpu_moe = 4;
+            t.assert_true("compat n_cpu_moe", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+        {
+            common_params p = params;
+            p.main_gpu = 1;
+            t.assert_true("compat main_gpu", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+        {
+            common_params p = params;
+            p.tensor_buft_overrides.push_back({ "blk\\.0\\.", nullptr });
+            t.assert_true("compat -ot override", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+        {
+            common_params p = params;
+            llama_model_kv_override ov = {};
+            ov.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+            std::snprintf(ov.key, sizeof(ov.key), "%s", "llama.rope.scaling.type");
+            std::snprintf(ov.val_str, sizeof(ov.val_str), "%s", "longrope");
+            p.kv_overrides.push_back(ov);
+            t.assert_true("compat kv_override", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+        {
+            common_params p = params;
+            p.n_batch = 1024;
+            t.assert_true("compat n_batch", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+        {
+            common_params p = params;
+            p.n_ubatch = 256;
+            t.assert_true("compat n_ubatch", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+        {
+            common_params p = params;
+            p.wmma_verify = -1;
+            t.assert_true("compat wmma_verify", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+            common_params p = params;
+            p.kv_region_pool = 1;
+            t.assert_true("compat kv_region_pool", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        {
+            common_params p = params;
+            p.kv_resident_cells = 4096;
+            t.assert_true("compat kv_resident_cells", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+
+        const char * const env_probes[] = {
+            "GGML_CUDA_DISABLE_FUSION",
+            "LLAMA_QSA_OFF",
+            "GGML_QSA_DERIVED_VIS",
+            "GGML_CUDA_MOE_KQ_F16",
+            "GGML_CUDA_MOE_KQ_F16_GLU",
+            "GGML_CUDA_MOE_KQ_I8_IQ",
+            "GGML_CUDA_MMB",
+            "GGML_CUDA_MMB_FP8",
+            "GGML_CUDA_MMB_TINY_BF16_XH",
+            "GGML_CUDA_MWR_EXACT",
+            "GGML_HIP_FA_BAND_WMMA_SPLIT",
+            "GGML_CUDA_PP_ATTN",
+            "GGML_CUDA_PP_ATTN_MIN_Q",
+            "GGML_CUDA_PREFILL_CHUNK",
+            "GGML_CUDA_FA_STAGE_CHUNK",
+            "GGML_CUDA_GDN_CHUNKED",
+            "GGML_CUDA_GDN_HILO",
+            "GGML_CUDA_GDN_TAIL",
+            "LLAMA_SEQPAR_GATHER_BF16",
+            "GGML_CUDA_AR_BF16_THRESHOLD",
+            "GGML_CUDA_AR_MIXED_CE_WIRE",
+            "GGML_CUDA_LIGHTNING_INDEXER4_GFX1201",
+            "LLAMA_DSV41_SPARSE",
+            "ROCBLAS_USE_HIPBLASLT",
+            "MOE_EXPERT_CACHE_MIB",
+            "MOE_EXPERT_CACHE_MIB_TOTAL",
+            "MOE_EXPERT_HEATMAP",
+            "MOE_EXPERT_PREFILL_IN_PLACE",
+            "MOE_HOST_POOL_MIB",
+            "GGML_CUDA_CUBLAS_WS_MIB",
+            "GGML_CUDA_ROCBLAS_DEVMEM_MIB",
+            "GGML_HIP_FA_TILE_GQA6_FOLD",
+            "GGML_CUDA_AR_MODULE",
+            "LLAMA_SPEC_ALIGN_WIDTH_BAND",
+            "LLAMA_SERVER_LAZY_IDLE_SLOTS",
+        };
+        for (const char * var : env_probes) {
+            scoped_env_var g(var, "1");
+            const auto with_1 = server_prompt_cache_disk_compat(params, 1, std::nullopt);
+            g.set_value("0");
+            const auto with_0 = server_prompt_cache_disk_compat(params, 1, std::nullopt);
+            t.assert_true(std::string("compat env ") + var, with_1 != with_0);
+        }
+        // r555 decoupled MOE_KQ_F16 (opt-in) vs MOE_KQ_I8_IQ (default-on): unset, "1", "0" all distinct
+        {
+            scoped_env_var g_f16("GGML_CUDA_MOE_KQ_F16", "1");
+            const auto f16_on = server_prompt_cache_disk_compat(params, 1, std::nullopt);
+            t.assert_true("compat MOE_KQ_F16=1 vs unset", f16_on != plain);
+            scoped_env_var g_iq("GGML_CUDA_MOE_KQ_I8_IQ", "0");
+            const auto f16_on_iq_off = server_prompt_cache_disk_compat(params, 1, std::nullopt);
+            t.assert_true("compat MOE_KQ_F16=1 + I8_IQ=0 distinct", f16_on_iq_off != f16_on);
+        }
+        t.assert_equal("compat restored after env probes", plain, server_prompt_cache_disk_compat(params, 1, std::nullopt));
+        {
+            scoped_env_var g("P559_UNRELATED_TEST_VAR", "1");
+            t.assert_equal("compat ignores unrelated env", plain, server_prompt_cache_disk_compat(params, 1, std::nullopt));
+        }
+
         params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
         const auto mtp = server_prompt_cache_disk_compat(params, 1, 2);
         t.assert_true("MTP without a separate draft model", mtp != plain);
         t.assert_true("MTP disabled at runtime", server_prompt_cache_disk_compat(params, 1, std::nullopt) != mtp);
         t.assert_true("different draft layout", server_prompt_cache_disk_compat(params, 1, 3) != mtp);
+        {
+            common_params p = params;
+            p.speculative.draft.kv_window = 4096;
+            t.assert_true("compat draft kv_window", server_prompt_cache_disk_compat(p, 1, 2) != mtp);
+        }
+        {
+            common_params p = params;
+            p.speculative.draft.n_ubatch = 256;
+            t.assert_true("compat draft n_ubatch", server_prompt_cache_disk_compat(p, 1, 2) != mtp);
+        }
     }
 
     {
@@ -396,6 +561,45 @@ static void test_server_prompt_cache_disk(testing & t) {
         server_prompt_cache_state loaded;
         t.assert_true("unused checkpoint bytes rejected", !scanned.load(tokens, 0, 100000, loaded));
         t.assert_true("invalid checkpoint removed", !fs::exists(path));
+
+        // 1-bit flip in main payload, drft payload, checkpoint payload, or header payload_hash
+        const auto flip_bit = [](const fs::path & p, std::streamoff off, std::ios::seekdir dir_from) {
+            std::fstream file(p, std::ios::binary | std::ios::in | std::ios::out);
+            file.seekg(off, dir_from);
+            char b = 0;
+            file.read(&b, 1);
+            b ^= 0x01;
+            file.seekp(off, dir_from);
+            file.write(&b, 1);
+        };
+
+        const std::streamoff off_main = 64 + (std::streamoff) (n_tok * sizeof(llama_token));
+        const std::streamoff off_drft = off_main + (std::streamoff) state.data.main.size();
+        const std::pair<const char *, std::pair<std::streamoff, std::ios::seekdir>> flip_cases[] = {
+            { "main payload bit flip",       { off_main + 16, std::ios::beg } },
+            { "drft payload bit flip",       { off_drft,      std::ios::beg } },
+            { "checkpoint payload bit flip", { -1,            std::ios::end } },
+            { "header checksum bit flip",    { 56,            std::ios::beg } },
+        };
+        for (const auto & [label, loc] : flip_cases) {
+            t.assert_true(std::string("save before ") + label, scanned.save(state));
+            flip_bit(path, loc.first, loc.second);
+            server_prompt_cache_state bad;
+            t.assert_true(std::string(label) + " rejected", !scanned.load(tokens, 0, 100000, bad));
+            t.assert_true(std::string(label) + " removed",  !fs::exists(path));
+        }
+
+        // legacy v2 file is rejected cleanly during scan
+        t.assert_true("save before version downgrade", scanned.save(state));
+        {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            const uint32_t old_version = 2;
+            file.seekp((std::streamoff) sizeof(uint32_t), std::ios::beg);
+            file.write((const char *) &old_version, sizeof(old_version));
+        }
+        server_prompt_cache_disk scanned_v2(dir.string(), compat, 0, false);
+        t.assert_true("legacy v2 file rejected during scan", scanned_v2.get_entries().empty());
+        t.assert_true("legacy v2 file removed", !fs::exists(path));
     }
 
     {
