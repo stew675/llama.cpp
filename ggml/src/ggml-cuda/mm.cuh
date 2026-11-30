@@ -129,6 +129,9 @@ struct ggml_cuda_mm_fusion_args_device {
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
 // tiny-K F32 matmul (mm.cu): the matmuls its kernel takes, and GGML_CUDA_TINY_K_MM (0 off, 1 on, 2 verify)
+bool ggml_cuda_mul_mat_tiny_k_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+int ggml_cuda_tiny_k_mode();
+// NemoChonk hyper-connection write (+ the read after it) in one kernel (mm.cu; matcher in ggml-cuda-try-fuse.cu)
 
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 
@@ -144,12 +147,33 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const g
         type == GGML_TYPE_NVFP4;
 }
 
+bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device);
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+        const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const ggml_tensor * swiglu = nullptr, bool swiglu_dense = false);
+
+// Dense SWIGLU -> MUL_MAT (prefill mmq): the down projection quantizes silu(gate) * up directly.
+void ggml_cuda_mul_mat_q_swiglu_dense(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * dst, const ggml_tensor * swiglu);
+
+void ggml_cuda_mul_mat_q_swiglu(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * swiglu);
+
+// `src0_0`/`src0_1`/`ids_o` (TODO #327): optional arena-backed replacements for the two expert tables and the
+// routing, as resolved by `moe_cache_fusion_serve()`.  Null keeps the graph's own (staged) tensors.
+void ggml_cuda_mul_mat_q_pair(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
+        const ggml_tensor * src0_0 = nullptr, const ggml_tensor * src0_1 = nullptr,
+        const ggml_tensor * ids_o = nullptr);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
 
+// The RDNA4 dense K-quant large-batch route's switch (PR #476): OFF when `ROCBLAS_USE_HIPBLASLT=0` (the
+// determinism control, and rocBLAS Tensile is not a win here) or `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` (the kill
+// switch).  Read by BOTH the routing decision in ggml_cuda_should_use_mmq() and the BF16 compute-type choice in
+// ggml_cuda_mul_mat_cublas(), so the A/B arm restores the pre-r483 arithmetic at both sites.
+bool ggml_cuda_rdna4_kquant_cublas();
 
 // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.
 // GGML_CUDA_MMQ_PREC, if set, replaces prec_requested. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).
@@ -160,3 +184,8 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
 
 // prec_requested: the src1 precision requested by the fused MUL_MATs.
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);
+
+int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+
+int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

@@ -219,6 +219,7 @@ size_t ggml_backend_buft_get_compute_margin_pct(ggml_backend_buffer_type_t buft)
         return buft->iface.get_compute_margin_pct(buft);
     }
     return 0;
+}
 
 ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_usage(ggml_backend_buffer_type_t buft, size_t size, enum ggml_backend_buffer_usage usage) {
     GGML_ASSERT(buft);
@@ -320,6 +321,7 @@ int64_t ggml_backend_dev_moe_heat_score(ggml_backend_dev_t dev, int layer, const
     return dev->iface.moe_heat_score(dev, layer, name, n_experts, host_bytes);
 }
 
+void ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct) {
 }
 ggml_backend_buffer_type_t ggml_backend_dev_gtt_store_open(ggml_backend_dev_t dev, size_t extent_bytes, const char * source) {
     if (dev == nullptr || dev->iface.gtt_store_open == nullptr) {
@@ -3384,6 +3386,7 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
         const double v = e != nullptr ? atof(e) : 0.0;
         return v > 0.0 ? v : 2.0;
     }();
+    float bw = 0.0f;
     if (backend->iface.stage_h2d_gbps != nullptr) {
         bw = backend->iface.stage_h2d_gbps(backend);
     }
@@ -3476,6 +3479,7 @@ static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched) {
     }
     static int64_t calibrated = -1;
     if (calibrated < 0) {
+        float bw = 0.0f;
         for (int b = 0; b < sched->n_backends; b++) {
             if (sched->backends[b]->iface.stage_h2d_gbps != NULL) {
                 bw = sched->backends[b]->iface.stage_h2d_gbps(sched->backends[b]);

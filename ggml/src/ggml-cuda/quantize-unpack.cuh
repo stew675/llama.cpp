@@ -4,6 +4,17 @@
 
 #include <cstdint>
 
+// Scale multiply for the k-quant and i-quant mmvq dot products. The operands are small (|dp4a sums| < 2^19,
+// scales/mins <= 6 bits), so the 24-bit multiply is exact. On AMD it is full rate, where the 32-bit
+// v_mul_lo_u32 the compiler otherwise emits is quarter rate; NVIDIA keeps the plain multiply.
+static __device__ __forceinline__ int ggml_cuda_mul_small(const int a, const int b) {
+#if defined(GGML_USE_HIP)
+    return __mul24(a, b);
+#else
+    return a * b;
+#endif
+}
+
 static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32) {
     const uint8_t * x8 = (const uint8_t *) x;
 
@@ -101,6 +112,28 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t s = v ^ p << 7;
     // broadcast over uint to allow for 0x08040201 / 0x80402010 as selectors
     return s * 0x01010101;
+}
+
+// CUDA's __byte_perm selects output byte i with the nibble at bits [4*i, 4*i+3] of the selector.
+// AMD's v_perm_b32 selects output byte i with the whole byte at bits [8*i, 8*i+7] of the selector,
+// so the four nibbles have to be expanded before the instruction can be used.  The HIP __byte_perm
+// is a private-memory union of four indexed byte loads, so every other i-quant table lookup already
+// goes through __builtin_amdgcn_perm; use the same instruction here.  Bit-identical by construction.
+static __device__ __forceinline__ int ggml_cuda_byte_perm(const int x, const int y, const int s) {
+#if defined(GGML_USE_HIP)
+    const uint32_t sel = ((uint32_t) s & 0x00000007u) | (((uint32_t) s & 0x00000070u) << 4) |
+                         (((uint32_t) s & 0x00000700u) << 8) | (((uint32_t) s & 0x00007000u) << 12);
+    return (int) __builtin_amdgcn_perm((uint32_t) y, (uint32_t) x, sel);
+#else
+    return __byte_perm(x, y, s);
+#endif
+}
+
+// sign-flips the 4 grid bytes selected by one nibble (shift 0 or 4) of the unpacked ksigns
+// all iq2/iq3 grid bytes are in [1, 127], so the negation (g ^ 0xFF) + 1 never carries into the next byte
+static __device__ __forceinline__ int apply_ksigns(const uint32_t grid, const uint32_t signs, const int shift) {
+    const uint32_t lsb = (((signs >> shift) & 0x0F) * 0x00204081) & 0x01010101;
+    return (grid ^ lsb*0xFF) + lsb;
 }
 
 static __device__ __forceinline__ int ggml_cuda_tq1_0_pack_digits4(const int dlo, const int dhi) {

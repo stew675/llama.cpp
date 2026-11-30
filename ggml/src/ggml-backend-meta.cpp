@@ -31,6 +31,7 @@
 // Cache the *value*, not the getenv() pointer: the MSVC CRT returns a buffer that the next getenv()
 // call overwrites, so a cached `const char *` can end up pointing at a different variable's value.
 #define GGML_ENV_STR(name) ([]() -> const char * { \
+}())
 
 struct ggml_backend_meta_device;
 struct ggml_backend_meta_buffer_type;
@@ -186,6 +187,7 @@ struct ggml_backend_meta_event_context {
 
 static void ggml_backend_meta_device_event_free(ggml_backend_dev_t /*dev*/, ggml_backend_event_t event) {
     auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
+    for (ggml_backend_event_t e : ev_ctx->simple_events) {
         ggml_backend_event_free(e);
     }
     delete ev_ctx;
@@ -212,6 +214,7 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     // ALL_GATHER is the meta backend's own collective (cross-device copies between the simple backends);
     // no simple backend has to implement it for the meta device to run it.
+    if (op->op == GGML_OP_ALL_GATHER) {
         return true;
     }
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
@@ -227,6 +230,31 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
 // is false here (the device iface defaults to no offload), so `ggml_backend_sched_backend_id_from_cur`
 // never places an offloaded node on this backend and `-sm tensor` silently executes the whole MoE on
 // the CPU.
+static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    if (meta_dev_ctx->simple_devs.empty()) {
+        return false;
+    }
+    // [TAG_META_OFFLOAD_MOE_ONLY]
+    // Only the host-resident *MoE expert* op, which is what this hook exists for: its weights are the
+    // ones the loader keeps in the host buffer (-ncmoe/-cmoe), and the split state of a MUL_MAT_ID is
+    // defined for a host weight.
+    //
+    // A *dense* op that has a host weight is a different situation: a CPU-offloaded layer (`-ngl` / a
+    // --fit that reduced n_gpu_layers) leaves the whole layer on the host, including its *state*
+    // (KV cache, GDN conv/ssm state).  The meta split-state model has no representation for a
+    // host-resident input of a split op (a GDN op reaches `handle_gated_delta_net`'s src_ss[5] assert,
+    // and a flash-attention op would fail the same way on a host KV), so claiming such an op aborts
+    // the context at the first wide prefill.  Upstream only offloads host-weight ops onto a *single*
+    // device (`-sm layer`), where the op and its state share one backend; the tensor split needs that
+    // design work first (issue #170).
+    if (op->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
+        [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_offload_op(simple_dev, op); });
+}
 
 static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
@@ -247,6 +275,12 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
     return true;
 }
 
+// wip/flash-next-prefill: the transport region's hooks, forwarded to the simple devices for the same reason as
+// the narrow-2 ones below -- the meta device owns no slab of its own.  This is LOAD-BEARING, not tidiness: the
+// ARM (`slab_stage_set`) is what makes a device's slab carve the region for a wide pass (and re-carve it after
+// the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
+// `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
+// gather or take the serial upload.
 static void ggml_backend_meta_device_slab_stage_set(ggml_backend_dev_t dev, bool arm) {
     ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
     for (ggml_backend_dev_t d : ctx->simple_devs) {
@@ -391,6 +425,8 @@ ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev,
 // `ggml_backend_meta_buffer_init_tensor_impl` uses to build each device's tensor (the split is
 // granularity-rounded, so it need not be even), and the byte size scales linearly with it because the
 // tensor is contiguous.
+size_t ggml_backend_meta_split_dev_bytes(const struct ggml_tensor * tensor,
+        const struct ggml_backend_meta_split_state * split_state, size_t n_devs, size_t dev) {
     if (tensor == nullptr || split_state == nullptr || dev >= n_devs) {
         return 0;
     }
@@ -3846,10 +3882,12 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * 
 
 static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    float bw = 0.0f;
         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
         if (simple_backend->iface.stage_h2d_gbps == nullptr) {
             return 0.0f;
         }
+        const float b = simple_backend->iface.stage_h2d_gbps(simple_backend);
         if (b <= 0.0f) {
             return 0.0f;
         }
