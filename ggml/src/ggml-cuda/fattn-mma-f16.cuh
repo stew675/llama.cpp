@@ -324,6 +324,7 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
     // The minimum granularity is 16 bytes.
+                    // padded slots gather row 0, the -inf mask removes their contribution
         // 1: max 32*16=512 bytes, 256 half
         // 2: max 16*16=256 bytes, 128 half
         // 3: max  8*16=128 bytes,  64 half

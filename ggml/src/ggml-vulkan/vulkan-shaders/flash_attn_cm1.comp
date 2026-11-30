@@ -546,6 +546,7 @@ void main() {
                     const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec));
                     [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
                         Lf[r + vec_idx] += Pf[vec_idx];
+                        if (i * Br + row + vec_idx < N && float(Pf[vec_idx]) != 0.0f) {
                             col_live[col] = 1;
                         }
                     }
@@ -626,6 +627,7 @@ void main() {
             // For quants we always preload via kvsh. For f16/bf16 we only preload when
             // alignment / bounds force it (otherwise we coopMatLoad direct from data_vv4).
             // A fully masked column (col_live[c] == 0) must never read V: masked cells
+            // would accumulate +-0.0 x V inexactly on gfx11 f16 WMMA and leak the sign
             // of whatever V the cell last held. Such columns are staged through kvsh
             // with their V zeroed instead of being loaded direct. The same applies to
             // sparse-inactive slots (USE_SPARSE), which stage_v already forced.

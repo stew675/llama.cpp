@@ -6,11 +6,14 @@ typedef short mmb_frag_t      __attribute__((ext_vector_type(16)));
 typedef short mmb_bf16_frag_t __attribute__((ext_vector_type(16)));
 typedef short mmb_f16_frag_t  __attribute__((ext_vector_type(16)));
 __global__ void mmb_cvt_f32_bf16(const float * __restrict__ x, uint16_t * __restrict__ y, const size_t n) {
+__device__ __forceinline__ float gm_mul_rn(const float a, const float b) { float r; asm("v_mul_f32_e32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b)); return r; }
+__device__ __forceinline__ float gm_mul_rn(const float a, const float b) { return __fmul_rn(a, b); }
 static mmb_ctx_state & mmb_state() {
 static const mmb_arch_cfg & mmb_cfg() {
 static const mmb_arch_cfg & mmb_cfg_for_device(int device) {
 static T mmb_policy(F resolve) {
 bool mmb_enabled() {
+int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_MIN_T"); return e ? atoi(e) : mmb_cfg_for_device(d).min_t; }); }
 bool mmb_down16_flag() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_DOWN16"); return e ? atoi(e) : mmb_cfg_for_device(d).down16; }) != 0; }
 void ggml_cuda_mmb_set_active_ctx(const ggml_backend_cuda_context * ctx) { g_mmb_active_ctx = ctx; }
 bool ggml_cuda_mmb_optimize_begin(const void * graph_key) {

@@ -58,6 +58,16 @@ static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const in
 }
 
 static __device__ __forceinline__ void dequantize_q4_nl(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_iq4_nl * x = (const block_iq4_nl *) vx;
+
+    const float d = x[ib].d;
+
+    const int vui = x[ib].qs[iqs];
+
+    // Same nibble layout as q4_0 (byte iqs carries elements iqs and iqs + QK4_NL/2) but the
+    //   codes index kvalues_iq4nl instead of being centred on 8.
+    v.x = d * kvalues_iq4nl[vui & 0xF];
+    v.y = d * kvalues_iq4nl[vui >> 4];
 }
 
 static __device__ __forceinline__ void dequantize_q4_1(const void * vx, const int64_t ib, const int iqs, float2 & v){
@@ -435,6 +445,57 @@ static __device__ __forceinline__ void dequantize_iq4_xs(const void * vx, const 
     for (int j = 0; j < 4; ++j) {
         y[j+ 0] = ggml_cuda_cast<dst_t>(d * kvalues_iq4nl[q4[j] & 0xf]);
         y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_iq4nl[q4[j] >>  4]);
+    }
+}
+
+// TQ1_0 / TQ2_0 (ternary) helpers.  The trit decoder lives here, in the F2 dequantize toolkit, because it is a
+// TYPE helper shared by this file's rows and by the TQ family's kernels (tq.cu) -- it moved out of common.cuh in
+// patch-restructure T4 (LAYER-MAP.md §5.2), where a header the rules file layers per symbol had it filed under the
+// kernel families.  tq.cu reads it DOWNWARD.
+// TQ1_0 (ggml-quants.c dequantize_row_tq1_0): the trit 0..2 of value e (0..255) of a block, the stored value being trit - 1.
+// qs[0..31] hold values 0..159 (digit e/32 of byte e%32), qs[32..47] values 160..239 (digit (e-160)/16 of byte
+// 32 + (e-160)%16), qh[0..3] values 240..255 (digit (e-240)/4 of byte (e-240)%4); digit n of byte b is
+// ((uint8_t) (b*3^n) * 3) >> 8.
+static __device__ __forceinline__ int ggml_cuda_tq1_0_trit(const block_tq1_0 * x, const int e) {
+    int b;
+    int n;
+    if (e < 160) {
+        b = x->qs[e % 32];
+        n = e / 32;
+    } else if (e < 240) {
+        b = x->qs[32 + (e - 160) % 16];
+        n = (e - 160) / 16;
+    } else {
+        b = x->qh[(e - 240) % 4];
+        n = (e - 240) / 4;
+    }
+    const int     p = n == 0 ? 1 : n == 1 ? 3 : n == 2 ? 9 : n == 3 ? 27 : 81;
+    const uint8_t q = (uint8_t) (b * p);
+    return ((uint16_t) q * 3) >> 8;
+}
+
+// TQ1_0 / TQ2_0 (ternary): 64 threads per block, 4 values each; value = (trit - 1) * d as in ggml-quants.c
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_tq1_0(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
+    const block_tq1_0 * x = (const block_tq1_0 *) vx + ib;
+
+    const float d = __half2float(x->d);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int e = tid + 64*k;
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_tq2_0(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
+    const block_tq2_0 * x = (const block_tq2_0 *) vx + ib;
+
+    // value 128*h + 32*l + m is bits 2l..2l+1 of qs[32*h + m]; thread tid takes byte tid
+    const int     h = tid / 32;
+    const int     m = tid % 32;
+    const uint8_t q = x->qs[tid];
+    const float   d = __half2float(x->d);
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        yy[128*h + 32*l + m] = ggml_cuda_cast<dst_t>((float) (((q >> (2*l)) & 3) - 1) * d);
     }
 }
 

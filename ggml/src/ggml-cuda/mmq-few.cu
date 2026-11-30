@@ -1197,7 +1197,10 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
     }
 }
 
+// 3..8 src1 columns).
+// Both therefore keep the pre-#32224 selection: with this false, ggml_cuda_mmq_few_min_ncols() falls through
 static bool mmq_few_use_wmma(const int cc) {
+    if (!GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4(cc)) {
 }
 
 static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {

@@ -715,6 +715,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * kv_rows = dst->src[5];
 
+    // A bias is legal here only in the INDEXED form: upstream's `set_bias` also expresses a dense K*Q
     if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
         return BEST_FATTN_KERNEL_NONE;
     }

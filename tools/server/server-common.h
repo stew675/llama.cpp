@@ -393,6 +393,7 @@ struct server_chat_params {
     std::string media_path;
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
+    std::string json_schema;                      // server : the --json-schema the output-format grammar was built from
 };
 
 // used by /completions endpoint

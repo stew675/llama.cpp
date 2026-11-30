@@ -5835,6 +5835,8 @@ struct ggml_tensor * ggml_flash_attn_qsa(
         struct ggml_tensor  * v,
         struct ggml_tensor  * idx,
         struct ggml_tensor  * mask,
+        float                 scale,
+        float                 logit_softcap,
         struct ggml_tensor  * cell_vis,
         struct ggml_tensor  * q_vis) {
     GGML_ASSERT(ggml_can_mul_mat(k, q));
@@ -5870,6 +5872,11 @@ struct ggml_tensor * ggml_flash_attn_qsa(
     }
 
     // permute(0, 2, 1, 3)
+    int64_t ne[4] = { v->ne[0], q->ne[2], q->ne[1], q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    float params[] = { scale, logit_softcap };
+    ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_FLASH_ATTN_QSA;
     result->src[0] = q;

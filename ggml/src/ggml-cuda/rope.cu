@@ -291,6 +291,7 @@ static __global__ void rope_multi(const T *            x,
 
     const int iw = i0 - n_offs; // relative idx
 
+    // it (upstream's helper) and keep the delivery's own property: the exponent is the same in every section arm,
     const float theta_pow  = powf(theta_scale, iw / 2.0f);
 
     const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;

@@ -3655,10 +3655,12 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * 
 
 static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    float bw = 0.0f;
         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
         if (simple_backend->iface.stage_h2d_gbps == nullptr) {
             return 0.0f;
         }
+        const float b = simple_backend->iface.stage_h2d_gbps(simple_backend);
         if (b <= 0.0f) {
             return 0.0f;
         }

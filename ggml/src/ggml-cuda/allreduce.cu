@@ -983,6 +983,7 @@ void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * us
     GGML_UNUSED(fn);
     GGML_UNUSED(user_data);
 }
+                                 const float * data, int64_t count) {
     GGML_UNUSED(device);
     GGML_UNUSED(stream);
     GGML_UNUSED(data);

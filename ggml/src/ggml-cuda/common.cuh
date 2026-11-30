@@ -197,6 +197,7 @@ static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
 // that the surrounding weight GEMMs need (see the WIP mmb-general notes).  __builtin_nontemporal_load
 // only accepts pointers to builtin scalar/vector types, so wrapper types (__half, bfloat16, float4,
 static __device__ __forceinline__ T ggml_cuda_nt_load(const T * p) {
+    if constexpr (std::is_same<T, float>::value) {
         return __builtin_nontemporal_load(p);
     } else {
         return *p;
@@ -537,6 +538,7 @@ static __device__ __forceinline__ ggml_cuda_thread_mask_t ggml_cuda_ballot(int p
 
 static __device__ __forceinline__ int ggml_cuda_popc(ggml_cuda_thread_mask_t x) {
     static_assert(sizeof(ggml_cuda_thread_mask_t) == 4 || sizeof(ggml_cuda_thread_mask_t) == 8, "unsupported thread mask type");
+    if constexpr (sizeof(ggml_cuda_thread_mask_t) == 4) {
         return __popc(x);
     } else {
         return __popcll(x);
@@ -604,7 +606,9 @@ struct ggml_cuda_unroll<1> {
 //     `row_bcast`+`wave_ror:1` on wave64.  The same butterfly with the offsets applied in the OPPOSITE
 //   * the plain `__shfl_xor` loop: every non-HIP backend, and what `-DGGML_HIP_NO_DPP_XOR` selects.  That
 // `only_lane0_is_used` is upstream's `ec3dac264` capability.  It is honoured by upstream's arm (the wave64
+// result -- a superset of "lane 0 only".  The choice is build-time on purpose: a device-side RUNTIME gate for
 // these reductions was implemented once and reproducibly wedged the FA prefill at ~4096 tokens with MTP
+// (`ENVIRONMENT.md` §14), so this is a compile-time gate and nothing here reads the environment.
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_WARP_REDUCE_UPSTREAM) && !defined(GGML_HIP_NO_DPP_XOR)
 #define GGML_CUDA_WARP_REDUCE_UPSTREAM 1
 #endif
@@ -634,21 +638,28 @@ template<typename T, int width, bool only_lane0_is_used = false>
 static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 #if defined(GGML_CUDA_WARP_REDUCE_UPSTREAM)
     // upstream's arm (ec3dac264) -- offsets applied 1,2,4,8,16
+    if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
         static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
         x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
+        if constexpr (width >= 4) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
         }
+        if constexpr (width >= 8) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x);
         }
+        if constexpr (width >= 16) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
         }
+        if constexpr (width == 64) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31>(x);
+            if constexpr (only_lane0_is_used) {
                 return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
             } else {
                 return ggml_cuda_shfl(x, 63, 64);
             }
         }
+        if constexpr (width == 32) {
             return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
         }
         return x;
@@ -823,6 +834,7 @@ inline constexpr bool ggml_cuda_dependent_false_v = false;
 
 template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
     static __device__ T reduce(T val) {
+        if constexpr(is_any<T, float, float2, half2, int>) {
             return warp_reduce_sum(val);
         } else {
             static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce sum");
@@ -830,6 +842,7 @@ template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
     }
 
     static __device__ T sentinel() {
+        if constexpr (std::is_same_v<T, float>) {
             return 0.0f;
         } else if constexpr (std::is_same_v<T, float2>) {
             return make_float2(0.0f, 0.0f);
@@ -845,6 +858,7 @@ template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
 
 template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
     static __device__ T reduce(T val) {
+        if constexpr (is_any<T, float, half2>) {
             return warp_reduce_max(val);
         } else {
             static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce max");
@@ -852,6 +866,7 @@ template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
     }
 
     static __device__ T sentinel() {
+        if constexpr (std::is_same_v<T, float>) {
             return -INFINITY;
         } else if constexpr (std::is_same_v<T, half2>) {
             return make_half2(-INFINITY, -INFINITY);
@@ -1003,16 +1018,53 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v,
 #if defined(GGML_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
 #define V_DOT2_F32_BF16_AVAILABLE
+#endif // defined(GGML_USE_HIP) && RDNA3/RDNA3.5/RDNA4 targets
+
+// Two BF16 products plus an FP32 add per instruction on RDNA3+; scalar FP32 math otherwise
 static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const nv_bfloat162 v, const nv_bfloat162 u) {
+#ifdef V_DOT2_F32_BF16_AVAILABLE
     asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(v), "v"(u));
 #else
     const float2 tmpv = make_float2(__bfloat162float(__low2bfloat16(v)), __bfloat162float(__high2bfloat16(v)));
     const float2 tmpu = make_float2(__bfloat162float(__low2bfloat16(u)), __bfloat162float(__high2bfloat16(u)));
     acc += tmpv.x * tmpu.x;
+    acc += tmpv.y * tmpu.y;
+#endif // V_DOT2_F32_BF16_AVAILABLE
+}
 
 // Pack the low (ll) or high (hh) 16 bits of two nv_bfloat162 into one nv_bfloat162.
 // Used to pair BF16 values from two consecutive KV rows for v_dot2_f32_bf16 in the PV phase.
 // The %2, %1 operand order was verified on RDNA3 (gfx1100), RDNA3.5 (gfx1151), and RDNA4 (gfx120x).
+static __device__ __forceinline__ nv_bfloat162 ggml_cuda_bf16_perm_ll(const nv_bfloat162 v0, const nv_bfloat162 v1) {
+#ifdef V_DOT2_F32_BF16_AVAILABLE
+    nv_bfloat162 dst;
+    asm volatile("v_perm_b32 %0, %2, %1, 0x05040100" : "=v"(dst) : "v"(v0), "v"(v1));
+    return dst;
+#else
+    uint32_t a, b, r;
+    memcpy(&a, &v0, sizeof(a));
+    memcpy(&b, &v1, sizeof(b));
+    r = (a & 0xFFFF) | (b << 16);
+    nv_bfloat162 dst;
+    memcpy(&dst, &r, sizeof(r));
+    return dst;
+#endif // V_DOT2_F32_BF16_AVAILABLE
+}
+
+static __device__ __forceinline__ nv_bfloat162 ggml_cuda_bf16_perm_hh(const nv_bfloat162 v0, const nv_bfloat162 v1) {
+#ifdef V_DOT2_F32_BF16_AVAILABLE
+    nv_bfloat162 dst;
+    asm volatile("v_perm_b32 %0, %2, %1, 0x07060302" : "=v"(dst) : "v"(v0), "v"(v1));
+    return dst;
+#else
+    uint32_t a, b, r;
+    memcpy(&a, &v0, sizeof(a));
+    memcpy(&b, &v1, sizeof(b));
+    r = ((a >> 16) & 0xFFFF) | (b & 0xFFFF0000);
+    nv_bfloat162 dst;
+    memcpy(&dst, &r, sizeof(r));
+    return dst;
+#endif // V_DOT2_F32_BF16_AVAILABLE
 }
 
 static __device__ __forceinline__ void ggml_cuda_mad(half2 & acc, const half2 v, const half2 u) {
@@ -1041,12 +1093,14 @@ static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * __restrict__ ds
         "The intent is for the parameter is only as a workaround if either one of the pointers is not properly aligned. "
         "If you use it to do more bytes per copy than ggml_cuda_max_cpy_bytes() the reads and writes may not be coalesced. "
         "Call ggml_cuda_memcpy_1 in a loop instead.");
+    if constexpr (alignment != 0) {
         static_assert(nbytes % alignment == 0, "bad alignment");
     }
     constexpr int nb_per_cpy = alignment == 0 ? nbytes : alignment;
 
 #pragma unroll
     for (int i = 0; i < nbytes/nb_per_cpy; ++i) {
+        if constexpr (nb_per_cpy == 1) {
             ((char *) dst)[i] = ((const char *) src)[i];
         } else if constexpr (nb_per_cpy == 2) {
             ((short *) dst)[i] = ((const short *) src)[i];
@@ -2812,9 +2866,21 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
 
 // BF16 src1 cache (GGML_CUDA_BF16_SRC1_CACHE=0: off), shared by the MMB / HC producers.
 static inline bool ggml_cuda_bf16_src1_cache_on() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_BF16_SRC1_CACHE"); return e == nullptr || atoi(e) != 0; }();
     return on;
 }
+
+// Producer-written BF16 src1 (GGML_CUDA_BF16_PRODUCER, default 1; 0: off; 2: also verify every hit against the
+// conversion it replaces, debug only, slow): the qwen4exp prefill producers of the cuBLAS/rocBLAS BF16 GEMM
+// activations (dsv4_hc_post_rms's xn, dsv4_hc_pre's mixed stream) write the RNE BF16 copy in the same pass and leave
+// it in bf16_src1_cache, so the GEMM skips its F32 -> BF16 pass.  The F32 output is always written too.
 static inline int ggml_cuda_bf16_producer_mode() {
+    static const int m = [] { const char * e = getenv("GGML_CUDA_BF16_PRODUCER"); return e == nullptr ? 1 : atoi(e); }();
+    return m;
+}
+
+// The qwen4exp prefill fusion DSV4_HC_POST -> RMS_NORM -> MUL(gamma) (norm.cu, ggml-cuda-try-fuse.cu).
+// GGML_CUDA_HC_POST_RMS=0 disables it (the unfused three-op chain, byte-identical output).
 static inline bool ggml_cuda_hc_post_rms_on() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_POST_RMS"); return e == nullptr || atoi(e) != 0; }();
     return on;
@@ -2839,6 +2905,8 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 // Whether a dense MUL_MAT over a quantized src0 will run as MMQ (defined in ggml-cuda.cu).
 bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
+// src[2+i] for MUL_MAT and src[3+i] for MUL_MAT_ID).  The delivery's fused arms (mmvq/mmq/mvf/MMB gate+up,
+// the +bias and +MUL folds) do not thread it into their kernels, so a SCALED matmul is not fused here: the
 static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
     return t != nullptr && (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(t, 0) != nullptr;
 }
@@ -2875,6 +2943,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // dense row concat (ggml_cuda_mul_mat_row_concat_try_fuse): up to two more weights over the same src1, their rows
     // appended after the rows of src0 in the same launch, each written to its own destination
     const ggml_tensor * cat_x[2] = { nullptr, nullptr };
     ggml_tensor * cat_dst[2] = { nullptr, nullptr };
@@ -2922,6 +2991,7 @@ struct ggml_cuda_mm_fusion_args_device {
     // RDNA2, mul_mat_vec_q_moe: walk the K-blocks once with the rows of a block side by side instead of one
     // (row, K-block) item at a time (set by the launch; GGML_CUDA_MOE_ROWS_ABREAST=0: off)
     bool moe_rows_abreast = false;
+    // GDN alpha/beta pair in one mmvf launch (ggml_cuda_gate_beta_bf16_try_fuse): rows >= gb_nrows read gb_x2 and
     // write gb_dst2; rows below write softplus(v + gb_dt[row]) * gb_a[row].
     const void * gb_x2 = nullptr;
     float * gb_dst2 = nullptr;
@@ -2935,10 +3005,12 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * cat_x[2] = { nullptr, nullptr };
     float * cat_dst[2] = { nullptr, nullptr };
     uint32_t cat_row[2] = { 0, 0 };
+    // mixed-type row concat (RDNA4, ggml_cuda_mmvq_cat2_ok): cat_x[cat2_k] has type cat2_type and row stride cat2_stride_row
     // (blocks); its row blocks run that type's kernel body (-1: every segment has the launch's type)
     int       cat2_k          = -1;
     ggml_type cat2_type       = GGML_TYPE_COUNT;
     uint32_t  cat2_stride_row = 0;
+    // shared-expert gate (ggml_cuda_shexp_gate_sigmoid_try_fuse): one weight row, every block computes the gate dot g[t],
     // then block b writes sma_dst[t][i] = sma_y[t][i] + sma_x[t][i] * sigmoid(g[t]) for its slice of i
     const float * sma_x = nullptr;
     const float * sma_y = nullptr;

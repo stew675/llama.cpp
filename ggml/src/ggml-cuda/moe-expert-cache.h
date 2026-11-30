@@ -26,4 +26,5 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
 size_t moe_cache_repair_copy(const struct ggml_tensor * weight_cpy, int device, void * stream);
 int64_t moe_cache_pass_end(int device);
 bool moe_cache_serves_in_place(const struct ggml_tensor * weight, int64_t n_tok, int device);
+enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_status status, int kind);
 void moe_cache_init(int device);   // lazy, per device; safe to call repeatedly

@@ -190,6 +190,7 @@ void ggml_backend_cuda_stage_d2d(ggml_backend_t backend, void * dst, const void 
 
 // The per-device H2D calibration cache.  File scope (not function statics) so the read-only peek below can share
 // it: a link-dependent policy asks "what does THIS device's link measure" without ever forcing the 512 MiB probe.
+static float g_h2d_bw[GGML_CUDA_MAX_DEVICES];
 static bool  g_h2d_done[GGML_CUDA_MAX_DEVICES] = {};
 
 static float cuda_h2d_gbps(int dev) {
@@ -199,6 +200,7 @@ static float cuda_h2d_gbps(int dev) {
     // Cache (a 64 MiB probe reads ~25 GB/s on a x4 link because the L3 serves it).  Timed with a
     // synchronous copy so it needs no event API (this toolchain does not alias cudaEventCreate /
     // cudaEventElapsedTime).
+    float * bw   = g_h2d_bw;
     bool  * done = g_h2d_done;
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return 0.0f; }
     if (done[dev]) {
@@ -238,6 +240,7 @@ static float cuda_h2d_gbps(int dev) {
     const int64_t t1 = ggml_time_us();
 
     const double sec = double(t1 - t0) / 1e6;
+    bw[dev] = sec > 0.0 ? float(3.0*double(sz)/1e9 / sec) : 0.0f;
     GGML_LOG_INFO("%s: H2D bandwidth calibration: %.1f GB/s (%zu MiB x3 in %.2f ms, from %s)\n", __func__, double(bw[dev]), sz >> 20, 1000.0*sec, d_slab ? "the slab arena" : "cudaMalloc");
     if (d_slab) {
         ggml_cuda_slab_arena_free(dev, d, sz);
@@ -273,6 +276,7 @@ float ggml_cuda_device_h2d_gbps(int device) {
 // The probe is small (a 2 MiB pinned source, `GGML_SCHED_STAGE_FILL_MIB`) and FORCED, because its consumer -- the
 // the scheduler's lazy 512 MiB calibration.  The buffers are allocated and released inside the call: 4 MiB of
 // transient VRAM, no slab interaction (there is no slab yet), no retained allocation.
+static float g_h2d_fill_bw[GGML_CUDA_MAX_DEVICES];
 
 float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
@@ -315,6 +319,7 @@ float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
     } else {
         best = (double) piece / ((double) med * 1.0e3);   // bytes / us -> GB/s
     }
+    g_h2d_fill_bw[device] = float(best);
     GGML_LOG_INFO("%s: device %d: H2D FILL rate calibration: %.1f GB/s at %.1f MiB per copy (%s, median of 5: "
                   "%lld/%lld/%lld/%lld/%lld us) -- the staged transport's granularity, not the 512 MiB link "
                   "ceiling\n", __func__, device, best, (double) piece / 1048576.0,

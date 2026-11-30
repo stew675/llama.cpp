@@ -358,7 +358,9 @@ int main() {
             spec_axis(ss, GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             char name[64];
             snprintf(name, sizeof(name), "mirrored-whole-%dd", ndev);
+            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {512, 16}, ss, 0, 512*16*sizeof(float)));
             snprintf(name, sizeof(name), "mirrored-subwindow-%dd", ndev);
+            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {512, 16}, ss, 3*512*sizeof(float), 5*512*sizeof(float)));
         }
     }
 

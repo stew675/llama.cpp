@@ -2394,6 +2394,7 @@ extern "C" {
             struct ggml_tensor * bias_idxs),
             "use ggml_flash_attn_ext_set_bias instead");
     // Frontend hint: attention ops are distributed across devices (tensor split / tensor parallel).
+    // The CUDA/HIP FA chooser uses it to select an RDNA WMMA ncols2 that is per-GPU-bandwidth
     // friendly instead of compute-optimal for a whole card.  Set once per context; default false.
     GGML_API void ggml_set_fa_tensor_parallel(bool enable);
     GGML_API bool ggml_get_fa_tensor_parallel(void);
@@ -2418,9 +2419,12 @@ extern "C" {
             struct ggml_tensor  * v,
             struct ggml_tensor  * idx,
             struct ggml_tensor  * mask,
+            float                 scale,
+            float                 logit_softcap,
             struct ggml_tensor  * cell_vis,
             struct ggml_tensor  * q_vis);
 
+    // attach the packed-block K/V layouts the qsa3 (packed-block WMMA) prefill kernel reads.
     // Both must be the F16 tensors built by the reshape/permute/cont pack helpers; passing
     // NULL,NULL restores the VEC kernel (the packed srcs are optional).
     // HC_MIX output layout: planar stores the n_tokens mixed rows first, then the n_tokens inject rows
@@ -2544,6 +2548,10 @@ extern "C" {
             int                   n_ctx_orig,
             float                 freq_base,
             float                 freq_scale,
+            float                 ext_factor,
+            float                 attn_factor,
+            float                 beta_fast,
+            float                 beta_slow,
             // block-vector pool view [idx_dim, n_blocks, n_stream] (rows < the limit
             // hold pre-normed+rotated vectors and are dotted directly instead of being
             // pooled from the raw cache), src7 = I32 [2*n_stream] host range leaf with

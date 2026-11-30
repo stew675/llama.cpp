@@ -365,6 +365,7 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
         default:
             GGML_ASSERT(false && "fatal error");
     }
+// from below, op param 0) or, since upstream 51ab45e3c, SCALE with scale 1 whose bias is ADDED
 }
 
 void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
@@ -449,3 +450,4 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+                                  const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)

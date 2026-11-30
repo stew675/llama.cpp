@@ -507,6 +507,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 
                 }
 
+                        const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
             }
         }
 
@@ -652,6 +653,7 @@ static __global__ void flash_attn_tile(
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias) {
 #ifdef FLASH_ATTN_AVAILABLE
+    // element, which is what the byte-addressed native loader converts from as well.
 
     const half   * GGML_CUDA_RESTRICT mask   = mask_ptr;
     const float  * GGML_CUDA_RESTRICT sinks  = sinks_ptr;
@@ -699,6 +701,7 @@ static __global__ void flash_attn_tile(
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     const float2 * Q_f2 = Q + s03*sequence + s02* head0;
     // The strides arrive divided by the instance's own element size (upstream's typed contract), so
+    // the typed pointers index in T_K / T_V elements and the byte-addressed native operands multiply
 
     const half * maskh = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
 
@@ -1046,6 +1049,7 @@ void ggml_cuda_flash_attn_ext_tile_case(ggml_backend_cuda_context & ctx, ggml_te
 
 void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// themselves are byte-identical either way.  A pair the configuration does not compile is a
     template void ggml_cuda_flash_attn_ext_tile_case                                \
 
     extern template void ggml_cuda_flash_attn_ext_tile_case                         \
