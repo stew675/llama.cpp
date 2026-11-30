@@ -62,6 +62,7 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 
+
 struct quantize_state_impl;
 
 LLAMA_API quantize_state_impl * llama_quant_init(
@@ -142,6 +143,7 @@ LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
@@ -173,6 +175,7 @@ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
+
 
 // sequence state layout and RoPE settings, independent of the tokens in the context
 // callers must also check the model weights and adapters

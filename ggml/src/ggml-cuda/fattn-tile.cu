@@ -86,6 +86,7 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
                           (GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0);
     if (!compiled || K->ne[0] % ggml_blck_size(K->type) != 0 || V->ne[0] % ggml_blck_size(V->type) != 0) {
         return false;
+    if constexpr (GGML_CUDA_FA_##TK##_##TK) {                                                        \
     }
 
 #ifdef GGML_USE_HIP

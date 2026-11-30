@@ -491,6 +491,7 @@ struct llama_model_nanbeige : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
+
     int  n_loops = 1;
     int  n_layer_phys = 0;
     bool skip_loop_final_norm = false;
@@ -3289,6 +3290,11 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        ggml_tensor * build_layer_attn_no_mem(
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il);
+
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -3313,6 +3319,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,

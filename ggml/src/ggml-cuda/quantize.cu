@@ -680,6 +680,8 @@ static __global__ void quantize_mmq_q8_1(
                 y[ib].d2s6[2 + iqs/16] = sum;
                 if (iqs % 64 == 0) {
                     y[ib].d2s6[iqs/64] = d;
+#pragma unroll
+            } else {
                 }
             }
         } else if (iqs % 32 == 0) {
@@ -1370,6 +1372,12 @@ void quantize_mmq_few_id_q8_1_cuda(
     });
 }
 
+        case MMQ_Q8_1_DS_LAYOUT_D4:
+            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D4, false, true>
+        case MMQ_Q8_1_DS_LAYOUT_DS4:
+            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_DS4, false, true>
+        case MMQ_Q8_1_DS_LAYOUT_D2S6:
+            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D2S6, false, true>
 // scatter=true reuses the quant kernel: grid over tokens, ids = inverse map (token slot -> compact row)
 template <typename src_t>
 static void quantize_scatter_mmq_q8_1_cuda(

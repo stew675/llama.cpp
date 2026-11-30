@@ -17,6 +17,7 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
 #endif
 }
 
+int64_t ggml_cuda_mmvf_block_size(const int64_t ncols, const int cc, const int warp_size) {
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
     typename T_y = float, typename T_dst = float>
 static __global__ void mul_mat_vec_f(
@@ -25,10 +26,10 @@ static __global__ void mul_mat_vec_f(
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const int ids_stride) {
+        const int ids_stride, const int nrows) {
     static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
         (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 src1 needs BF16 or FP8 weights");
     static_assert(std::is_same_v<T_dst, float> || (std::is_same_v<T_dst, nv_bfloat16> &&
-        (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 dst needs BF16 or FP8 weights");
     using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>; // a pair of src1 values
 
     const T       * GGML_CUDA_RESTRICT x   = x_ptr;
@@ -93,7 +94,6 @@ static __global__ void mul_mat_vec_f(
             // a BF16 result can have a BF16 bias (e.g. the residual), MUL_MAT_ID gets an F32 one
             use_bias_bf16 = use_bias && fusion.x_bias_type == GGML_TYPE_BF16;
             use_bias      = use_bias && !use_bias_bf16;
-        }
         use_gate_bias = fusion.gate_bias != nullptr;
         if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
             use_scale = fusion.x_scale != nullptr;
@@ -372,6 +372,8 @@ static __global__ void mul_mat_vec_f(
     ggml_cuda_pdl_lc();
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
+                // ncols_dst > 1 by construction here, so every one of the first ncols_dst lanes is a consumer
+#pragma unroll
         sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
 
         if constexpr (has_fusion) {
@@ -408,10 +410,11 @@ static __global__ void mul_mat_vec_f(
         }
     }
 
+        // sigmoid_mul_add_f32 (unary.cu) on the gate the plain kernel would store: the same op_sigmoid of the same
+        // value, the product rounded before the add.  This block's slice of every token's row.
     if (tid >= ncols_dst) {
         return;
     }
-
     float value = sumf[tid];
 
     if constexpr (has_fusion) {
@@ -468,6 +471,7 @@ static __global__ void mul_mat_vec_f(
     if constexpr (!std::is_same_v<T, ggml_fp8_e4m3_t>) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale);
     }
+}
 }
 
 #if !defined(GGML_USE_HIP)
@@ -548,15 +552,13 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
 
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
     typename T_dst = float>
-static void mul_mat_vec_f_switch_fusion(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
-        const int64_t ncols, const uint3 nchannels_y,
-        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
-        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
-        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const dim3 & block_dims, const dim3 & block_nums, const int nbytes_shared, const int ids_stride, const cudaStream_t stream) {
 
     const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, nbytes_shared, stream};
+
+    if (fusion.gb_x2 != nullptr) {
+    }
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
         fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
@@ -1156,4 +1158,6 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
         default:
             return false;
     }
+}
+int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 }

@@ -124,11 +124,20 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         list(APPEND SRCS "${SRC}")
 
         file(GLOB TILE_SRCS "${DIR}/template-instances/fattn-tile-instance-${COMBINATION}-*.cu")
+        # (option 1, the maintainer's priority) is typed instances for both families, so the mma
+        # family's runtime K/V dispatch is gone with its untyped names -- its files carry the
         list(APPEND SRCS ${TILE_SRCS})
+        if (NOT MMA_SRCS)
+            message(FATAL_ERROR "FlashAttention: no mma instance TUs for ${COMBINATION}")
+        endif()
+        # fetch-ahead kernels), each its own TU
+        list(APPEND SRCS ${BAND_SRCS})
+    endforeach()
 
         file(GLOB MMA_SRCS "${DIR}/template-instances/fattn-mma-f16-instance-${COMBINATION}-*.cu")
         list(APPEND SRCS ${MMA_SRCS})
     endforeach()
+    list(APPEND SRCS ${GQA6_SRCS})
 
     set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)
 endfunction()

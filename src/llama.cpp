@@ -205,6 +205,8 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 LLAMA_LOG_ERROR("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices\n", __func__);
                 return false;
             }
+                return false;
+            }
 
             LLAMA_LOG_INFO("%s: creating a Meta device for tensor parallelism from %zu devices:\n", __func__, devs.size());
             for (size_t i = 0; i < devs.size(); ++i) {
@@ -438,6 +440,8 @@ static struct llama_model * llama_model_load_from_file_impl(
             llama_model_free(model);
         }
         return nullptr;
+    }
+
     }
 
     return model;

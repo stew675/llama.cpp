@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-rdna-host.cuh"
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
@@ -150,9 +151,69 @@ static int ggml_cuda_mmq_get_J_best(
         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
         int * nthreads_best = nullptr) {
     int J_best        = 0;
+static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, const int cc, const size_t smpbo,
+        int & J_best, int & nthreads_best) {
+    J_best = 0;
+    nthreads_best = 0;
     int ntiles_J_best = INT_MAX;
 
     for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+    // RDNA3.5 and RDNA4 (as in r49's mul_mat_q_switch_J: mmq_routed_compact_arch_ok); RDNA4 gets the IQ-type bands
+    if (!has_gate && has_ids && mmq_rdna3_5_id_n_experts_ok(nchannels_y) && mmq_routed_compact_arch_ok(cc) && !fallback) {
+        // RDNA3.5 mul_mat_id: pick the J width from the rows-per-expert range instead of the generic
+        // tile-count loop (which sizes J to the flattened row count and leaves every per-expert tile
+        // mostly empty). Mirrors halo-box/strix-llama.cpp mmq_rdna3_5_id_get_J (gfx1151-measured).
+        if ((type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_XXS) &&
+                (ncols_dst + nchannels_y - 1) / nchannels_y == 48) {
+            constexpr int J_rdna3_5 = 48;
+            const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J_rdna3_5, fallback, cc, prec_src1);
+            if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
+                J_best = J_rdna3_5;
+                nthreads_best = config.nthreads;
+                ntiles_J_best = 1;
+            }
+        } else {
+            const int64_t rows_per_expert = (ncols_dst + nchannels_y - 1) / nchannels_y;
+            const bool use_j48_128e = mmq_rdna3_5_id_use_j48_128e(type, nchannels_y, rows_per_expert);
+            int J_rdna3_5 = use_j48_128e ? 48 : mmq_rdna3_5_id_get_J(type, rows_per_expert, GGML_CUDA_CC_IS_RDNA4(cc));
+            // read once: this runs for every MUL_MAT(_ID) and getenv() is expensive on Windows
+            static const int q6_compact_j = [] {
+                const char * env = getenv("GGML_Q6_COMPACT_J");
+                return env != nullptr ? atoi(env) : -1;
+            }();
+            if (type == GGML_TYPE_Q6_K && q6_compact_j >= 0) {
+                J_rdna3_5 = q6_compact_j;
+            }
+            if (J_rdna3_5 != 0) {
+                const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J_rdna3_5, fallback, cc, prec_src1);
+                if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
+                    J_best = J_rdna3_5;
+                    nthreads_best = config.nthreads;
+                    ntiles_J_best = 1;
+                }
+            }
+        }
+    }
+
+    // GGML_CUDA_MMQ_J_MAX caps the maximum tile width considered (block 04's A/B perf knob;
+    // a value < 8 is ignored).  Read once: this runs for every MUL_MAT(_ID).
+    static const int mmq_j_max = [] {
+        const char * env = getenv("GGML_CUDA_MMQ_J_MAX");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    int J_cap = 128;
+    if (mmq_j_max >= 8) {
+        J_cap = std::min(J_cap, mmq_j_max);
+    }
+    if (has_gate) {
+        // The fused gate+up kernel keeps two accumulators live; J_max_gate is per-type, measured
+        // on RDNA4 (gfx1151/gfx1100 validation 2026-09-05).
+        const int J_max_gate = (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc))
+               type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? 96 :
+            : 128;
+        J_cap = std::min(J_cap, J_max_gate);
+    }
+
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
@@ -164,22 +225,31 @@ static int ggml_cuda_mmq_get_J_best(
 
         const int ntiles_x = (ncols + config.J - 1) / config.J;
 
+        const int ntiles_x = (ncols_opt + config.J - 1) / config.J;
         if (ntiles_x < ntiles_J_best) {
             J_best = J;
             if (nthreads_best) {
                 *nthreads_best = config.nthreads;
             }
+            nthreads_best = config.nthreads;
             ntiles_J_best = ntiles_x;
         }
     }
     return J_best;
 }
 
+void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
+                              const ggml_tensor * ids_o) {
+}
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * swiglu, bool swiglu_dense) {
+    // D105 / T-33: the fused GLU arms below quantize silu(gate) * up through const float * operands
+    // (quantize_mmq_q8_1_glu_cuda / _swiglu_cuda are F32-only), so a BF16 src1 must not reach them.
+    GGML_ASSERT((!swiglu && !swiglu_dense) || src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
-    GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
+    GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
@@ -187,6 +257,15 @@ void ggml_cuda_mul_mat_q(
     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
     ggml_cuda_mm_fusion_args_device fusion_device = {};
     if (fusion) {
+        // Bias/scale are the dense arm's (upstream #29948) only.  `ids` is NOT dense-only: the routed
+        // arm below (ggml_cuda_mul_mat_q_switch_type_gate, has_gate) reads both expert weight tables
+        // with the ids mapping, which is how block 08's MoE gate/up+GLU prefill fusion calls this.
+        // Upstream's assert dropped that arm at the r138 re-base and aborted on every model it fired
+        // on (issue #241); a routed call can never reach the dense interleaved kernel because the ids
+        // branch below only ever dispatches the has_gate kernel.
+        // The narrowing is the GATE arm's, so it lives inside `if (gate)` below: upstream's fused-scale
+        // arm (#26048, nvfp4 w_s) calls this with gate == nullptr and x_scale set, and the r277 form
+        // (`GGML_ASSERT(gate && ...)`) aborted that call.
         GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias);
         // NVFP4 weight scales (only applied for NVFP4): one value per tensor, or one per expert with ids.
         for (const ggml_tensor * scale : { fusion->x_scale, fusion->gate_scale }) {
@@ -194,7 +273,8 @@ void ggml_cuda_mul_mat_q(
                 ggml_nelements(scale) == (ids ? src0->ne[2] : 1)));
         }
         if (gate) {
-            GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
+            // The delivery's gate-arm narrowing (issue #241); it subsumes upstream's both-or-neither form.
+            GGML_ASSERT(!fusion->x_scale && !fusion->gate_scale);
             GGML_ASSERT(gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
             fusion_device.gate       = gate->data;
             fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
@@ -213,6 +293,8 @@ void ggml_cuda_mul_mat_q(
     const int    id    = ggml_cuda_get_device();
     const int    cc    = ggml_cuda_info().devices[id].cc;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+    // halo-box merge (gated): chunk the q8_1 mmq-feed quantize on gfx1151 (see quantize.cuh)
+    const int q8_1_chunks = ggml_cuda_quantize_mmq_q8_1_n_chunks(cc);
 
     const size_t ts_src0 = ggml_type_size(src0->type);
     const size_t ts_src1 = ggml_type_size(src1->type);
@@ -223,11 +305,24 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
+    // The swiglu (down-projection fold) sources are a different pair from the fused gate weight above.
+    const ggml_tensor * swiglu_gate = swiglu ? swiglu->src[0] : nullptr;
+    const ggml_tensor * swiglu_up   = swiglu ? swiglu->src[1] : nullptr;
+    if (swiglu && swiglu_dense) {
+        GGML_ASSERT(!ids && swiglu_gate && swiglu_gate->type == GGML_TYPE_F32 &&
+                    (swiglu_up == nullptr || swiglu_up->type == GGML_TYPE_F32));
+        GGML_ASSERT(src1->ne[2] == 1 && src1->ne[3] == 1);
+    } else if (swiglu) {
+        GGML_ASSERT(src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_IQ4_NL);
+        GGML_ASSERT(swiglu_gate && swiglu_up && swiglu_gate->type == GGML_TYPE_F32 && swiglu_up->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_are_same_shape(swiglu_gate, swiglu_up) && ggml_are_same_shape(swiglu_gate, src1));
+    }
+
     const char  * src0_d = (const char  *) src0->data;
-    void        *  dst_d =                  dst->data;
+    float       *  dst_d = (float       *)  dst->data;
 
     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
-    for (const ggml_tensor * t : { src0, gate }) {
+    for (const ggml_tensor * t : { src0, gate, swiglu_gate }) {
         if (t && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
             const size_t size_data  = ggml_nbytes(t);
             const size_t size_alloc = ggml_backend_buffer_get_alloc_size(t->buffer, t);
@@ -261,9 +356,11 @@ void ggml_cuda_mul_mat_q(
     int nthreads_best = 0;
     {
         int64_t ncols_opt = ne11;
+        int64_t ncols_dst = ne11;
         if (ids) {
             const int64_t n_expert_used = ids->ne[0];
             ncols_opt = ne12;
+            ncols_dst = ne12 * n_expert_used;
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
@@ -272,10 +369,25 @@ void ggml_cuda_mul_mat_q(
                 ncols_opt = ncols_opt <= 8 ? 16 : 32;
             }
         }
-
-        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+        ggml_cuda_mmq_select_J(src0->type, fallback, cc, smpbo, prec_src1, ncols_opt,
+            /*has_ids=*/ids != nullptr, /*nchannels_y=*/ids != nullptr ? ne02 : 1, ncols_dst,
+            /*has_gate=*/(fusion != nullptr && fusion->gate != nullptr), J_best, nthreads_best);
+        if (!ids && !fallback && GGML_CUDA_CC_IS_RDNA4(cc) && src0->type == GGML_TYPE_Q8_0 && prec_src1 == GGML_PREC_Q8 && J_best == 128) {
+            const int ncu = ggml_cuda_info().devices[id].nsm * 2;
+            if (((ne01 + 127) / 128) * ((ne11 + 127) / 128) < ncu) {
+                const ggml_cuda_mmq_config c64 = ggml_cuda_mmq_get_config(src0->type, 64, fallback, cc, prec_src1);
+                if (c64.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c64, cc) <= smpbo) {
+                    J_best = 64;
+                    nthreads_best = c64.nthreads;
+                }
+            }
+        }
     }
     GGML_ASSERT(J_best > 0);
+
+    // A weight that fits a few row tiles (the 48-row ssm_alpha/ssm_beta of a gated delta net) gets only a few tiles at
+    // the widest J and leaves most of the GPU idle. On RDNA4 the narrowest tile is then 2-3x faster (512 columns).
+    // Each output still sums its K blocks in the same order, so the result does not change.
 
     // A tile of size J can read in at most J - 1 extra columns.
     // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
@@ -304,9 +416,24 @@ void ggml_cuda_mul_mat_q(
                 quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
+            } else if (swiglu && swiglu_dense) {
+                // gate/up: the two GLU sources, or the two halves of one (swapped picks which is the gate)
+                const bool split = swiglu_up != nullptr;
+                const int32_t swapped = ggml_get_op_params_i32(swiglu, 1);
+                const float * gate_d = (const float *) swiglu_gate->data + (split ? 0 : (swapped ? ne10 : 0));
+                const float * up_d   = split ? (const float *) swiglu_up->data : (const float *) swiglu_gate->data + (swapped ? 0 : ne10);
+                quantize_mmq_q8_1_glu_cuda(gate_d, up_d, src1_q8_1.get(), src0->type, ne10,
+                    swiglu_gate->nb[1] / sizeof(float), (split ? swiglu_up->nb[1] : swiglu_gate->nb[1]) / sizeof(float),
+                    ne10_padded, ne11, q8_1_chunks, stream);
+            } else if (swiglu) {
+                quantize_mmq_q8_1_swiglu_cuda(
+                    (const float *) swiglu_gate->data, (const float *) swiglu_up->data, nullptr, src1_q8_1.get(), src0->type,
+                    ne10, ne10_padded, ne11 * ne12 * ne13, /*logical_n1=*/1,
+                    swiglu_gate->nb[1] / sizeof(float), swiglu_gate->nb[1] / sizeof(float),
+                    swiglu_up->nb[1] / sizeof(float), swiglu_up->nb[1] / sizeof(float), stream);
             } else {
                 quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
-                                       ne11, ne12, ne13, stream);
+                                       ne11, ne12, ne13, q8_1_chunks, stream);
             }
             CUDA_CHECK(cudaGetLastError());
         }
@@ -318,8 +445,8 @@ void ggml_cuda_mul_mat_q(
         const int64_t s13 = ne12*s12;
 
         const mmq_args args = {
-            src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d, dst->type,
-            src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
+            src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d,
+            src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr, nullptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
@@ -341,6 +468,8 @@ void ggml_cuda_mul_mat_q(
 
     const int ntj = ggml_cuda_mm_ids_n_tiles(ne02, ne_get_rows, J_best);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+    // the routed-compact dispatch keys on the per-expert compact column bounds; the same compaction emits them
+    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
@@ -351,9 +480,19 @@ void ggml_cuda_mul_mat_q(
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
+        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(), expert_bounds.get(),
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, stream);
         CUDA_CHECK(cudaGetLastError());
+    }
+
+    // routed-expert GEMM (mmq-moe-kq-f16.cuh): the default-on exact INT8-WMMA k-quant path (opt-in f16 with `GGML_CUDA_MOE_KQ_F16=1`) for a Q4_K / Q5_K / Q6_K expert matrix, and the default-on exact INT8-WMMA IQ path
+    {
+        const ggml_tensor * w0[1] = { src0 };
+        ggml_tensor * d0[1] = { dst };
+        if (ggml_cuda_moe_kq_f16_mul_mat_id(ctx, w0, d0, 1, src1, n_expert_used, ids_dst.get(), expert_bounds.get(),
+                !swiglu && !use_native_fp4 && !fusion && GGML_CUDA_CC_IS_RDNA4(cc), stream)) {
+            return;
+        }
     }
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
@@ -382,12 +521,18 @@ void ggml_cuda_mul_mat_q(
                 quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
+        } else if (swiglu) {
+            quantize_mmq_q8_1_swiglu_cuda(
+                (const float *) swiglu_gate->data, (const float *) swiglu_up->data, ids_src1.get(), src1_q8_1.get(), src0->type,
+                ne10, ne10_padded, ne11_flat, n_expert_used,
+                swiglu_gate->nb[1] / sizeof(float), swiglu_gate->nb[2] / sizeof(float),
+                swiglu_up->nb[1] / sizeof(float), swiglu_up->nb[2] / sizeof(float), stream);
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
-                                    /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+                                    /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, q8_1_chunks, stream);
         } else {
             quantize_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
-                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, q8_1_chunks, stream);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -399,14 +544,32 @@ void ggml_cuda_mul_mat_q(
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d, dst->type,
-        src1_scale.ptr,
+        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
+        src1_scale.ptr, expert_bounds.get(),
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device};
 
+    if (fusion && fusion->gate) {
+        // fused gate+up: the gate weights share the up weights' shape, strides
+        // and ids mapping (verified in ggml_cuda_should_fuse_mul_mat), so only
+        // the base pointer differs. The kernel reads both streams with the same
+        // offset math and applies the GLU epilogue.
+        GGML_ASSERT(fusion->gate->type == src0->type);
+        GGML_ASSERT(fusion->gate->nb[1] == src0->nb[1] && fusion->gate->nb[2] == src0->nb[2] && fusion->gate->nb[3] == src0->nb[3]);
+        GGML_ASSERT(fusion->gate->ne[0] == src0->ne[0] && fusion->gate->ne[1] == src0->ne[1] && fusion->gate->ne[2] == src0->ne[2]);
+        mmq_args args_gate = args;
+        args_gate.x_gate   = (const char *) fusion->gate->data;
+        args_gate.glu_op   = fusion->glu_op;
+        args_gate.glu_limit = fusion->glu_limit;
+        return;
+    }
+
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+}
+
+bool ggml_cuda_rdna4_kquant_cublas() {
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
@@ -524,6 +687,8 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                 default:
                     return true;
             }
+        }
+
         }
 
         // For RDNA4 MMQ is consistently faster than dequantization + hipBLAS:

@@ -62,6 +62,28 @@ def test_clear_and_restore():
     log.wait_for_tag("__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__")
 
     res = server.make_request("POST", "/completion", data={
+        "id_slot": 0,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    original_prompt_n = res.body["timings"]["prompt_n"]
+
+    assert "__TEST_TAG_CACHE_IDLE_SLOT__" not in log.drain()
+
+    res = server.make_request("POST", "/completion", data={
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/completion", data={
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] > 0
+    assert res.body["timings"]["prompt_n"] < original_prompt_n
+
+    res = server.make_request("POST", "/completion", data={
         "prompt": LONG_PROMPT,
         "id_slot": 0,
         "cache_prompt": True,

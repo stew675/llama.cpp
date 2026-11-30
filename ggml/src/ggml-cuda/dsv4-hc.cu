@@ -1,7 +1,9 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-rdna-host.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+
 
 
 static constexpr int DSV4_HC = 4;
@@ -123,7 +125,7 @@ static __global__ void dsv4_hc_pre(
         const float * w_scale_in,
         const float * w_base,
         float w_scale_out,
-        float w_bias_out) {
+        bool    store_f32 = true) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -153,6 +155,9 @@ static __global__ void dsv4_hc_pre(
     }
 
     dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+}
+static __global__ void dsv4_hc_pre_f32_vec4(
+        bool    store_f32) {
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp

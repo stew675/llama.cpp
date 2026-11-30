@@ -20,50 +20,6 @@ struct topk_moe_config {
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
 template <int experts_per_thread, bool use_limit>
-__device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {
-    float max_val = -INFINITY;
-
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-
-#pragma unroll
-    for (int i = 0; i < experts_per_thread; i++) {
-        const int  idx    = lane + i * warp_size;
-        const bool active = !use_limit || (idx < limit);
-        if (active) {
-            max_val = max(max_val, vals[i]);
-        }
-    }
-
-    max_val = warp_reduce_max<warp_size>(max_val);
-
-    float sum = 0.f;
-
-#pragma unroll
-    for (int i = 0; i < experts_per_thread; i++) {
-        const int  idx    = lane + i * warp_size;
-        const bool active = !use_limit || (idx < limit);
-        if (active) {
-            const float val = expf(vals[i] - max_val);
-            vals[i]         = val;
-            sum += val;
-        } else {
-            vals[i] = 0.f;
-        }
-    }
-
-    sum = warp_reduce_sum<warp_size>(sum);
-
-    const float inv_sum = 1.0f / sum;
-
-#pragma unroll
-    for (int i = 0; i < experts_per_thread; i++) {
-        const int  idx    = lane + i * warp_size;
-        const bool active = !use_limit || (idx < limit);
-        if (active) {
-            vals[i] *= inv_sum;
-        }
-    }
-}
 
 template <int experts_per_thread, bool use_limit>
 __device__ void sigmoid_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {
@@ -387,6 +343,7 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
         case 2:
             ggml_cuda_kernel_launch(topk_moe_cuda<2, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 4:
             ggml_cuda_kernel_launch(topk_moe_cuda<4, has_bias>, launch_params,
@@ -435,6 +392,7 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
         default:
             GGML_ASSERT(false && "fatal error");
     }
+static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
 }
 
 void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
@@ -464,6 +422,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     const int n_expert_used = weights->ne[1];
 
     const bool with_norm = denom != nullptr;
+    float clamp_val = -INFINITY;
 
     // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
     float clamp_val = -INFINITY;

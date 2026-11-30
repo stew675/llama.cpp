@@ -250,6 +250,19 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_1(
 
         sum += K_dm.x*Q_ds.x*sumi + K_dm.y*Q_ds.y/QI8_1;
     }
+    return sum;
+}
+
+// K side of the vector (per-(K,V)-pair) flash-attention kernel for iq4_nl.  Same index
+//   arithmetic and scale handling as q4_0, but the 4-bit codes are values in kvalues_iq4nl
+//   rather than q-8, so they must be expanded through the table before the dp4a (the same
+//   idiom the mmvq iq4_nl kernel uses); there is no bias term to correct for.
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_iq4_nl(
+    const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+    }
 
     return sum;
 }

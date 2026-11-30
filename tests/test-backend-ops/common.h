@@ -4,6 +4,9 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-ext.h"
+#include "ggml-hc.h"
+#include "ggml-qsa.h"
 
 #include <array>
 #include <cstddef>
@@ -294,7 +297,7 @@ const char * test_group_name(test_group group);
 
 // when adding a ggml op: list it here if its tests belong in a group other than TEST_GROUP_OTHER,
 // then update the count
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT changed: check the group of the new op in test_op_group()");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT changed: check the group of the new op in test_op_group()");
 
 test_group test_op_group(ggml_op op);
 

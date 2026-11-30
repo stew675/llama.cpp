@@ -241,6 +241,7 @@ static ggml_backend_buffer_type_t non_host_buffer_type() {
         /* .set_tensor_n  = */ nullptr,
         /* .get_tensor_n  = */ nullptr,
         /* .cpy_tensor_n  = */ nullptr,
+        /* .get_tensor_split_plan = */ nullptr,
     };
     static ggml_backend_buffer_type buft = {
         /* .iface = */ {
@@ -254,6 +255,9 @@ static ggml_backend_buffer_type_t non_host_buffer_type() {
             /* .get_alloc_size   = */ nullptr,
             /* .get_alloc_size_n = */ nullptr,
             /* .is_host          = */ nullptr,
+            /* .get_compute_margin_pct = */ nullptr,
+            /* .alloc_buffer_usage = */ nullptr,
+            /* .get_compute_chunk_bytes = */ nullptr,
         },
         /* .device  = */ ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
         /* .context = */ nullptr,
@@ -277,7 +281,12 @@ static bool supports_moe_cache(ggml_backend_dev_t dev) {
     return ggml_backend_dev_supports_op(dev, ggml_mul_mat_id(ctx.get(), experts, cur, ids));
 }
 
-// MoE archs that are also tested with the experts in host memory
+// MoE archs that are also tested with the experts in host memory.
+// Run ONE host-expert arch per process (`-a deepseek2`, `-a deepseek4`, `-a deepseek41`): the row arms the
+// movable-boundary slab, and a slab holds its VRAM for the rest of the process (ROCm cannot unmap a
+// sub-range), so a later arch's model would only have the slab headroom to load into.  The dsv4 arches are
+// here for the raw cache's synthetic reserve probe (its full-cache context and its write-index shape,
+// issue #300), which only runs when the model has host-resident experts.
 static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_DEEPSEEK2:
@@ -286,6 +295,9 @@ static bool host_experts_test(const llm_arch arch) {
         default:
             return false;
     }
+}
+
+static bool moe_cache_test(const llm_arch arch) {
 }
 
 // writes arch-resolved GGUF keys into the fixture context, the test-side equivalent of llama_model_saver
@@ -330,6 +342,7 @@ struct kv_writer {
 };
 
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const bool merged_hc = false) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -1849,6 +1862,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 LOG(template_row_res.c_str(), status_nmse.c_str(), nmse_str, status_roundtrip.c_str(), status_mixed.c_str(), mixed_str);
             }
         }
+    }
+
     }
 
     if (n_tests == 0) {

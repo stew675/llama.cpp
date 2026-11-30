@@ -2225,6 +2225,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_flash_attn_ext(params, tensor);
             } break;
+            {
         case GGML_OP_FLASH_ATTN_BACK:
             {
                 int32_t t = ggml_get_op_params_i32(tensor, 0);
@@ -2251,6 +2252,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_UNARY:
             {
                 ggml_compute_forward_unary(params, tensor);
+            } break;
             } break;
         case GGML_OP_GLU:
             {
@@ -3232,6 +3234,7 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 3 * S_v : 0);
                         cur = per_thread * sizeof(float) * n_tasks;
                     } break;
+                        cur = per_thread * sizeof(float) * n_tasks;
                 case GGML_OP_COUNT:
                     {
                         GGML_ABORT("fatal error");

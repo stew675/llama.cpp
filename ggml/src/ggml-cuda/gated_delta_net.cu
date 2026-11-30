@@ -4,6 +4,7 @@
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/common-reduce.cuh"
 #include "ggml-cuda/common-fastdiv.cuh"
+#include "common-rdna-host.cuh"
 #include "ggml-cuda/convert.cuh"
 
 #include <cstdint>
@@ -73,6 +74,7 @@ gated_delta_net_cuda(const T *     q,
                                      int64_t       state_slot_stride,
                                      int           K,
                                      const gdn_replay_args rep) {
+                                     const gdn_ng_args ng) {
     static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128 && std::is_same_v<T, float>), "the prologue is for F32, S_v 128 without KDA");
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
@@ -107,6 +109,8 @@ gated_delta_net_cuda(const T *     q,
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
 
     ggml_cuda_pdl_sync();
+    // s_ids: the input state is read straight from the cache rows a deferred GET_ROWS would have gathered
+    // (row s_ids[sequence], s_row_stride floats apart); the gather is a plain copy, so the values are the same
 #pragma unroll
     for (int r = 0; r < rows_per_lane; r++) {
         const int i = r * lanes_per_col + lane_in_col;
@@ -495,6 +499,7 @@ static void ggml_cuda_op_gated_delta_net_t(
 
     const float * s_d   = (const float *) src_state->data;
     float *       dst_d = (float *) dst->data;
+
 
     GGML_ASSERT(ggml_is_contiguous_rows(src_q));
     GGML_ASSERT(ggml_is_contiguous_rows(src_k));
