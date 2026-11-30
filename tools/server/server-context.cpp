@@ -1477,7 +1477,9 @@ private:
                 const bool state_on_device = !params_base.no_kv_offload && params_base.n_gpu_layers != 0;
                 ggml_backend_dev_t gpu = state_on_device ? spec_ckpt_gpu() : nullptr;
                 if (gpu == nullptr) {
+                    SLT_INF(slot, "%s\n", state_on_device
                             ? "speculative checkpoints of the target in host memory: the target is not on exactly one GPU"
+                            : "speculative checkpoints of the target in host memory: the context's state is not offloaded (--no-kv-offload / -ngl 0)");
                 } else {
                     const size_t need = llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                     size_t free = 0;

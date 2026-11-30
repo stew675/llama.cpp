@@ -29,7 +29,6 @@ static __global__ void mul_mat_vec_f(
         const int ids_stride, const int nrows) {
     static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
         (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 src1 needs BF16 or FP8 weights");
-    static_assert(std::is_same_v<T_dst, float> || (std::is_same_v<T_dst, nv_bfloat16> &&
     using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>; // a pair of src1 values
 
     const T       * GGML_CUDA_RESTRICT x   = x_ptr;
@@ -90,7 +89,6 @@ static __global__ void mul_mat_vec_f(
     if constexpr (has_fusion) {
         use_gate = fusion.gate != nullptr;
         use_bias = fusion.x_bias != nullptr;
-        if constexpr (!std::is_same_v<T_dst, float> && !is_multi_token_id) {
             // a BF16 result can have a BF16 bias (e.g. the residual), MUL_MAT_ID gets an F32 one
             use_bias_bf16 = use_bias && fusion.x_bias_type == GGML_TYPE_BF16;
             use_bias      = use_bias && !use_bias_bf16;
@@ -372,6 +370,7 @@ static __global__ void mul_mat_vec_f(
     ggml_cuda_pdl_lc();
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
+        for (int j = 0; j < ncols_dst; ++j) {
                 // ncols_dst > 1 by construction here, so every one of the first ncols_dst lanes is a consumer
 #pragma unroll
         sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
@@ -479,6 +478,7 @@ static __global__ void mul_mat_vec_f(
 // sum is the same butterfly, and the per-warp sums are combined by the same butterfly (0 past the virtual warps).
 // So every output is bit-identical to mul_mat_vec_f<T, float, ncols_dst, vblock> (no fusion, no ids).
 // Warp w of block b takes rows (b*rows_per_block + w) + k*gridDim.x*rows_per_block.
+static __global__ void mul_mat_vec_f_vb(
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
 }
 
@@ -560,6 +560,7 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
 
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
     typename T_dst = float>
+static void mul_mat_vec_f_switch_fusion(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
         const dim3 & block_dims, const dim3 & block_nums, const int nbytes_shared, const int ids_stride, const cudaStream_t stream) {
 
@@ -651,9 +652,14 @@ void launch_mul_mat_vec_f_cuda(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
+                    ggml_cuda_kernel_launch(mul_mat_vec_f_vb<T, ncols_dst, c_vb, vb_rpb>, vb_params,
+                        sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(block_size_best, 1, 1);
+    if (fusion.sma_dst != nullptr) {
+        // one block per block_size-wide slice of the gated rows, each computing the (single) gate row
+    }
     switch (block_size_best) {
         case   32: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 32, is_multi_token_id>
