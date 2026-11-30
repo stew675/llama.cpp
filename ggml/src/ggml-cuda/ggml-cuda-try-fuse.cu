@@ -668,6 +668,7 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, 
             }
         }
 
+        // the divisor's own node: the sum clamped from below, or a SCALE with scale 1 that ADDS a bias
         // (upstream 51ab45e3c; DeepSeek-V4.1 / Inkling 2).  Any other node means no fusion.
         const ggml_tensor * denom  = nodes[node_idx];
         const bool          is_clamp = denom->op == GGML_OP_CLAMP;
@@ -3256,6 +3257,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             }
             // a scaled gate/up pair is NOT fused here: the weight scale is a MUL_MAT operand since upstream
             // a38695013 and these blocks do not thread it into fusion_data, so fusing would drop it.  The plain
+            // matmuls plus ggml_cuda_op_mul_mat_scale compute it exactly (TODO #405: thread the scale here).
             if (ggml_get_src_scale(gate_n, 0) || ggml_get_src_scale(up_n, 0)) {
                 continue;
             }

@@ -52,10 +52,19 @@ static llama_context_ptr make_ctx(llama_model * model, int32_t n_vocab_draft) {
 
 // true for the token ids a context with mtp_draft_vocab = n may draft
 static std::vector<uint8_t> draft_mask(const llama_vocab * vocab, int32_t n) {
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    std::vector<uint8_t> mask((size_t) n_vocab, 1);
+    if (n <= 0 || n >= n_vocab) {
+        return mask;
     }
+    for (int32_t t = 0; t < n_vocab; ++t) {
+        const int attr = (int) llama_vocab_get_attr(vocab, t);
+        mask[(size_t) t] = t < n || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED));
     }
+    return mask;
 }
 
+// decode one token with a pseudo-random hidden state at position pos; return the draft logits
 static bool decode_step(llama_model * model, llama_context * ctx, llama_pos pos, std::vector<float> & out) {
     const int32_t n_embd  = llama_model_n_embd_out(model);
     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -145,6 +154,7 @@ static bool run_interleaved(llama_model * model, const std::string & name, std::
         for (size_t i = 0; i < ctxs.size(); ++i) {
             const std::string label = name + " step " + std::to_string(step) + " ctx " + std::string(1, char('A' + i)) +
                                       " (N=" + std::to_string(ctxs[i].n_vocab_draft) + ")";
+            ok &= check_logits(label, logits[i], draft_mask(vocab, ctxs[i].n_vocab_draft),
                                ref && ctxs[i].n_vocab_draft != 0 ? *ref : std::vector<float>());
         }
     }

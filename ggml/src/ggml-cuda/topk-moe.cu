@@ -658,6 +658,9 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
         default:
             GGML_ASSERT(false && "fatal error");
     }
+}
+
+// denom is the node that turns the weight sum into the normalisation divisor: CLAMP (the sum clamped
 // from below, op param 0) or, since upstream 51ab45e3c, SCALE with scale 1 whose bias is ADDED
 // (DeepSeek-V4.1 / Inkling 2).  Both are read here, so the fused kernel's denominator is the unfused
 // chain's.

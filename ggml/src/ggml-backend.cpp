@@ -4498,6 +4498,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
         // `-ncmoe 24 -sm tensor` on 2 devices read 4740.92 +- 131.05 / 4754.13 +- 175.14 / 4706.10 +-
         // interval.  On the `-sm layer` + host-expert shape the original 861 -> 1072 came from,
         // `n_copies > 1` creates the events regardless, so the switch was inert there.  Losing the events
+        // fork-only delta (`DECISIONS.md` D103, `WORKLOG.md` 261130.014).
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
