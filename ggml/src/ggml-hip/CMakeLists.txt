@@ -266,3 +266,13 @@ if (GGML_HIP_RCCL)
 endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
+
+# Direct ROCr/HSA SDMA copies serve the streamed KV-stage fills (block 0014), so the HIP backend
+# depends on the HSA runtime directly.  A shared library inherits it through libamdhip64's runtime
+# dependency, but a static project-library build does not: the executable's link line must name
+# libhsa-runtime64 or the linker refuses the archive's HSA symbols (issue #610).  The HSA calls are
+# compiled only under Linux, so the dependency is declared there only.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(hsa-runtime64 REQUIRED)
+    target_link_libraries(ggml-hip PRIVATE hsa-runtime64::hsa-runtime64)
+endif()

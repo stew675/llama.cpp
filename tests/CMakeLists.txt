@@ -194,6 +194,8 @@ llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")
 # tests (MOE_CPU_MISS_POOL, opt-in default OFF; PR #645): CPU-only, Release-active, no model/GPU needed.
 llama_build_and_test(test-moe-cpu-pool.cpp LABEL "main behavior")
 llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
+# draft-aware -sm layer fit balance helper (PR #627): CPU-only, no model/GPU needed.
+llama_build_and_test(test-fit-draft-balance.cpp LABEL "main behavior")
 # scheduler prefill MoE up+gate split-merge decision table (PR #622, default ON with
 # GGML_SCHED_PREFILL_MOE_MERGE=0 kill switch): CPU-only, no model/GPU needed.
 llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")

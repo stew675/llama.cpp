@@ -15,6 +15,7 @@
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache-dsv4.h"
+#include "llama-kv-region.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
@@ -3976,6 +3977,18 @@ ggml_tensor * llm_graph_context::build_attn(
         // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
         // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
         // cannot stage exports no proc address and the hook is null.
+        if (mctx_cur->kv_stage_active()) {
+            static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
+            // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
+            // through `view_src`), so the buffer comes from the root.
+            const ggml_tensor * k_root = k;
+            while (k_root->view_src != nullptr) {
+                k_root = k_root->view_src;
+            }
+            if (declare != nullptr && k_root->buffer != nullptr) {
+                declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
+            }
+        }
     }
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;

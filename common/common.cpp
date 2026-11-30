@@ -7,6 +7,7 @@
 
 #include "../src/llama-ext.h"
 
+#include "draft-reserve.h"
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
@@ -974,32 +975,106 @@ void common_set_env(const std::string & name, const std::string & value) {
 #endif
 }
 
+//
+// OPT-IN delivery features (`-of`).  See common.h for the contract; the rows are the feature list.
+//
+// DATED DECISION, r338: a feature whose benefit is real but whose numerics are not "rounding level" ships
+// OPT-IN, and the switch stays in the environment -- the risk this table removes is not that a feature is
+// opt-in, it is that nobody finds it, because an environment variable does not appear in `--help`.
+const std::vector<common_optional_feature> & common_optional_features() {
     static const std::vector<common_optional_feature> table = {
+        { "tp-ffn-even", "LLAMA_TP_FFN_EVEN", "1",
+          "even FFN / shared-expert `-sm tensor` split: with no -ts (or an equal one) and a size that divides by the "
+          "device count, the FFN granularity drops from lcm(blck_size,128) toward lcm(blck_size,64), so an "
+          "evenly-divisible FFN really splits evenly (Flash-Next's 640-wide experts on 2 GPUs: 320/320 instead of "
+          "256/384; worth +7 % `draft-mtp` decode and +4 % prefill there).  The granularity IS the reduction's "
+          "grouping, so the text of every shape it reaches moves (2-device Flash-Next: mean KLD 0.0140 against the "
+          "recorded base, GREEDY-PURITY.md §104), and a non-128 gate/up slice loses the fused MMQ gate/up kernel in "
+          "prefill.  Inert below 2 devices, with an uneven -ts, and where no even split at 64 exists (Flash-Next at "
+          "3 and 4 devices; every 3-GPU shape the delivery validates)" },
+        { "ar-p2p", "GGML_CUDA_AR_P2P", "1",
+          "2-device, not-fused P2P push all-reduce: each device writes its wire data and arrival token into the "
+          "peer's fine-grained VRAM and reads locally, replacing the host ring and three all-thread "
+          "__threadfence_system() calls.  Bit-identical (same bytes, same add), and it falls back to the host ring "
+          "by itself when peer access or the fine-grained allocation fails, or when there are not exactly 2 "
+          "devices.  Off by default because the delivery's default chain (GGML_CUDA_ALLREDUCE=auto) never enables "
+          "peer access on a replaying decode (TODO #109) and its 2-device arm is the internal pipeline; reach it "
+          "when a topology's peer copy is genuinely cheaper than the host ring" },
+        { "rdna35-single-token-fuse", "GGML_CUDA_ENABLE_RDNA3_5_SINGLE_TOKEN_FUSIONS", "1",
+          "the qwen4exp weighted-down single-token MoE tail fused into one decode launch, RDNA3.5 (gfx115x) only and "
+          "only at exactly 10 used experts of 640x2560x512 (the gated matcher also declines everywhere else, so it is "
+          "inert on another arch).  Off by default because it is a PURITY deviation, not a shortcut: with it on, a "
+          "1-token decode and an n-token verify of the same MoE layer are not bit-identical, which is why the arch's "
+          "single-token-only fusions are opt-in (GREEDY-PURITY.md §25) -- enable it per arm, never in "
+          "a comparison that reads both widths" },
+        { "fa-kq-blocks-reuse", "GGML_CUDA_FA_KQ_BLOCKS_REUSE", "1",
+          "build the packed Flash-Attention KV-group bitmap ONCE per graph evaluation and share it across the "
+          "graph's attention layers (the first layer builds it into a context-owned 64 KiB buffer, later layers "
+          "reuse it when the mask tensor, its `data` pointer, the stream and the producer's whole argument list "
+          "match).  Bit-identical by construction.  Off by default because it buys nothing on this repo's boxes: "
+          "its case is launch cost on Windows/WDDM.  Reach: a multi-sequence ubatch, or the RDNA4 band at depth" },
     };
+    return table;
+}
+
 std::string common_optional_features_help() {
+    // tag on its own line, then the description wrapped under it: an option's --help entry is laid out by the
+    // usage formatter, which rewraps embedded newlines, so the long text lives only in the `-of list` output.
+    std::string out;
+    const std::string indent = "      ";
+    const size_t      width  = 96;
+    for (const auto & f : common_optional_features()) {
+        out += string_format("    %s\n", f.tag);
+        std::istringstream words(f.doc);
+        std::string w;
+        std::string line = indent;
         while (words >> w) {
             if (line.size() + 1 + w.size() > width && line.size() > indent.size()) {
+                out += line + "\n";
+                line = indent;
             }
             if (line.size() > indent.size()) {
+                line += ' ';
+            }
+            line += w;
         }
         if (line.size() > indent.size()) {
+            out += line + "\n";
         }
     }
+    return out;
 }
+
 bool common_apply_optional_features(const std::string & tags_csv, std::string & err) {
+    size_t pos = 0;
     while (pos <= tags_csv.size()) {
+        const size_t comma = tags_csv.find(',', pos);
+        std::string tag = tags_csv.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        const size_t first = tag.find_first_not_of(" \t");
+        const size_t last  = tag.find_last_not_of(" \t");
+        tag = first == std::string::npos ? std::string() : tag.substr(first, last - first + 1);
         if (!tag.empty()) {
+            const common_optional_feature * hit = nullptr;
             for (const auto & f : common_optional_features()) {
                 if (tag == f.tag) {
+                    hit = &f;
+                    break;
                 }
             }
             if (hit == nullptr) {
+                err = tag;
+                return false;
             }
+            common_set_env(hit->env, hit->value);
         }
         if (comma == std::string::npos) {
+            break;
         }
+        pos = comma + 1;
     }
+    return true;
 }
+
 #if !defined(_WIN32)
 static std::filesystem::path get_home_directory() {
     std::filesystem::path home = common_get_env("HOME");
@@ -1206,6 +1281,7 @@ struct common_init_result::impl {
     common_threadpools threadpools;
 
     llama_model_ptr   model;
+    llama_model_ptr   model_dft;   // wip/slab-transient-absorption (step 4): loaded before the target context
     llama_context_ptr context;
 
     std::vector<llama_adapter_lora_ptr> lora;
@@ -1299,14 +1375,66 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
     return info;
 }
+
+// The draft's post-slab footprint, derived from the draft's own GGUF (wip/slab-transient-absorption step 2).
+// `--fit` MEASURES the draft per device, but that measurement cannot work for an MTP draft (its context
+// requires `ctx_other`, which does not exist while fitting), so it silently fell back to zero and fit sized
+// the target as if the draft were free.  This value is what both `--fit` and the MoE preflight charge instead.
 static common_draft_reserve common_draft_reserve_derive(const common_params & params) {
+    common_draft_reserve draft_reserve;
     if (!params.speculative.has_aux()) {
+        return draft_reserve;
     }
+    const char * e = getenv("MOE_EXPERT_CACHE_AUX_RESERVE_MIB");
     if (e != nullptr) {
+        draft_reserve.total = (size_t) atoll(e) * 1024 * 1024;
+        draft_reserve.ok    = true;
+        return draft_reserve;
     }
+    // `n_ctx == 0` ("from the model") is resolved inside the estimator from the draft GGUF's own
+    // `context_length`: estimating with 0 would UNDER-estimate the reserve, the dangerous direction.
+    //
+    // An MTP draft has no GGUF of its own (it runs the target's nextn layer), so it is estimated from the
+    // TARGET's metadata with the weights zeroed (they are shared): that is the draft's real post-slab footprint,
+    // its own layer's KV over the context (or over its KV window, when the cache takes one) plus the narrow-2
+    // compute tier plus slack.
+    //
+    // r440 (issue #440): this used to require an ACTIVE KV WINDOW, so every window-less embedded-head MTP run
+    // kept the flat `LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT` (3584 MiB) -- a constant documented as the FIELD
+    // draft's footprint, i.e. 2647 MiB of a SEPARATE draft's weights plus its KV and compute.  On an embedded
+    // head those weights are the target's, already resident and already counted in the free VRAM the slab
+    // measures, so the flat constant over-reserved 2.5 GiB of the expert arena on exactly the `-ncmoe` + MTP
+    // configuration issue #440 reports (measured 2026-12-06 on one RX 7900 XTX, gfx1100 / 24 GiB,
+    // Qwen4-35B-A3B UD-Q4_K_M, MTP n2, `-ncmoe 14 -c 32768`: arena 3042.8 MiB / 41.8 % residency at the flat
+    // constant against 5545.3 MiB / 76.2 % at the derived one, decode +9.8 %).  The window is no longer a
+    // precondition: it only SHRINKS the KV term.
+    // A DFlash draft (`-md`, a draft GGUF) is unaffected: it takes the `else` path below and is estimated from
+    // its own file's geometry.  A model that declares no `nextn_predict_layers` still declines inside the
+    // estimator (`qwen4exp` keeps its head in a separate `mtp-*.gguf`), keeping the flat constant there.
+    //
+    // The ubatch passed in has to be the DRAFT context's, not the target's `-ub`: `MTP_DRAFT_N_UBATCH` caps it
+    // at 512 (TODO #42), and the window keeps `win + one batch` cells -- so reading the target's `-ub` sized the
+    // estimate for 52224 cells while the cache allocated 51712 (issue #297, the reporter's `kv cells 52224`
+    // against `draft cache 51712`).  `n_batch` bounds it the same way `llama_context` does.
+    const uint32_t n_ubatch_dft = std::min<uint32_t>(params.n_batch, common_speculative_draft_n_ubatch(params.n_ubatch));
+
+    const bool mtp_shared = params.speculative.has_mtp() &&
+                            params.speculative.draft.mparams.path.empty();
     common_draft_reserve r = common_draft_reserve_estimate(
+            mtp_shared ? params.model.path : params.speculative.draft.mparams.path,
+            params.n_ctx,
+            params.speculative.has_mtp() ? n_ubatch_dft : params.n_ubatch,
+            params.cache_type_k, params.cache_type_v,
+            mtp_shared,
+            (uint32_t) params.n_parallel, params.kv_unified,
             params.speculative.draft.kv_window);
     if (r.ok) {
+        // r440: name the source in the log.  An embedded head has no draft GGUF, so printing the draft path
+        // printed `''` and left the reader unable to tell WHICH estimate the reserve came from.
+        r.note = mtp_shared ? std::string("the embedded MTP head")
+                            : ("'" + params.speculative.draft.mparams.path + "'");
+    }
+    return r;
 }
 
 void common_moe_cache_fit(common_params & params) {
@@ -1806,11 +1934,50 @@ void common_moe_cache_fit(common_params & params) {
     }
 }
 
-    const bool has_draft = params.speculative.has_dft();
-    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+    if (!params.fit_params) {
+        return;
+    }
 
-common_init_result::common_init_result(common_params & params, bool model_only) :
+    COM_TRC("%s", "fitting params to device memory ...\n");
+    COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
+
+    const common_draft_reserve draft_reserve = common_draft_reserve_derive(params);
+
+    // the draft context is created from the same base params and follows the main context, fit both together
+    const bool has_draft = params.speculative.has_aux() && params.speculative.has_dft();
+    const bool spec_mtp  = params.speculative.has_mtp();
+
+    common_params params_dft = common_base_params_to_speculative(params);
+
+    auto mparams_dft = common_model_params_to_llama(params_dft);
+    auto cparams_dft = common_context_params_to_llama(params_dft);
+    if (spec_mtp) {
+        cparams_dft.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+        cparams_dft.mtp_draft_vocab = params.speculative.draft.mtp_vocab;
+    }
+    cparams_dft.n_rs_seq = 0;
+    cparams_dft.n_rs_seq_replay = 0; // the n-gram replay depth is the target's alone
+
+    const common_fit_extra_model extra = {
+        /*.paths_model    =*/ params_dft.model.get_paths(),
+        /*.mparams        =*/ &mparams_dft,
+        /*.cparams        =*/ &cparams_dft,
+        /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.shares_compute =*/ params.speculative.draft.ctx_paired,
+        /*.reserve_bytes  =*/ draft_reserve.ok ? draft_reserve.total : 0,   // used when measuring fails
+    };
+
+    common_fit_params(params.model.get_paths(), &mparams, &cparams,
+        params.tensor_split,
+        params.tensor_buft_overrides.data(),
+        params.fit_params_target.data(),
+        params.fit_params_min_ctx,
+        has_draft || spec_mtp ? &extra : nullptr,
+        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+}
+
+common_init_result::common_init_result(common_params & params, bool model_only, bool preload_draft) :
     pimpl(new impl{}) {
     common_moe_cache_fit(params);
 
@@ -2144,8 +2311,13 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 llama_model * common_init_result::model() {
     return pimpl->model.get();
 }
+
 llama_model * common_init_result::draft_model() {
+    return pimpl->model_dft.get();
+}
+
 llama_model * common_init_result::take_draft_model() {
+    return pimpl->model_dft.release();
 }
 
 llama_context * common_init_result::context() {
@@ -2177,25 +2349,159 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
-common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
-    common_init_result_ptr res(new common_init_result(params, model_only));
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool preload_draft) {
+    // A WINDOWED KV run gets the loader's anon+mlock staging path BY DEFAULT (wip/adaptive-kv-stream-comparison,
+    // PROGRESS.md §S3.9).  The staged transport's win is measured AWAY under a non-mapped --load-mode: `-lm
+    // dio`/`mlock`/`none` read 16.5 t/s where the mapped family reads 24.7 on the x16 box, and 9.4 against 14.3
+    // on the 3-GPU box (the same 0.66 ratio), because the difference is the LOADER's host staging and nothing the
+    // ring controls.  The loader is the only place it can be decided, and it has to be decided here: the request
+    // is known from the parsed params, and the model is loaded below (the fit's `auto` decision comes later and
+    // cannot reach the loader, which is why `auto` counts as a request).
+    //
+    // SCOPED TO A WINDOWED RUN ON PURPOSE.  With no window requested this sets nothing, so a non-windowed run
+    // loads through exactly the path that ships today and the wider host-allocation policy stays where it belongs
+    // (wip/host-memory-unification/).  An explicit LLAMA_LOAD_ANON_MLOCK=0/1 always wins in both directions.
+    // The arm itself is Linux-only (anon mmap + mlock); off Linux a windowed run keeps the normal
+    // staging path (issue #591).
+#if defined(__linux__)
     if ((params.kv_resident_cells != 0 || !common_get_env("LLAMA_KV_RESIDENT_CELLS").empty()) &&
+            common_get_env("LLAMA_LOAD_ANON_MLOCK").empty()) {
+        common_set_env("LLAMA_LOAD_ANON_MLOCK", "1");
+    }
+#endif
+
+    // --spec-draft-n-max is capped at 15 (a clamp, not an error).  There are two independent
+    // bounds, and they have different severities:
+    //
+    // 1. correctness - recurrent rollback coverage.  A verify batch decodes n_max + 1 query rows
+    //    and a partial accept rolls the recurrent (chunked-GDN) state back into that same batch.
+    //    Since the replay port (TODO #401) the op keeps ONE state plus the pending columns of the
+    //    last ubatch, so a rollback is bounded by n_rs_seq + 1 = n_max + 1 per-seq tokens and a
+    //    batch outside 2..n_rs_seq + 1 is simply not a rollback target.  This bound is hard, which
+    //    is why the clamp stays at 15.  (test-recurrent-state-depth, the deterministic rollback
+    //    sweep, is green for n_rs_seq 1..15 on qwen35 / dsv4 / kimi-k3 / qwen4exp.)
+    //
+    //    The clamp is for the MODEL drafters only.  The n-gram drafters (ngram-v2 63, ngram-mod 64)
+    //    are not clamped, and their long drafts roll back through the server's host checkpoint of
+    //    the recurrent state whenever a draft is longer than n_rs_seq.  LLAMA_NGRAM_V2_REPLAY=1
+    //    (opt-in, default off; port of rdna-lab D169, see common_ngram_replay_depth) asks for a
+    //    separate, deeper replay rollback as long as the longest enabled n-gram draft, through
+    //    `llama_context_params::n_rs_seq_replay`: the model drafter keeps its own depth (MTP 3,
+    //    DFlash2 7, at most 15 here), the target's n_rs_seq becomes the n-gram depth, and a partial
+    //    accept of a long n-gram draft is a device seq_rm.  Granted only for an arch that rolls back
+    //    by replay, with -np 1 and n_ubatch >= depth + 2 (llama_context says why when it is not).
+    //    Nothing in the replay op bounds the depth (the gdn kernels loop over the pending tokens; a
+    //    keep ubatch, 2..n_rs_seq + 1 rows, always takes the sequential kernel); the decode-band
+    //    fusions gated at 16 or 128 rows only fall back to the unfused nodes above that.  The deep
+    //    sweep: LLAMA_TEST_RS_DEPTHS=63 test-recurrent-state-depth (see that test).
+    //
+    // 2. greedy purity - kernel-family switches at 8 rows.  A verify wider than 8 rows changes
+    //    kernel family in more than one place: the HIP FA chooser switches from the tile kernel
+    //    to the MMA/WMMA kernel above 8 query rows (ggml/src/ggml-cuda/fattn.cu, the Q->ne[1] > 8
+    //    switch), and the matmuls switch from the MMVQ/MMVF families (ncols <= MMVQ_MAX_BATCH_SIZE
+    //    = 8) to MMQ.  None of these families is bit-identical to the W=1 kernel, so a verify of
+    //    more than 8 rows can disagree with a W=1 decode on a greedy near-tie (measured 2026-09-13:
+    //    27B UD-Q4_K_XL, W=1..8 one logits hash and W=9..16 another, with FA disabled too, so it is
+    //    not only the FA chooser).  This is a trade, not a correctness bound: depth 8..15 keeps the
+    //    throughput win (measured 2026-09-13: 27B UD-Q4_K_XL recall n_max 15 = 116 t/s vs 71 at
+    //    n_max 7) and only risks a near-tie flip, so it is allowed with a warning-level notice.
+    //    qwen4exp also had its own QSA decode arm flip at W > 8 (dense below, sparse above) on top
+    //    of these; the arm is now band-matched to the verify width (src/models/qwen4exp.cpp), so
+    //    that larger dense-vs-sparse divergence is gone and only the kernel-family near-ties remain.
+    //
+    // The clamp lives here rather than in the argument parser so it runs once, after the final
+    // verbosity is known, and before the model/context are created (both see the capped depth).
+    // The notices are W level: llama-server's default INFO threshold shows them, while llama-cli's
+    // default ERROR threshold hides them (-lv 2 to see them).  See GREEDY-PURITY.md 11 and 19.
+    //
+    // LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0 opts out for experiments: the depth is then honoured as given
+    // (with a warning).
     if (params.speculative.draft.n_max > 7) {
         static const bool clamp_enabled = []() {
+            const char * env = getenv("LLAMA_SPEC_DRAFT_N_MAX_CLAMP");
+            return env == nullptr || atoi(env) != 0;
+        }();
         if (params.speculative.draft.n_max > 15) {
             if (clamp_enabled) {
+                // WRN: the clamp is a notice, not a failure, and the run continues.  Visibility
+                // note: llama-server's default INFO threshold shows it, while llama-cli's default
+                // ERROR threshold hides it (-lv 2 to see it).
                 LOG_WRN("--spec-draft-n-max %d exceeds the maximum of 15; clamping to 15 (a deeper "
+                        "verify batch is no longer covered by the recurrent rollback snapshot set).  "
+                        "Set LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0 to keep %d if you accept that risk.\n",
+                        params.speculative.draft.n_max, params.speculative.draft.n_max);
+                params.speculative.draft.n_max = 15;
+            } else {
                 LOG_ERR("--spec-draft-n-max %d is above the supported maximum of 15 and "
+                        "LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0 is set: keeping it.  A verify batch deeper "
+                        "than the recurrent snapshot set is not guaranteed to restore a correctly "
+                        "decoded boundary which may lead to incoherent model output.\n",
+                        params.speculative.draft.n_max);
+            }
+        }
         if (params.speculative.draft.n_max > 7) {
+            // WRN: this is a trade, not a failure, and the run continues.  Reported as four
+            // separate warnings so each line stays short and readable in a terminal.
             LOG_WRN("--spec-draft-n-max %d is above 7. While drafts this deep are supported, a verify batch of\n",
+                    params.speculative.draft.n_max);
+            LOG_WRN("%s", "more than 8 rows takes different flash-attention and matmul kernels. This means that\n");
+            LOG_WRN("%s", "the speculative drafter's output may drift non-deterministically on occasion. The output\n");
+            LOG_WRN("%s", "of the model still remains valid and coherent however.  Continuing...\n");
+        }
+    }
+
+    // The SAME notice for the DRAFTLESS n-gram family (r283).  Its width is a width control with no clamp
+    // into the pure band, and its default is already wide (ngram-mod 64, the ngram-map family 48), so a
+    // user who only asked for `--spec-type ngram-mod` is in the relaxed band without ever choosing a depth:
+    // warn, once, with the knob that narrows it.  The band is the VERIFY WIDTH (`n_max + 1` rows) and the
+    // first width that leaves the decode kernel families is 9 (n_max 8), which is exactly why the draft
+    // family's notice above fires at `> 7` too -- see GREEDY-PURITY.md 11, where the 8-row figure is a
+    // measurement (W=1..8 one logits class, W=9..16 another), not a conservative rounding.
     {
+        const int32_t ngram_n_max = common_speculative_ngram_n_max(&params.speculative);
         if (ngram_n_max > 7) {
             LOG_WRN("the n-gram speculator drafts up to %d tokens, so a verify batch is up to %d rows.  Above\n",
+                    ngram_n_max, ngram_n_max + 1);
+            LOG_WRN("%s", "8 rows the flash-attention and matmul kernels reduce in a different order than a\n");
+            LOG_WRN("%s", "single-token decode, so the output may drift non-deterministically on a near-tie.  It\n");
+            LOG_WRN("%s", "stays valid and coherent.  Narrow it to the guaranteed band with --spec-ngram-mod-n-max 7\n");
+            LOG_WRN("%s", "(--spec-ngram-v2-n-max 7 for ngram-v2, or the ngram-map family's size_m) if you would rather\n");
+            LOG_WRN("%s", "have the guarantee.\n");
+        }
+    }
+
+    // A speculative verify batch carries `n_max` drafts plus the sampled token, and the tools hand that
+    // batch to the target context as one `common_batch::get()` (-> `get_sub_batch()`), which is capped by
+    // the context's logical batch size (`llama_n_batch`).  A smaller `-b` therefore aborted in the batch
+    // add (`get_sub_batch: failed to add token ... at index N`) instead of decoding, and the abort came
+    // from a server worker after the model had loaded -- a crash with no usable diagnostic.  Raise
+    // `n_batch` to the smallest value that can carry one verify batch; the user's `-ub` is what bounds the
+    // per-launch memory, so this is a logical-batch hint only and changes no allocation.  Same shape as the
+    // n_max clamp above: a WRN and continue, never a failure.
     {
+        const int32_t n_max_eff = common_speculative_n_max(&params.speculative);
+        const int32_t n_verify  = n_max_eff > 0 ? n_max_eff + 1 : 0;
         if (n_verify > 1 && params.n_batch > 0 && params.n_batch < n_verify) {
             LOG_WRN("speculative decoding with --spec-draft-n-max %d needs a verify batch of %d tokens, "
+                    "but -b/--batch-size is %d; raising n_batch to %d.  Set -b >= %d to silence this.\n",
+                    n_max_eff, n_verify, params.n_batch, n_verify, n_verify);
+            params.n_batch = n_verify;
+        }
+    }
+
+    // A draft model (`-md`) is only useful to a speculative type that drafts with it.  With `--spec-type none`
+    // -- or only model-free n-gram types -- the extra model used to be loaded, its context created and warmed
+    // up regardless: wasted VRAM, and for an arch whose graph always needs the target's hidden state
+    // (gemma4-assistant) that warm-up aborted the process on `ubatch->embd_state`, so a "plain baseline with
+    // the drafter loaded" run was impossible.  The creation sites are gated on `has_aux()` / `uses_dft()`;
+    // say so once, here.
     if (params.speculative.has_dft() && !params.speculative.uses_dft()) {
+        LOG_WRN("%s: -md '%s' is set but no enabled speculative type drafts with a model; ignoring the draft "
+                "model (enable one with --spec-type, e.g. --spec-type draft-mtp)\n", __func__,
+                params.speculative.draft.mparams.path.c_str());
+    }
+
+    common_init_result_ptr res(new common_init_result(params, model_only, preload_draft));
 
     llama_model * model = res->model();
     if (model == NULL) {
@@ -2430,7 +2736,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
 }
 
 bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
+    llama_synchronize(ctx_tgt);
+    return llama_memory_seq_park(llama_get_memory(ctx_tgt), seq_id, park);
+}
+
 bool common_memory::can_park() const {
+    return llama_memory_can_park(llama_get_memory(ctx_tgt));
+}
+
 bool common_memory::seq_compact(llama_seq_id seq_id) const {
     if (!ctx_tgt) {
         return false;
@@ -2473,12 +2786,22 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 // the bench tools load the model themselves and never call it.
 static void common_apply_backend_options(const common_params & params) {
     if (params.wmma_verify == 0) {
+        return;
+    }
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         auto * set_floor = (void (*)(int)) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(dev), "ggml_cuda_mmvq_wmma_set_min_cols");
         if (set_floor != nullptr) {
+            set_floor(params.wmma_verify);
+        }
+    }
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
+    common_apply_backend_options(params);
 
     if (!params.devices.empty()) {
         mparams.devices = params.devices.data();
@@ -2491,7 +2814,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.lazy_mode = params.lazy_mode;
     mparams.lazy_size_mib      = params.lazy_size_mib;
     mparams.lazy_threshold_mib = params.lazy_threshold_mib;
+    mparams.host_experts_mode = params.host_experts_mode;
+    // --limit-host-experts (-lme): the ONE knob for the non-swappable host-expert tier.  It is passed
+    // through as a BUDGET; the loader resolves it into a per-tensor placement (and logs the decision and
+    // the resulting tier once).  Nothing here touches the pool's own sizing: the pool is a different tier
+    // (per-EXPERT residency in the mapping) with its own documented knobs.
+    mparams.host_experts_limit_gib = params.host_experts_limit_gib;
+    // `-ncmoe N` hosts the LAST N trunk layers (the tail placement, the default).
+    // `LLAMA_HOST_EXPERTS_FROM_END=0` is the kill switch that restores the historical first-N placement.
     {
+        const char * env = getenv("LLAMA_HOST_EXPERTS_FROM_END");
+        const bool from_end = env == nullptr || atoi(env) != 0;
+        mparams.n_cpu_moe_from_end = from_end ? params.n_cpu_moe : 0;
+    }
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
@@ -2515,6 +2850,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    mparams.load_mtp                    = params.load_mtp || params.speculative.has_mtp();
 
     return mparams;
 }
@@ -2532,21 +2868,53 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
     return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
 }
 
+// LLAMA_NGRAM_V2_REPLAY=1 (opt-in, off by default; port of rdna-lab D169 v2.2/v2.4, f7013ff7 common/common.cpp
+// 1577-1599): ask the target for a replay rollback as deep as the longest enabled n-gram draft (ngram-v2 63,
+// ngram-mod 64, the ngram-map family's size_m), separate from the model drafter's depth (need_n_rs_seq(): MTP 3,
+// DFlash2 7, clamped to 15).  A partial accept of a long n-gram draft is then a seq_rm that drops the rejected
+// pending tokens on the device (the server's COMMON_CONTEXT_SEQ_RM_TYPE_RS path for drafts <= n_rs_seq) instead of
+// a host checkpoint of the recurrent state saved before every draft and restored after a partial accept, with a
+// second verify of the accepted part.  llama_context raises n_rs_seq to it only for an arch that rolls back by
+// replay (qwen35 = Qwen3.8, qwen35moe, qwen4exp, the KDA family), one sequence, n_ubatch >= depth + 2; any other
+// context ignores it and keeps the host checkpoint.
+// -np 1 only (D169 section 13): with a second busy slot split_equal() can split a long verify across ubatches and
+// the rollback reaches only the last one.  With -np > 1 nothing is asked and a notice says so.
 static uint32_t common_ngram_replay_depth(const common_params & params) {
     static const bool on = [] {
+        const char * env = getenv("LLAMA_NGRAM_V2_REPLAY");
+        return env != nullptr && atoi(env) != 0;
+    }();
     if (!on) {
+        return 0;
+    }
+    const int32_t n_max = common_speculative_ngram_n_max(&params.speculative);
     if (n_max <= 0) {
+        return 0;
+    }
+    static bool logged = false;
     if (params.n_parallel != 1) {
         if (!logged) {
             LOG_WRN("LLAMA_NGRAM_V2_REPLAY=1 ignored: the replay rollback of long n-gram drafts needs a single slot "
+                    "(-np 1, here %d); long drafts keep the host checkpoint of the recurrent state\n", params.n_parallel);
+            logged = true;
+        }
+        return 0;
+    }
     if (!logged) {
         LOG_INF("LLAMA_NGRAM_V2_REPLAY=1: asking for a replay rollback of %d tokens for the n-gram drafts "
+                "(model drafter depth %u; archs without replay ignore it)\n", n_max, params.speculative.n_rs_seq_model());
+        logged = true;
+    }
+    return (uint32_t) n_max;
+}
+
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
     auto cparams = llama_context_default_params();
 
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    cparams.n_rs_seq_replay   = common_ngram_replay_depth(params);
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
@@ -2573,6 +2941,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.drop_compute_buffers = params.drop_compute_buffers;
+    cparams.spec_draft_kv_window = params.speculative.draft.kv_window;
+    cparams.kv_region_pool       = params.kv_region_pool;
+    cparams.kv_resident_cells    = params.kv_resident_cells;
+
+    // issue #238: a multimodal projector feeds 2-D (M-RoPE) positions into this context, and the packed KQ
+    // mask must be part of the compute reserve for those.  Without a projector the context only ever sees
+    // text positions, which are degenerate even on an M-RoPE model, so the much smaller derived layout is
+    // reserved instead (the draft context clears this in common_base_params_to_speculative).
+    cparams.pos_2d            = !params.mmproj.path.empty();
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
@@ -2691,6 +3069,8 @@ std::vector<llama_token> common_tokenize(
         result.resize(n_tokens);
     }
     return result;
+}
+
 std::vector<llama_token> common_tokenize(
     const struct llama_vocab * vocab,
            const std::string & text,

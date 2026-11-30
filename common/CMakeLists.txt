@@ -78,6 +78,9 @@ add_library(${TARGET}
     debug.h
     download.cpp
     download.h
+    draft-reserve.cpp
+    draft-reserve.h
+    fit-draft-balance.h
     fit.cpp
     fit.h
     file-lock.cpp
