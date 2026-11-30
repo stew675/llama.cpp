@@ -2,7 +2,7 @@
 #include "common-math.cuh"
 #include "allreduce.cuh"
 
-#if !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 #include "convert.cuh"
 #include "ggml-impl.h"
@@ -274,30 +274,35 @@ struct ggml_cuda_ar_event_slot {
 // PointerForRegisteredMem is 0 and the host pointer can't be used as a
 // device pointer.
 struct ggml_cuda_ar_host_mapping {
-    uint8_t * host = nullptr;   // cudaFreeHost handle; also the H-side ptr for cudaMemcpyAsync
+    ggml_host_alloc_t alloc = nullptr;   // unified DEVICE scope backing
+    uint8_t * host = nullptr;   // host-side ptr for cudaMemcpyAsync
     uint8_t * dev  = nullptr;   // device-side pointer for kernels / cudaMemset
 
-    cudaError_t alloc(size_t bytes) {
-        cudaError_t rc = cudaHostAlloc(reinterpret_cast<void **>(&host), bytes,
-                                       cudaHostAllocPortable | cudaHostAllocMapped);
-        if (rc != cudaSuccess) {
-            host = nullptr;
-            return rc;
-        }
-        rc = cudaHostGetDevicePointer(reinterpret_cast<void **>(&dev), host, 0);
-        if (rc != cudaSuccess) {
-            CUDA_CHECK(cudaFreeHost(host));
+    cudaError_t alloc_fn(size_t bytes) {
+        ggml_host_alloc_desc d{};
+        d.scope     = GGML_HOST_ALLOC_SCOPE_DEVICE;
+        d.size      = bytes;
+        d.alignment = 4096;
+        d.portable  = true;
+        d.mapped    = true;
+        d.tag       = "allreduce-host";
+        alloc = ggml_host_alloc_new(&d);
+        if (alloc == nullptr) {
             host = nullptr;
             dev  = nullptr;
+            return cudaErrorMemoryAllocation;
         }
-        return rc;
+        host = (uint8_t *) ggml_host_alloc_host_ptr(alloc);
+        dev  = (uint8_t *) ggml_host_alloc_dev_ptr(alloc);
+        return cudaSuccess;
     }
 
     void free() {
-        if (host) {
-            CUDA_CHECK(cudaFreeHost(host));
-            host = nullptr;
-            dev  = nullptr;
+        if (alloc) {
+            ggml_host_alloc_free(alloc);
+            alloc = nullptr;
+            host  = nullptr;
+            dev   = nullptr;
         }
     }
 };
@@ -486,7 +491,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     const size_t arrival_bytes =
         (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
         GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
-    if (p->arrival.alloc(arrival_bytes) != cudaSuccess) {
+    if (p->arrival.alloc_fn(arrival_bytes) != cudaSuccess) {
         GGML_LOG_ERROR("%s: alloc for arrival ring failed (%zu bytes)\n",
                        __func__, arrival_bytes);
         ggml_cuda_ar_pipeline_free(p);
@@ -506,7 +511,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
     const size_t host_buf_total = (size_t) GGML_CUDA_AR_POOL_SIZE * p->buf_bytes;
     for (size_t i = 0; i < n_devices; ++i) {
-        if (p->host_buf[i].alloc(host_buf_total) != cudaSuccess) {
+        if (p->host_buf[i].alloc_fn(host_buf_total) != cudaSuccess) {
             GGML_LOG_ERROR("%s: alloc for staging failed (%zu bytes)\n",
                            __func__, host_buf_total);
             ggml_cuda_ar_pipeline_free(p);
@@ -520,7 +525,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // cross-stream wait in copy_impl on the prior AR's add_kernel-done event.
     for (size_t i = 0; i < n_devices; ++i) {
         ggml_cuda_set_device(p->devices[i]);
-        if (p->host_large[i].alloc(p->copy_bytes) != cudaSuccess) {
+        if (p->host_large[i].alloc_fn(p->copy_bytes) != cudaSuccess) {
             GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
                            __func__, p->copy_bytes);
             ggml_cuda_ar_pipeline_free(p);
@@ -816,6 +821,9 @@ bool ggml_cuda_ar_allreduce(
         for (int i = 0; i < n; ++i) {
             auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
             GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+            // wip/slab-transient-absorption (step 2b): this scratch is held across the copy-engine
+            // sub-launches of the whole all-reduce, so it must not come from the prefill-only wide band.
+            ggml_cuda_pool_wide_pin wide_pin(cuda_ctx->pool());
             bf16_tmp[i].pool = &cuda_ctx->pool();
             bf16_tmp[i].alloc(ne);
             ggml_cuda_set_device(p->devices[i]);
@@ -959,12 +967,12 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
-#else // defined(GGML_USE_MUSA)
+#elif defined(GGML_USE_MUSA)
 
 // MUSA lacks the host-mapped pinned-memory APIs (cudaHostAllocPortable
-// / cudaHostAllocMapped / cudaHostGetDevicePointer) and a device-side
-// sleep intrinsic that this implementation relies on, so the internal
-// AllReduce is unavailable there. The dispatcher in ggml-cuda.cu treats
+// / cudaHostAllocMapped / cudaHostGetDevicePointer) that this implementation
+// relies on, so the internal AllReduce is a CUDA/HIP feature (see
+// allreduce-hip.cu for the HIP port).  The dispatcher in ggml-cuda.cu treats
 // a nullptr pipeline as "init failed" and silently falls back to the meta
 // backend's generic AllReduce.
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int *, size_t) {
@@ -976,4 +984,19 @@ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tens
     return false;
 }
 
-#endif // !defined(GGML_USE_MUSA)
+// WIP fused-stage hook: no-op on non-HIP builds (the internal AR is HIP-only).
+void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * user_data) {
+    GGML_UNUSED(device);
+    GGML_UNUSED(fn);
+    GGML_UNUSED(user_data);
+}
+
+void ggml_cuda_ar_stage_hook_run(int device, cudaStream_t stream,
+                                 const float * data, int64_t count) {
+    GGML_UNUSED(device);
+    GGML_UNUSED(stream);
+    GGML_UNUSED(data);
+    GGML_UNUSED(count);
+}
+
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
