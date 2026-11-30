@@ -4,6 +4,7 @@
 #include "common-context.cuh"
 #include "mm.cuh"
 #include "mmid.cuh"
+#include "moe-expert-cache.h"
 #include "quantize-types.cuh"
 
 #include <climits>
@@ -343,10 +344,10 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
 
 struct mmq_args {
     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst;
-    const ggml_cuda_mm_id_tile_spec * tile_spec; float * dst; const float * y_scale;
+    const ggml_cuda_mm_id_tile_spec * tile_spec; void * dst; const float * y_scale;
     // per-expert compact column bounds (the delivery's routed-compact dispatch keys on them); the same
     // compaction produces them, they are requested from ggml_cuda_launch_mm_ids_helper's optional output
-    const int32_t * expert_bounds;
+    const int32_t * expert_bounds; ggml_type type_dst;
     int64_t ncols_x; int64_t nrows_x; int64_t ncols_dst; int64_t stride_row_x; int64_t ncols_y; int64_t nrows_dst;
     int64_t nchannels_x; int64_t nchannels_y; int64_t stride_channel_x; int64_t stride_channel_y; int64_t stride_channel_dst;
     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
@@ -362,6 +363,10 @@ struct mmq_args {
     float glu_limit = 0.0f;
     // Prefill zero-copy L1 hot experts (`MOE_PREFILL_ZERO_COPY_L1`): optional direct L1 arena
     // resolution for `x` (and `x_gate` / `fusion.gate`) using 64-bit `size_t` offsets.
+    moe_cache_l1_src l1 = {};
+    moe_cache_l1_src l1_gate = {};
+    const ggml_tensor * l1_src0 = nullptr;
+    const ggml_tensor * l1_gate_src0 = nullptr;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {

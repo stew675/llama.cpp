@@ -5,6 +5,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include "ggml-moe-weighted-reduction.h"
 
 #include <algorithm>
 #include <cassert>
@@ -31,6 +32,7 @@
 // Cache the *value*, not the getenv() pointer: the MSVC CRT returns a buffer that the next getenv()
 // call overwrites, so a cached `const char *` can end up pointing at a different variable's value.
 #define GGML_ENV_STR(name) ([]() -> const char * { \
+}())
 
 struct ggml_backend_meta_device;
 struct ggml_backend_meta_buffer_type;
@@ -164,6 +166,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
 // chunked async-upload pipeline (`upload_backend`) engages under `-sm tensor`.  Without this the loader
 // falls back to a pageable `read_buf` and issues a raw async H2D from anonymous memory, which the SDMA
 // engine can read directly and fault on (ROCm 7.14, gfx1201) -- the `--load-mode none` startup fault.
+struct ggml_backend_meta_event_context {
     std::vector<ggml_backend_event_t> simple_events;
 };
 
@@ -254,6 +257,7 @@ static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const gg
         return false;
     }
     return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
+        [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_offload_op(simple_dev, op); });
 }
 
 static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
