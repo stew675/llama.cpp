@@ -371,8 +371,10 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .event_new            = */ ggml_backend_meta_device_event_new,
     /* .event_free           = */ ggml_backend_meta_device_event_free,
     /* .event_synchronize    = */ ggml_backend_meta_device_event_synchronize,
+    /* .moe_cache_preflight  = */ nullptr,
     /* .moe_cache_set_reserve = */ nullptr,
     /* .moe_cache_stats      = */ nullptr,
+    /* .moe_cache_rearm      = */ nullptr,
     /* .slab_work_size       = */ nullptr,
     /* .slab_headroom_bytes  = */ nullptr,
     /* .slab_stage_set        = */ ggml_backend_meta_device_slab_stage_set,
@@ -380,6 +382,7 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .slab_reserve_wide    = */ nullptr,
     /* .slab_narrow2_floor   = */ ggml_backend_meta_device_slab_narrow2_floor,
     /* .slab_compute_narrow2 = */ ggml_backend_meta_device_slab_compute_narrow2,
+    /* .moe_cache_set_host_pool   = */ nullptr,
     /* .moe_cache_set_host_source = */ nullptr,
     /* .slab_compute_plain   = */ ggml_backend_meta_device_slab_compute_plain,
     /* .slab_stage_region     = */ ggml_backend_meta_device_slab_stage_region,
@@ -396,8 +399,10 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .moe_host_master_buft           = */ nullptr,
     /* .moe_cache_band                 = */ nullptr,
     /* .moe_cache_forget               = */ nullptr,
+    /* .moe_cache_set_host_pool_budget = */ nullptr,
     /* .moe_heat_open                  = */ nullptr,
     /* .moe_heat_score                 = */ nullptr,
+    /* .moe_cache_set_host_fill_mode   = */ nullptr,
     /* .gtt_store_open                 = */ nullptr,
     /* .gtt_store_report               = */ nullptr,
     /* .gtt_store_lockable             = */ nullptr,
@@ -1187,13 +1192,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // consumed elementwise and carries its own value on the backend that produced it, so an elementwise
         // op simply follows the other operand's split.
         if (src_ss[0].axis >= 0 && src_ss[0].axis < GGML_MAX_DIMS &&
-                tensor->src[1]->ne[src_ss[0].axis] == 1 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                tensor->src[1]->ne[src_ss[0].axis] == 1 && (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
+                                                            src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE)) {
             return src_ss[0];
         }
         if (src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && (src_ss[0].axis == src_ss[1].axis ||
            (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL)))) {
             return src_ss[0]; // GGML_OP_ADD_ID
         }
+        // A per-device scalar broadcast over any other split: the result follows the other operand.  This is
+        // the MoE amax rescale's undo `y * e`, whose other operand is PARTIAL in the real graph (the partial
+        // down-projection sum, the factor must be applied before the all-reduce) and MIRRORED in the
+        // allocation-time `assume_sync` view.  PER_DEVICE and MIRRORED have identical per-backend extents, so
+        // returning the other operand's state keeps the layout -- and the reduce point -- unchanged.
         if (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE && tensor->src[0] != nullptr &&
                 ggml_can_repeat(tensor->src[1], tensor->src[0])) {
             return src_ss[0];
@@ -4869,7 +4880,10 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
 static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
+        if (simple_backend != nullptr && simple_backend->iface.moe_cache_pending != nullptr &&
+            simple_backend->iface.moe_cache_pending(simple_backend)) {
             return true;
+        }
     return false;
 }
 
@@ -4894,6 +4908,10 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const 
     bool all = true;
         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
         ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(weight_cpy, j);
+        if (simple_tensor == nullptr || simple_backend->iface.moe_cache_take_over == nullptr) {
+            return false;
+        }
+        all = all && simple_backend->iface.moe_cache_take_over(simple_backend, weight, simple_tensor, n_tok);
     return all;
 }
 
@@ -4979,7 +4997,11 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
     if (gather_read != nullptr) { *gather_read = 0; }
     int64_t cov = 0, all = 0, rd = 0;
         ggml_backend_t simple = ggml_backend_meta_simple_backend(backend, j);
+        if (simple == nullptr || simple->iface.moe_cache_residency == nullptr) {
+            continue;
+        }
         int64_t c = 0, h = 0, r = 0;
+        simple->iface.moe_cache_residency(simple, &c, &h, &r);
         cov += c;
         all += h;
         rd  += r;
@@ -5116,11 +5138,13 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .stage_input             = */ ggml_backend_meta_stage_input,
     /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
     /* .moe_cache_update        = */ ggml_backend_meta_moe_cache_update,
+    /* .moe_cache_take_over     = */ ggml_backend_meta_moe_cache_take_over,
     /* .moe_cache_band          = */ ggml_backend_meta_moe_cache_band,
     /* .moe_cache_gather        = */ ggml_backend_meta_moe_cache_gather,
     /* .moe_cache_remap         = */ ggml_backend_meta_moe_cache_remap,
     /* .moe_cache_pool_backed   = */ ggml_backend_meta_moe_cache_pool_backed,
     /* .cpy_tensor_async_nowait = */ nullptr,
+    /* .moe_cache_pending      = */ ggml_backend_meta_moe_cache_pending,
     /* .moe_cache_register     = */ ggml_backend_meta_moe_cache_register,
     /* .moe_cache_in_place     = */ ggml_backend_meta_moe_cache_in_place,
     /* .moe_cache_prefill_stream = */ nullptr,
@@ -5128,6 +5152,8 @@ static const ggml_backend_i ggml_backend_meta_i = {
     // stages per device through `stage_input`, so it has none (which is also why the pipeline declines on a Meta
     // split instead of calling it).
     /* .stage_release           = */ nullptr,
+    /* .moe_cache_residency     = */ ggml_backend_meta_moe_cache_residency,
+    /* .moe_cache_pass_view     = */ nullptr,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

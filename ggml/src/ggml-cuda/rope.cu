@@ -708,6 +708,7 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
                                                        ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
                                                        set_rows_stride, inplace, stream);
         } else if (src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_BF16) {
+            rope_neox_cuda<forward, float, nv_bfloat16>((const float *) src0_d, (nv_bfloat16 *) dst_d, ne00, ne01, ne02, s01,
                                                         s02, s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
                                                         ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
                                                         set_rows_stride, inplace, stream);
@@ -950,6 +951,7 @@ static __device__ __forceinline__ void rms_norm_mul_rope_f32_dev(
                             for (int e = 0; e < 64/warp_size; ++e) {
                                 const int col = col0 + e*warp_size + lane;
                                 rope_kv_quantize_group<kv>(reg[e], vrow, col);
+                            }
                         }
                     }
                 }
