@@ -556,6 +556,9 @@ struct ggml_backend_cuda_context {
     // the down matmul's own weight scale (ggml_get_src_scale(dst, 0)): the graph applies it as a post-pass over the
     // output the fold consumes in-register, so the fold applies it itself (issue #408).  per_expert indexes it through
     // mwr_fold_ids; the per-channel x per-expert form is refused at ARM time.
+    const ggml_tensor * mwr_fold_wscale  = nullptr;
+    bool                mwr_fold_wscale_per_expert = false;
+    const ggml_tensor * mwr_fold_ids     = nullptr;
     int                 mwr_fold_idx     = -1;
     const ggml_cgraph * mwr_fold_graph   = nullptr;
     // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
@@ -600,6 +603,20 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * glu_q8_1_node = nullptr;
     // WIP STEP 4 (RDNA4 MXFP4 bit 3): the up MUL_MAT_ID fused with its Clamped-ReLU^2 chain.  Recorded at the up
     // node, consumed by the matmul launcher, then the SCALE node skips the 5 chain nodes if the fused launch ran.
+    const ggml_tensor * nmx_up_act_up      = nullptr;
+    ggml_tensor *       nmx_up_act_out     = nullptr;
+    const ggml_tensor * nmx_up_act_s1      = nullptr;
+    float               nmx_up_act_scale   = 0.0f;
+    float               nmx_up_act_softcap = 0.0f;
+    bool                nmx_up_act_fused   = false;
+    // WIP STEP 5 bit 2: NemoChonk q|k|v projections write directly into the concat destination (the two CONCAT
+    // nodes are skipped).  Filled at the first projection node, read by the cublas / MMB exact launchers.
+    const ggml_tensor * nmx_cat_node[3] = {};
+    float *             nmx_cat_ptr[3]  = {};
+    int64_t             nmx_cat_ldc[3]  = {};
+    int                 nmx_cat_n       = 0;
+    const ggml_tensor * nmx_cat_skip1   = nullptr;
+    // GDN output norm (RMS_NORM + MUL) skipped at its node; the gate -> Q8_1 kernel computes it (ggml_cuda_gdn_norm_gate_*)
     const ggml_tensor * gdn_norm_pending = nullptr;
     int                 gdn_norm_gate_at = -1;   // the gate node that computes it
     // GDN output gated norm produced by the GDN launch (ggml_cuda_gdn_ng_*): the armed request, and once a launch took
@@ -621,6 +638,7 @@ struct ggml_backend_cuda_context {
     // pair: [5] taken, [6] declined (type, shape, expert count, a fusion, not RDNA4), [7] taken as the fused
     // {gate, up, SwiGLU} triple (GGML_CUDA_MOE_KQ_F16_GLU=0 turns that fusion off; the counter proves it ran, because
     // a bit-identical fusion is invisible to a text arm).  Host-side calls: a replayed graph adds nothing.
+    uint64_t            moe_kq_census[8] = {};
     const ggml_tensor * glu_q8_1_mm   = nullptr;
     std::vector<q8_1_cache_entry> q8_1_cache;
     size_t q8_1_arena_pos = 0;

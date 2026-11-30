@@ -67,6 +67,9 @@ void ggml_cuda_mul_mat_id_weighted_rdna3_5(
 // scale_arm: the caller's only fusion is the weight-scale fold (fusion.x_scale), which the MMVQ epilogue applies itself
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band = false, const bool scale_arm = false);
 // a MUL_MAT_ID whose src1 the MoE MMVQ path quantizes through the Q8_1 cache (src1->ne[1] = the expert count)
+bool ggml_cuda_glu_q8_1_mmid_ok(const ggml_tensor * mm);
+
+// the shexp-down co-launch request (mmvq.cu; armed by ggml_cuda_router_shexp_down_try_fuse)
 int ggml_cuda_mul_mat_id_weighted_down_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 
 // GDN gate / beta epilogue kill switch (`GGML_CUDA_FUSE_GDN_EPI=0`).  It lives here, in F2, because F2 reads it too

@@ -5303,6 +5303,23 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             false, 16, 8, false, false, true, false, { 1, 1 }));
     }
 
+    for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+        for (bool skip : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 512, 128, 512,
+                true, 16, 4, false, false, true, false, {1, 1}, skip));
+            test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 512, 128, 512,
+                true, 512, 10, false, false, true, false, {1, 1}, skip));
+        }
+    }
+    // RDNA4 exact INT8-WMMA Q5_0 / Q8_0 fused gate+up+SwiGLU routed-expert coverage (b=true, m=32 for J=32, m=128 for J=64, K=128/640, skipped slots).
+    for (ggml_type type_a : {GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+        for (bool skip : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU,  32,  64, 128,
+                true, 8, 4, true, false, true, false, {1, 1}, skip));
+            test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 128, 256, 640,
+                true, 8, 4, true, false, true, false, {1, 1}, skip));
+        }
+    }
     // Fused gate/up + GLU on the MMQ path, only used if its tiling is efficient: ~1280 tiles per case, one case per type and GLU op.
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,        17, 81920, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_K,   GGML_GLU_OP_GEGLU,        150, 40960, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
@@ -5313,6 +5330,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_0,   GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S,  GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
     // RDNA4 IQ3_S MMVQ fast path: both columns and the fused gate matrix over decode/verify widths.
+    for (int64_t tokens : {1, 2, 4, 8}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, tokens, 512, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, tokens, 512, 256, true, 16, 4, true, false, true, false, { 1, 1 }));
+    }
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, 4, 512, 256, false, 1, 1, false, true, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  6912, 256, false, 1, 1, false, false, true, true,  { 2, 3 }));
     // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
