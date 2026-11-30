@@ -1,5 +1,7 @@
+#include "common-reduce.cuh"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
+#include "ggml-moe-weighted-reduction.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
@@ -41,6 +43,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
+#include "ggml-cuda/mmb.cuh"
 #include "ggml-cuda/cpy-batch.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -1533,9 +1536,13 @@ static std::atomic<int> ggml_cuda_lock_counter;
 static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);   // GGML_CUDA_ASYNC_INPUT_LAZY_DONE, below
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    ggml_cuda_mmb_fp8_log_census(device);
+    ggml_cuda_mmb_release_all();
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+    // wip/slab-transient-absorption: steady-state accounting for the headroom campaign (gated on
+    // GGML_CUDA_SLAB_STATS).  Printed before the transients are released, so it reports the live layout.
     ggml_cuda_slab_log_stats(device, "context-exit");
 
     if (q8_1_arena != nullptr) {
@@ -1577,6 +1584,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
     }
         // the routed-expert k-quant GEMM census (GGML_CUDA_MOE_KQ_CENSUS=1): see moe_kq_census in common.cuh
+        static const bool census = [] { const char * e = getenv("GGML_CUDA_MOE_KQ_CENSUS"); return e != nullptr && atoi(e) != 0; }();
+                          device, (unsigned long long) moe_kq_census[0], (unsigned long long) moe_kq_census[1],
+                          (unsigned long long) moe_kq_census[2], (unsigned long long) moe_kq_census[3],
+                          (unsigned long long) moe_kq_census[4], (unsigned long long) moe_kq_census[5],
     h2d_stage_free();
 
     for (int i = 0; i < GGML_CUDA_MAX_STREAMS; ++i) {
@@ -1763,6 +1774,7 @@ static void ggml_cuda_async_input_drain(int device);   // GGML_CUDA_ASYNC_INPUT_
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     ggml_cuda_async_input_drain(ctx->device);   // a queued upload into this buffer must not run after it is freed
+    ggml_cuda_mmb_fp8_invalidate_buffer(buffer, ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 

@@ -4,6 +4,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include "ggml-moe-weighted-reduction.h"
 
 #include <algorithm>
 #include <cassert>
@@ -255,6 +256,8 @@ static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const gg
     if (op->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
+    return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
+        [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_offload_op(simple_dev, op); });
 }
 
 static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -282,8 +285,12 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
 // the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
 // `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
 // gather or take the serial upload.
+static void ggml_backend_meta_device_slab_stage_set(ggml_backend_dev_t dev, bool arm) {
     ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
+    for (ggml_backend_dev_t d : ctx->simple_devs) {
         ggml_backend_dev_slab_stage_set(d, arm);
+    }
+}
 
 static size_t ggml_backend_meta_device_slab_stage_region(ggml_backend_dev_t dev) {
     // the LARGEST child region: the context only asks "is anything carved?" (to decide a layout drop), and any
@@ -407,7 +414,6 @@ size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
     return meta_dev_ctx->simple_devs.size();
 }
 
-static ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
 ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
     GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
@@ -422,6 +428,8 @@ ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev,
 // `ggml_backend_meta_buffer_init_tensor_impl` uses to build each device's tensor (the split is
 // granularity-rounded, so it need not be even), and the byte size scales linearly with it because the
 // tensor is contiguous.
+size_t ggml_backend_meta_split_dev_bytes(const struct ggml_tensor * tensor,
+        const struct ggml_backend_meta_split_state * split_state, size_t n_devs, size_t dev) {
     if (tensor == nullptr || split_state == nullptr || dev >= n_devs) {
         return 0;
     }
