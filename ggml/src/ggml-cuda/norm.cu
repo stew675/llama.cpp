@@ -3,6 +3,8 @@
 #include "mmb.cuh"
 #include "mmvq.cuh"
 #include <cstdint>
+#include <set>
+#include <string>
 
 // RNE f32 -> bf16, bit-identical to mmb.cu's mmb_f2bf (used to emit the HC normalized stream's
 // BF16 copy from the producer so the following MMB GEMM can skip its own conversion pass).
@@ -1656,6 +1658,7 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
         if (!(n->src[0] == mul || n_src1 == mul)) {
             continue;
         }
+        if (n->op == GGML_OP_MUL_MAT && ggml_cuda_should_fuse_mul_mat_vec_q(n, true) &&
                 ggml_cuda_op_add_rms_norm_q8_1(ctx, node, norm, mul)) {
             return 2;
         }
@@ -1690,6 +1693,7 @@ int ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
         const bool mmid_single = n->op != GGML_OP_MUL_MAT_ID || n->ne[2] == 1;
         if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) &&
                 node->ne[0] % QK8_1 == 0 &&
+                ggml_cuda_should_fuse_mul_mat_vec_q(n, true) &&
                 mmid_single) {
             ggml_cuda_op_rms_norm_q8_1(ctx, node, mul);
             return 1;
@@ -1840,4 +1844,199 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
             (int64_t) (hc_post->nb[0]/sizeof(float)), (int64_t) (hc_post->nb[1]/sizeof(float)), (int64_t) (hc_post->nb[2]/sizeof(float)),
             (int64_t) (gamma->nb[1]/sizeof(float)), eps);
     return true;
+}
+
+// Three chained RMS norms in one launch (gemma4's FFN tail, 1 block per row):
+//   y1 = rms(a) * m1;  y2 = rms(b) * m2 + y1;  y3 = rms(y2) * m3 + r;  dst = s ? y3 * s[0] : y3
+// i.e. RMS_NORM+MUL, RMS_NORM+MUL+ADD, RMS_NORM+MUL+ADD (+ the scalar MUL) as the per-op fusions launch them: each norm is
+// the scalar wide form of rms_norm_f32 (same block size, same per-thread column order, same block_reduce, same expressions),
+// and y1 / y2 pass through an empty asm so the compiler cannot contract their products into the next add differently from
+// the separate launches, which read them from memory.  Bit-identical to those launches.  ncols <= 4*block_size.
+template <int block_size>
+static __global__ void rms_norm3_f32(const float * a, const float * b, const float * r,
+                                     const float * m1, const float * m2, const float * m3, const float * s, float * dst,
+                                     const int ncols, const int64_t sa, const int64_t sb, const int64_t sr,
+                                     const float eps1, const float eps2, const float eps3) {
+    ggml_cuda_pdl_lc();
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    extern __shared__ float s_sum[];
+    ggml_cuda_pdl_sync();
+    a   += row*sa;
+    b   += row*sb;
+    r   += row*sr;
+    dst += (int64_t) row*ncols;
+
+    float t1 = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = a[col];
+        t1 += xi * xi;
+    }
+    t1 = block_reduce<block_reduce_method::SUM, block_size>(t1, s_sum);
+    __syncthreads();
+    float t2 = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = b[col];
+        t2 += xi * xi;
+    }
+    t2 = block_reduce<block_reduce_method::SUM, block_size>(t2, s_sum);
+    __syncthreads();
+    const float mean1  = t1 / ncols;
+    const float scale1 = rsqrtf(mean1 + eps1);
+    const float mean2  = t2 / ncols;
+    const float scale2 = rsqrtf(mean2 + eps2);
+
+    float y[4];
+    float t3 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int col = tid + k*block_size;
+        if (col < ncols) {
+            const float xa = a[col];
+            float y1 = scale1 * xa * m1[col];
+            asm volatile("" : "+v"(y1));
+            const float xb = b[col];
+            float y2 = scale2 * xb * m2[col] + y1;
+            asm volatile("" : "+v"(y2));
+            y[k] = y2;
+            t3 += y2 * y2;
+        }
+    }
+    t3 = block_reduce<block_reduce_method::SUM, block_size>(t3, s_sum);
+    __syncthreads();
+    const float mean3  = t3 / ncols;
+    const float scale3 = rsqrtf(mean3 + eps3);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int col = tid + k*block_size;
+        if (col < ncols) {
+            float v = scale3 * y[k] * m3[col] + r[col];
+            if (s != nullptr) {
+                asm volatile("" : "+v"(v));
+                v = v * s[0];
+            }
+            dst[col] = v;
+        }
+    }
+}
+
+// The FFN tail of gemma4 (see rms_norm3_f32) at node i: RMS_NORM(a) MUL(m1) RMS_NORM(b) MUL(m2) ADD RMS_NORM MUL(m3) ADD(r)
+// [MUL(s, 1 element)].  Returns the number of nodes to skip, 0 when it does not match.  GGML_CUDA_FUSE_NORM3=0: off.
+int ggml_cuda_rms_norm3_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_NORM3"); return e == nullptr || atoi(e) != 0; }();
+    // the separate launches it replaces take the scalar wide form only while the float4 grouping is off
+    if (!on || i + 8 > cgraph->n_nodes || ggml_cuda_rms_norm_vec()) {
+        return 0;
+    }
+    ggml_tensor ** n = cgraph->nodes + i;
+    const ggml_op ops8[8] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD,
+                              GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
+    for (int k = 0; k < 8; ++k) {
+        if (n[k]->op != ops8[k] || n[k]->type != GGML_TYPE_F32) {
+            return 0;
+        }
+    }
+    const auto other = [](const ggml_tensor * op, const ggml_tensor * t) -> const ggml_tensor * {
+        return op->src[0] == t ? op->src[1] : (op->src[1] == t ? op->src[0] : nullptr);
+    };
+    const ggml_tensor * a  = n[0]->src[0];
+    const ggml_tensor * m1 = other(n[1], n[0]);
+    const ggml_tensor * b  = n[2]->src[0];
+    const ggml_tensor * m2 = other(n[3], n[2]);
+    const ggml_tensor * y1 = other(n[4], n[3]);
+    const ggml_tensor * m3 = other(n[6], n[5]);
+    const ggml_tensor * rr = other(n[7], n[6]);
+    if (m1 == nullptr || m2 == nullptr || y1 != n[1] || n[5]->src[0] != n[4] || m3 == nullptr || rr == nullptr) {
+        return 0;
+    }
+    const int64_t ncols = a->ne[0];
+    const int64_t nrows = ggml_nrows(a);
+    const auto row_ok = [&](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == ncols && ggml_nrows(t) == nrows && t->nb[0] == sizeof(float) &&
+               (nrows == 1 || (t->ne[2] == 1 && t->ne[3] == 1));
+    };
+    const auto w_ok = [&](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == ncols && ggml_nrows(t) == 1 && ggml_is_contiguous(t);
+    };
+    if (ncols < 1024 || ncols > 4*1024 || !row_ok(a) || !row_ok(b) || !row_ok(rr) || !w_ok(m1) || !w_ok(m2) || !w_ok(m3)) {
+        return 0;
+    }
+    for (int k = 0; k < 8; ++k) {
+        if (!ggml_is_contiguous(n[k]) || !ggml_are_same_shape(n[k], a)) {
+            return 0;
+        }
+    }
+    int count = 8;
+    const float * s = nullptr;
+    if (i + 8 < cgraph->n_nodes && n[8]->op == GGML_OP_MUL && n[8]->type == GGML_TYPE_F32 && ggml_is_contiguous(n[8]) &&
+            ggml_are_same_shape(n[8], a)) {
+        const ggml_tensor * st = other(n[8], n[7]);
+        if (st != nullptr && st->type == GGML_TYPE_F32 && ggml_nelements(st) == 1) {
+            s = (const float *) st->data;
+            count = 9;
+        }
+    }
+    // no operand may be one of the fused nodes (they are never written)
+    for (const ggml_tensor * t : { b, m1, m2, m3, rr, count == 9 ? other(n[8], n[7]) : nullptr }) {
+        for (int k = 0; t != nullptr && k < count; ++k) {
+            if (t == n[k]) {
+                return 0;
+            }
+        }
+    }
+    // the RMS_NORM+MUL+ADD launch leaves a non-contiguous first ADD operand to a plain ADD (no fma): keep to its gate
+    if (n[7]->src[0] == rr && !ggml_is_contiguous(rr)) {
+        return 0;
+    }
+    ggml_op ops[9];
+    for (int k = 0; k < count; ++k) {
+        ops[k] = n[k]->op;
+    }
+    const int out_idx = i + count - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, &out_idx, 1)) {
+        return 0;
+    }
+    // Own aliasing rule instead of ggml_cuda_check_fusion_memory_ranges (which refuses any overlap): the output is written
+    // only after the last block_reduce, when every read of this row's a and b is done, so it may reuse their memory; r is read by the
+    // thread that then writes the same column, so dst may be r exactly but must not overlap it otherwise; the weights and
+    // the scale must not overlap it at all.
+    const ggml_tensor * out = n[count - 1];
+    const auto overlap = [out](const ggml_tensor * t) {
+        const char * o0 = (const char *) out->data;
+        const char * t0 = (const char *) t->data;
+        return o0 < t0 + ggml_nbytes(t) && t0 < o0 + ggml_nbytes(out);
+    };
+    // across rows another block may still read its own a / b row while this one writes: with several rows a / b may only
+    // be dst exactly (each block then reads and writes its own row)
+    const auto same = [out](const ggml_tensor * t) { return t->data == out->data && ggml_are_same_stride(t, out); };
+    if ((overlap(rr) && !same(rr)) || (nrows > 1 && ((overlap(a) && !same(a)) || (overlap(b) && !same(b)))) ||
+            overlap(m1) || overlap(m2) || overlap(m3) ||
+            (count == 9 && overlap(other(n[8], n[7])))) {
+        return 0;
+    }
+    // GGML_CUDA_FUSE_NORM3_CENSUS=1: one line per process per (output node, rows class) this chain fuses (INFO, so
+    // `-lv 4`).  A fusion that silently stops matching reads the same text as one that runs, so this is the arm's
+    // non-vacuity proof; a GGML_CUDA_FUSE_NORM3=0 arm must print NOTHING.
+    static const bool census = [] { const char * e = getenv("GGML_CUDA_FUSE_NORM3_CENSUS"); return e != nullptr && atoi(e) != 0; }();
+    if (census) {
+        static std::set<std::string> seen;
+        const ggml_tensor * census_out = n[count - 1];
+        const std::string key = std::string(census_out->name) + (nrows > 1 ? "/multi" : "/single");
+        if (seen.emplace(key).second) {
+            GGML_LOG_INFO("NORM3 FUSE %s nodes=%d rows=%d ncols=%d graph=%s\n",
+                    census_out->name, count, (int) nrows, (int) ncols, nrows > 1 ? "multi" : "single");
+        }
+    }
+    float eps1, eps2, eps3;
+    memcpy(&eps1, n[0]->op_params, sizeof(float));
+    memcpy(&eps2, n[2]->op_params, sizeof(float));
+    memcpy(&eps3, n[5]->op_params, sizeof(float));
+    const auto row_stride = [](const ggml_tensor * t) { return (int64_t) (t->nb[1] / sizeof(float)); };
+    const dim3 blocks_num((unsigned) nrows, 1, 1);
+    const ggml_cuda_kernel_launch_params lp{ blocks_num, dim3(1024, 1, 1), 32 * sizeof(float), ctx.stream() };
+    ggml_cuda_kernel_launch(rms_norm3_f32<1024>, lp,
+        (const float *) a->data, (const float *) b->data, (const float *) rr->data,
+        (const float *) m1->data, (const float *) m2->data, (const float *) m3->data, s, (float *) n[count - 1]->data,
+        (int) ncols, row_stride(a), row_stride(b), row_stride(rr), eps1, eps2, eps3);
+    return count - 1;
 }

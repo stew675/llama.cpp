@@ -290,6 +290,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst0->type == GGML_TYPE_F32 && dst1->type == GGML_TYPE_F32);
     GGML_ASSERT(mmq_get_q8_1_ds_layout(src0->type) == mmq_get_q8_1_ds_layout(src0s[1]->type));
+    // The dispatch (ggml_cuda_try_fuse) excludes the native-FP4 types, so this function always
     // quantizes to Q8_1 and the per-tensor prec handed to ggml_cuda_mul_mat_q_switch_type is Q8.
     // keep the exclusion explicit.  (wip/mmq-prec-gate-fp4.)
     GGML_ASSERT(src0->type    != GGML_TYPE_NVFP4 && src0->type    != GGML_TYPE_MXFP4);

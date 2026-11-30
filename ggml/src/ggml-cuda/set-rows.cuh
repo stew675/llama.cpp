@@ -31,6 +31,7 @@ static __device__ __forceinline__ void ggml_cuda_quantize_q8_0_group(const float
 // lane j packing element j with element j + QK4_0/2.  Used by the KV-cache writes of the fused rope + FWHT kernel
 // for a q4_0 cache (GGML_CUDA_KV_FOLD_Q4_0).
 // WAVE32 ONLY: the ballot and both shuffles are one 32-lane group, so a 64-lane wave would mix two blocks.  The host
+// gates it (ggml_cuda_kv_fold_type_ok checks the running device's warp_size) and the launch sites assert it.
 static __device__ __forceinline__ void ggml_cuda_quantize_q4_0_group(const float v, block_q4_0 * blk, const int lane) {
     float amax = fabsf(v);
 #pragma unroll
@@ -62,6 +63,7 @@ static __device__ __forceinline__ void ggml_cuda_quantize_q4_0_group(const float
 // ballot over the 32 lanes gives (bit j = lane j's high bit), so the word is written whole by lane 0.  Used by the
 // KV-cache writes of the fused rope + FWHT kernel for a q5_0 cache (GGML_CUDA_KV_FOLD_Q5_0).
 // WAVE32 ONLY: the ballot and both shuffles are one 32-lane group, so a 64-lane wave would mix two blocks.  The host
+// gates it (ggml_cuda_kv_fold_type_ok checks the running device's warp_size) and the launch sites assert it.
 static __device__ __forceinline__ void ggml_cuda_quantize_q5_0_group(const float v, block_q5_0 * blk, const int lane) {
     float amax = fabsf(v);
 #pragma unroll
