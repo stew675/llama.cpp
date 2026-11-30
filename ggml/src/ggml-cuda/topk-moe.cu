@@ -1,8 +1,11 @@
+#include "common-math.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/common-reduce.cuh"
 #include "ggml.h"
 #include "topk-moe.cuh"
+#include "mmvf.cuh"
+#include "mmb.cuh"
 
 #include <cmath>
 #include <initializer_list>
@@ -452,8 +455,48 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
 // GGML_CUDA_FUSE_TRACE=1 (presence-only): one line per process per class when the fold LAUNCHES.  A gate has to be
 // able to tell "the fused router ran" from "the matcher stopped firing": both read the same logit number on a
 // comparison arm, which is how a change that silently disabled this fold was nearly shipped (WORKLOG.md 261211.015).
-static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
+static void topk_moe_trace(const bool router, const ggml_tensor * logits, const ggml_tensor * denom,
+                           const ggml_cuda_topk_moe_args & args) {
+    static const bool on = getenv("GGML_CUDA_FUSE_TRACE") != nullptr;
+    static bool seen[2] = { false, false };
+    if (!on || seen[router ? 1 : 0]) {
+        return;
+    }
+    seen[router ? 1 : 0] = true;
+    GGML_LOG_WARN("FUSE_TRACE topk-moe FIRE router=%d experts=%d n_rows=%d norm=%d groups=%d used=%d\n",
+                  (int) router, (int) logits->ne[0], (int) logits->ne[1], (int) (denom != nullptr),
+                  args.n_groups, args.n_group_used);
 }
+
+// denom is the node that turns the weight sum into the normalisation divisor: CLAMP (the sum clamped
+// from below, op param 0) or, since upstream 51ab45e3c, SCALE with scale 1 whose bias is ADDED
+// (DeepSeek-V4.1 / Inkling 2).  Both are read here, so the fused kernel's denominator is the unfused
+// chain's.
+static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
+    float norm_bias = 0.0f;
+    if (denom) {
+            norm_bias = ggml_get_op_params_f32(denom, 1);
+            clamp_val = ggml_get_op_params_f32(denom, 0);
+    }
+
+    topk_moe_config config;
+    config.use_sigmoid       = args.sigmoid;
+    config.use_sqrt_softplus = args.sqrt_softplus;
+    config.with_norm         = denom != nullptr;
+    config.delayed_softmax   = args.delayed_softmax;
+    config.n_groups          = args.n_groups;
+    config.n_group_used      = args.n_group_used;
+    config.norm_bias         = norm_bias;
+    // GGML_CUDA_TOPK_SORTED=0: the per-round scan of every candidate (same result)
+    static const bool sorted = [] { const char * e = getenv("GGML_CUDA_TOPK_SORTED"); return !e || atoi(e) != 0; }();
+    config.sorted            = sorted;
+    return config;
+}
+
+// GGML_CUDA_ROUTER_TOPK_LOG=1: a census of the topk-moe launches, folded with the router MUL_MAT or plain, per device,
+// expert count, token count and router weight type; one plain stderr line (the server's default log level drops INFO)
+// each time a count reaches a power of two.  It counts graph builds and captures, not CUDA-graph replays.  Never set it
+// in hash runs of llama-cli (stderr mixes into the text).
 static void topk_moe_census(const int device, const bool folded, const int n_experts, const int n_rows,
                             const ggml_type type, const bool padded) {
     }
@@ -485,26 +528,9 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
 
     const int n_expert_used = weights->ne[1];
 
-    const bool with_norm = denom != nullptr;
     float clamp_val = -INFINITY;
 
-    // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
-    float clamp_val = -INFINITY;
-    float norm_bias = 0.0f;
-    if (denom && denom->op == GGML_OP_SCALE) {
-        norm_bias = ggml_get_op_params_f32(denom, 1);
-    } else if (denom) {
-        clamp_val = ggml_get_op_params_f32(denom, 0);
-    }
-
-    topk_moe_config config;
-    config.use_sigmoid       = args.sigmoid;
-    config.use_sqrt_softplus = args.sqrt_softplus;
-    config.with_norm         = with_norm;
-    config.delayed_softmax   = args.delayed_softmax;
-    config.n_groups          = args.n_groups;
-    config.n_group_used      = args.n_group_used;
-    config.norm_bias         = norm_bias;
+    topk_moe_trace(false, logits, denom, args);
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
@@ -565,6 +591,20 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * router, const ggml_tensor * logits,
+                                  const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK"); return e == nullptr || atoi(e) != 0; }();
+    // GGML_CUDA_ROUTER_TOPK=2: also on RDNA4 with 256 experts (A/B of the gate below)
+    const ggml_tensor * x = router->src[0];
+    const ggml_tensor * y = router->src[1];
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
+            ggml_get_op_params_i32(router, 1) == GGML_HINT_SRC0_IS_HADAMARD || bad_padding_clear ||
+            !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[0] % 2 != 0 || !ggml_is_contiguous(y) ||
+        return false;
+    const ggml_cuda_device_info::cuda_device_info & dev = ggml_cuda_info().devices[ctx.device];
+    // the dispatcher takes MMB ahead of mul_mat_vec_f where it supports the shape
+    // (the dispatcher asks ggml_cuda_should_use_mmvf with ne11 = 1 for every column count of the decode/verify band)
     if (dev.warp_size != 32 || ggml_cuda_mmb_supported_mm(x, y, router) ||
             !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
         return false;
@@ -572,3 +612,30 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
     // the BF16 router, 512 experts and 2..4 token columns: RDNA4, and the 2..4 token columns of an F32 router with up to
     // 256 experts on RDNA3_0 (every other arch keeps the F32 1-token fold)
     // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3_0 keeps the 1-token fold only
+        return false;
+    // mul_mat_vec_f's block size choice (mmvf.cu): the fewest K iterations, the smallest block on a tie
+    const int64_t max_block_size = dev.cc > GGML_CUDA_CC_OFFSET_AMD && dev.cc < GGML_CUDA_CC_RDNA1 ? 128 : 256;
+    int64_t block_size_best = dev.warp_size;
+    int64_t niter_best      = (x->ne[0] + 2*dev.warp_size - 1) / (2*dev.warp_size);
+    for (int64_t block_size = 2*dev.warp_size; block_size <= max_block_size; block_size += dev.warp_size) {
+        const int64_t niter = (x->ne[0] + 2*block_size - 1) / (2*block_size);
+        if (niter < niter_best) {
+            niter_best      = niter;
+            block_size_best = block_size;
+        }
+    }
+    return block_size_best == TOPK_MOE_ROWS_PER_BLOCK * 32;
+}
+
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+    const ggml_tensor * x = router->src[0];
+    const int n_experts = x->ne[1];
+    GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
+    topk_moe_trace(true, router, denom, args);
+
+    // the last slot of the MoE reduction counters: the down + reduction fold uses at most GGML_CUDA_MOE_RED_CNT - 1
+        constexpr int NE = decltype(ne_c)::value;
+        case  64: launch(std::integral_constant<int,  64>{}); break;
+        case 128: launch(std::integral_constant<int, 128>{}); break;
+        case 256: launch(std::integral_constant<int, 256>{}); break;
+        default: GGML_ABORT("fatal error");

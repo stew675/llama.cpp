@@ -1315,18 +1315,31 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 1024, 1024, 64, {1, 1}, {1, 1}));
     // The larger grid also reaches the 128x128 tile on gfx1100 (nsm*2 = 96), so both gfx11
     // geometries are exercised at the default min_t on every validated arch.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 1536, 1536, 64, {1, 1}, {1, 1}));
+
+    // RDNA4 exact per-32 Q8_1 x Q5_0 INT8-WMMA dense prefill (block 0006, default on): the 64-row
+    // tile (M < 128) with partial M/T, the aligned minimum, and the 128-row tile past the nsm*2
+    // workgroup threshold -- the shapes a real Q5_0 model runs.  At the default min_t=128 the
+    // pre-existing Q5_0 eval cases never reach the dense kernels (their T is below the floor).
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 48, 257, 320, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 193, 257, 320, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 128, 128, 64,  {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 1024, 1024, 64, {1, 1}, {1, 1}));
     // The larger grid also reaches the 128x128 tile on gfx1100 (nsm*2 = 96), so both gfx11
     // geometries are exercised at the default min_t on every validated arch.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 1536, 1536, 64, {1, 1}, {1, 1}));
+
+    // RDNA4 exact per-32 Q8_1 x IQ3_S INT8-WMMA dense prefill (block 0006, default on): the 64-row
+    // tile (M < 128) with partial M/T, the aligned minimum, and the 128-row tile past the nsm*2
+    // workgroup threshold -- the shapes a real IQ3_S model runs.  K is a multiple of 256 (a whole
+    // block_iq3_s super-block) here, unlike the 64-value IQ4_NL/Q5_0 cases above.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 48, 257, 256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 193, 257, 256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 128, 128, 256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 1024, 1024, 256, {1, 1}, {1, 1}));
     // The larger grid also reaches the 128x128 tile on gfx1100 (nsm*2 = 96), so both gfx11
     // geometries are exercised at the default min_t on every validated arch.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 1536, 1536, 256, {1, 1}, {1, 1}));
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
@@ -1396,6 +1409,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    // at least 48M weights: the RDNA3 kernels for large matrices at speculative verify widths (last one: rows not a multiple of 4)
+    for (int n : {1, 2, 6, 7, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8192, n, 6144, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6144, n, 8192, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8190, 8, 6144, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
@@ -1476,6 +1495,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 8, 2, false, 72, 16, 2304));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 4, 4, false, 72, 16, 2304, 80, false, false, 2));
+    // routed experts of Qwen4-35B-A3B (256 experts, 8 per token) with 512 tokens: gate / up 2048 -> 512 (per slot and with src1
+    // broadcast to the experts, as the model's), down 512 -> 2048; on RDNA4 the int8 routed-expert GEMM takes them (mmq-moe-kq.cu), with GGML_CUDA_MOE_KQ_F16=1 the f16 one (mmq-moe-kq-f16.cu)
     for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false,  512, 512, 2048));
         test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, true,   512, 512, 2048));
@@ -2017,6 +2038,23 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // r558 (A7): routed exact INT8-WMMA IQ4_NL / IQ4_XS -- prefill widths that reach the MMB routed
     // predicate (T >= min_t), skipped slots, both descriptor tile classes (big: 16 experts/4 used ->
     // ~128 rows per expert; small: 512 experts/10 used -> ~10 rows), and the fused gate+up+SwiGLU lane.
+    for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+        for (bool skip : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 128, 512, 512, 0, false, skip));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false, 128, 512, 512, 0, false, skip));
+        }
+    }
+    // RDNA4 exact INT8-WMMA Q5_0 / Q8_0 routed-expert coverage (odd-block 22B/34B alignment, J=32 and J=64, broadcast and per-slot src1, skipped slots).
+    for (ggml_type type_a : {GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+        for (bool b : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, b,  64,  32, 128, 0, false, true));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, b, 256,  64, 256, 0, false, true));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, b, 512, 128, 640, 0, false, false));
+        }
+    }
+    // Routed-expert eligibility needs >= 8 experts (`mmq_rdna3_5_id_n_experts_ok`), and the only cases the IQ
+    // super-block layouts used to have carry 4 mats, which every routed kernel declines -- so IQ2_S and IQ3_XXS had
+    // no op oracle at all until r505 added these (the GGML_CUDA_MOE_KQ_F16_IQ arm serves both).
     for (ggml_type type_a : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
         for (bool b : {false, true}) {
             for (int n : {1, 8, 32}) {

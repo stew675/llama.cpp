@@ -5,6 +5,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include "ggml-moe-weighted-reduction.h"
 
 #include <algorithm>
 #include <cassert>
@@ -178,6 +179,7 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
         if (simple_ev == nullptr) {
             for (ggml_backend_event_t e : ev_ctx->simple_events) {
                 ggml_backend_event_free(e);
+            }
             delete ev_ctx;
             return nullptr;
         }
@@ -566,6 +568,9 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
     return margin_pct == SIZE_MAX ? 0 : margin_pct;
 }
 
+static size_t ggml_backend_meta_buffer_type_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
+    // Same conservative aggregation as the margin above: the one meta allocation is split across the
+    // constituents, so use a chunk size only when every constituent agrees on one.
     for (size_t i = 0; i < n_simple_bufts; i++) {
         if (c == 0) {
             return 0;

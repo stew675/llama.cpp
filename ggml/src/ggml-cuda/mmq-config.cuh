@@ -4,6 +4,7 @@
 #include "common-context.cuh"
 #include "mm.cuh"
 #include "mmid.cuh"
+#include "moe-expert-cache.h"
 #include "quantize-types.cuh"
 
 #define MMQ_DP4A_MAX_BATCH_SIZE 64 // Max. batch size to use for dp4a MMQ kernels when FP16 tensor cores are available.
@@ -338,6 +339,10 @@ struct mmq_args {
     float glu_limit = 0.0f;
     // Prefill zero-copy L1 hot experts (`MOE_PREFILL_ZERO_COPY_L1`): optional direct L1 arena
     // resolution for `x` (and `x_gate` / `fusion.gate`) using 64-bit `size_t` offsets.
+    moe_cache_l1_src l1 = {};
+    moe_cache_l1_src l1_gate = {};
+    const ggml_tensor * l1_src0 = nullptr;
+    const ggml_tensor * l1_gate_src0 = nullptr;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {

@@ -556,6 +556,9 @@ struct ggml_backend_cuda_context {
     // the down matmul's own weight scale (ggml_get_src_scale(dst, 0)): the graph applies it as a post-pass over the
     // output the fold consumes in-register, so the fold applies it itself (issue #408).  per_expert indexes it through
     // mwr_fold_ids; the per-channel x per-expert form is refused at ARM time.
+    const ggml_tensor * mwr_fold_wscale  = nullptr;
+    bool                mwr_fold_wscale_per_expert = false;
+    const ggml_tensor * mwr_fold_ids     = nullptr;
     int                 mwr_fold_idx     = -1;
     const ggml_cgraph * mwr_fold_graph   = nullptr;
     // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
@@ -620,6 +623,7 @@ struct ggml_backend_cuda_context {
     // pair: [5] taken, [6] declined (type, shape, expert count, a fusion, not RDNA4), [7] taken as the fused
     // {gate, up, SwiGLU} triple (GGML_CUDA_MOE_KQ_F16_GLU=0 turns that fusion off; the counter proves it ran, because
     // a bit-identical fusion is invisible to a text arm).  Host-side calls: a replayed graph adds nothing.
+    uint64_t            moe_kq_census[8] = {};
     const ggml_tensor * glu_q8_1_mm   = nullptr;
     std::vector<q8_1_cache_entry> q8_1_cache;
     size_t q8_1_arena_pos = 0;
