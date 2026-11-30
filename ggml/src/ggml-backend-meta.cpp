@@ -55,6 +55,8 @@ const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis
             return "MIRRORED";
         case GGML_BACKEND_SPLIT_AXIS_PARTIAL:
             return "PARTIAL";
+        case GGML_BACKEND_SPLIT_AXIS_PER_DEVICE:
+            return "PER_DEVICE";
         case GGML_BACKEND_SPLIT_AXIS_NONE:
             return "NONE";
         case GGML_BACKEND_SPLIT_AXIS_UNKNOWN:
@@ -68,6 +70,10 @@ const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis
 // meta backend device
 //
 
+// Upper bound on the "rows" (elements of every dim above the split axis) an ALL_GATHER collective copies
+// per (source, destination) pair.  The only producer is the DFlash2 selector's draft batch, whose row count
+// is the draft block size times the number of sequences: 16 sequences of an 8-token block is far above any
+// supported --parallel.  A larger batch trips the bound assert instead of overrunning the view pool.
 #define GGML_META_GATHER_MAX_ROWS 128
 
 struct ggml_backend_meta_device_context {
@@ -183,6 +189,7 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
         if (simple_ev == nullptr) {
             for (ggml_backend_event_t e : ev_ctx->simple_events) {
                 ggml_backend_event_free(e);
+            }
             delete ev_ctx;
             return nullptr;
         }
@@ -1197,12 +1204,29 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (scalar_only && ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
             ret = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
         }
+        if (ret.axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+            // the operands' splits disagree and the op is not one that can reconcile them
+            std::string ops;
+            for (int i = 0; i < GGML_MAX_SRC; i++) {
+                if (tensor->src[i] != nullptr) {
+                    ops += " src" + std::to_string(i) + "=" + ggml_backend_meta_split_axis_name(src_ss[i].axis);
+                }
+            }
+            GGML_LOG_ERROR("%s: no split state for %s (%s)%s\n", __func__, tensor->name, ggml_op_name(tensor->op), ops.c_str());
+        }
         GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
         return ret;
     };
 
     // Some ops process data on a per-row bases:
     auto handle_per_row = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // dim 0 is the reduction axis, so an axis-0 split is normally a CROSS-DEVICE reduction.  The exception is
+        // a split that no device straddles: if every per-device extent is either empty or the WHOLE row, each
+        // device owns complete rows and reduces them locally, and the state passes through unchanged.
+        // gemma4's full-attention layers have a single KV head, so their 512-wide K/V projection row is placed
+        // whole on one device (measured `ne_per_dev = [0, 512]`); the per-head K norm, the V rms_norm and the
+        // rope then find an axis-0 split whose every row is whole.  A genuine straddle (e.g. [256, 256] over a
+        // 512 row) is still rejected -- that one really would need a cross-device reduction.
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0) {
             bool whole_rows = true;
             for (size_t s = 0; s < src_ss[0].n_segments && whole_rows; s++) {
@@ -1226,12 +1250,33 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // consumed elementwise and carries its own value on the backend that produced it, so an elementwise
         // op simply follows the other operand's split.
         if (src_ss[0].axis >= 0 && src_ss[0].axis < GGML_MAX_DIMS &&
-                tensor->src[1]->ne[src_ss[0].axis] == 1 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                tensor->src[1]->ne[src_ss[0].axis] == 1 && (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
+                                                            src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE)) {
             return src_ss[0];
         }
         if (src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && (src_ss[0].axis == src_ss[1].axis ||
            (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL)))) {
             return src_ss[0]; // GGML_OP_ADD_ID
+        }
+        // A per-device scalar broadcast over any other split: the result follows the other operand.  This is
+        // the MoE amax rescale's undo `y * e`, whose other operand is PARTIAL in the real graph (the partial
+        // down-projection sum, the factor must be applied before the all-reduce) and MIRRORED in the
+        // allocation-time `assume_sync` view.  PER_DEVICE and MIRRORED have identical per-backend extents, so
+        // returning the other operand's state keeps the layout -- and the reduce point -- unchanged.
+        if (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE && tensor->src[0] != nullptr &&
+                ggml_can_repeat(tensor->src[1], tensor->src[0])) {
+            return src_ss[0];
+        }
+
+        // An elementwise op whose OTHER operand is MIRRORED and of the same shape: the result follows the split
+        // operand, whatever its split is, because nothing is reduced and the mirrored operand is present in full
+        // on every backend.  A per-head norm weight is exactly this: gemma4's full-attention K/V row is 512 wide
+        // with a single KV head, so the row lands whole on one device (axis-0 split, extents [0, 512]) while the
+        // [512] norm weight is MIRRORED -- the broadcast case above only covers ne[axis] == 1.
+        if ((src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED || src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE) &&
+                tensor->src[1] != nullptr && ggml_are_same_shape(tensor->src[0], tensor->src[1])) {
+            return src_ss[0];
+        }
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && tensor->src[1] != nullptr &&
                 ggml_are_same_shape(tensor->src[0], tensor->src[1])) {
             return src_ss[1];
@@ -1494,6 +1539,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     // slice is written into every device's copy at that slice's own offset, which keeps the element
     // positions of a split axis-0 input (the Draft/DFlash2 selector's global vocabulary indices).
     auto handle_all_gather = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_PER_DEVICE &&
+                "a per-device (relaxed-tensor) tensor cannot be gathered: every backend already holds a full,\n"
+                "different copy -- the value is only defined for elementwise use on its own backend");
         GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
                 (src_ss[0].axis >= GGML_BACKEND_SPLIT_AXIS_0 && src_ss[0].axis < GGML_MAX_DIMS));
         return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
@@ -1531,8 +1579,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     // applied to that backend's own partial before the all-reduce: `e` is a power of two, so `sum(w . (x/e)) * e
     // == sum(w . x)`, exactly, and `e_local <= e_global` means every backend keeps at least the reference's
     // f16 headroom.  See GGML_BACKEND_SPLIT_AXIS_PER_DEVICE and `-sm relaxed-tensor`.
+    auto handle_pool_1d = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0) {
             // Only the full-row MAX reduction that the amax rescale builds is understood.  A windowed pool
             // over a split axis would change the OUTPUT shape per backend, which no split state can express.
+            const int32_t * p = (const int32_t *) tensor->op_params;
+            GGML_ASSERT(p[0] == GGML_OP_POOL_MAX);
+            GGML_ASSERT(p[1] == p[2] && p[1] >= tensor->src[0]->ne[0] + 2*p[3] &&
+                    "POOL_1D over an axis-0 split is only supported for the whole-row amax max reduction");
+            return {GGML_BACKEND_SPLIT_AXIS_PER_DEVICE, {0}, {1}, 1};
+        }
+        return src_ss[0];
+    };
+
     auto handle_flash_attn_ext = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         GGML_ASSERT(tensor->src[3] == nullptr || src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 
@@ -1548,6 +1607,16 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_2;
         const bool kv_mirrored = src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
                 src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+        // A KV slice that is empty-or-whole on every device: gemma4's single-KV-head full-attention layers
+        // put the whole 512-wide K/V row (granularity == the whole row) and therefore the whole KV cache on
+        // ONE device.  Depending on how the cache is viewed that state arrives split on the kv-head axis
+        // (`[0, 1]`, already accepted above) or on the cache's embd axis (`[0, 512]`, reached when the ubatch
+        // carries several sequences and the view spans the cache's stream dimension -- llama-server
+        // `-np > 1`, `llama-batched-bench -npl > 1`, `llama-perplexity --kl-divergence`).  Both mean the same
+        // thing: nothing is reduced, the owning device computes the whole op, and a device with a zero-sized
+        // source has its node disabled (`GGML_TENSOR_FLAG_COMPUTE` clear) exactly as in the axis-2 case.
+        // The query must be empty-or-whole *on the same devices* as the KV: a device holding queries but no
+        // K/V would compute rows nothing serves, which is the genuinely-broken combination this rejects.
         auto whole_mask = [&](const ggml_backend_meta_split_state & ss, const ggml_tensor * t, uint32_t & mask) -> bool {
             mask = 0;
             if (ss.axis < 0 || ss.axis >= GGML_MAX_DIMS || t == nullptr) {
@@ -1771,7 +1840,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // device and every accessor would copy nothing.
         auto names_device = [&](const ggml_backend_meta_split_state & s) {
             for (size_t j = 0; j < n_bufs; j++) {
+                if (s.ne[j] != 0) {
                     return true;
+                }
             }
             return false;
         };
@@ -1784,6 +1855,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 continue;
             }
             const bool sentinel = src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE && !names_device(src_ss[i]);
+            if (sentinel) {
                 continue;
             }
             if (src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
@@ -1970,6 +2042,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_UPSCALE: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
+            case GGML_OP_POOL_1D: {
+                split_state = handle_pool_1d(src_ss);
             } break;
             case GGML_OP_PAD: {
                 split_state = handle_pad(src_ss);
@@ -2718,6 +2792,9 @@ static void ggml_backend_meta_buffer_memset_tensor(
             GGML_ASSERT(value == 0);
             [[fallthrough]];
         }
+        case GGML_BACKEND_SPLIT_AXIS_PER_DEVICE: {
+            GGML_ABORT("%s: a per-device (relaxed-tensor) tensor cannot be memset as one tensor", __func__);
+        }
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
@@ -2738,6 +2815,14 @@ static void ggml_backend_meta_buffer_memset_tensor(
     }
 }
 
+// ONE description of the split geometry, and the only one: the read (ggml_backend_meta_get_tensor_impl below), the
+// write (this function) and a frontend's packed-stage splice all walk ggml_backend_meta_split_plan.  A second walker
+// -- or a consumer that re-derives a direction from a read-shaped list -- is how a MIRRORED window was written to ONE
+// device while the other kept the previous state (wip/state-stage-per-device step 4, measured as torn text).
+// tests/test-backend-meta-plan.cpp drives the buffer's own get AND set through the plan, so a divergence between the
+// description and the implementations it replaces fails there rather than in a state restore.
+// `who` names the CALLER for the one diagnostic this function owns (a shape with no single window); it is threaded
+// through rather than taken from `__func__` so the message keeps naming the operation the user actually reached.
 static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offset, size_t size,
         ggml_backend_split_piece * pieces, size_t * n_pieces, const char * who);
 
@@ -4354,7 +4439,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         }
                         ggml_tensor * next = cgraph->nodes[id+1];
                         if (next->op == GGML_OP_MUL && next->src[0] == node &&
-                                ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                                (ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
+                                 ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE)) {
+                            // A per-device operand (the MoE amax rescale's undo factor) must be included in the
+                            // branch, so the reduce point stays AFTER it: each backend then applies its own
+                            // factor to its own partial, which is what makes the per-device value cancel.
+                            // Stopping before this MUL would reduce the unscaled partials and then multiply the
+                            // sum by one backend's factor -- wrong, and silently so whenever every factor is 1.
                             node = next;
                             id++;
                             idr = id;

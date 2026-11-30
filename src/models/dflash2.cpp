@@ -150,8 +150,10 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     // `devices` is the meta wrapper itself (one entry, `is_meta`) for a >= 2-device tensor split, so this
     // is exactly "the logits are vocab-split": a single device has no split, and a tensor split over one
     // device skips the wrapper (`llama_prepare_model_devices`).
+    if (llm_split_mode_is_tensor_like(model.split_mode()) && model.devices.size() == 1 && model.devices[0].is_meta) {
         logits = ggml_all_gather(ctx0, logits);
         g.cb(logits, "dflash2_logits_gathered", -1);
+    }
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, logits, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_tokens);

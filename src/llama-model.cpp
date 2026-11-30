@@ -423,9 +423,16 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
 
     if (model != nullptr) {
         model->arch = arch;
-        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !llm_arch_supports_sm_tensor(arch)) {
-            throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'");
+        if (llm_split_mode_is_tensor_like(params.split_mode) && !llm_arch_supports_sm_tensor(arch)) {
+            // [TAG_MOE_AMAX_SCALE] the ONLY refusal -sm relaxed-tensor relaxes is the MoE amax rescale's: no
+            // device holds a complete row, so each one pools its own slice and the factor differs per device
+            // -- which is exactly the per-device scalar the relaxed mode admits.  Every OTHER row of
+            // llm_arch_supports_sm_tensor() is refused for a reason the relaxed mode does not touch (ALiBi, a
+            // state tensor with no split state, an unsupported fused op), so it is refused there too: without
+            // that, the mode would be a blanket bypass of upstream's arch gate rather than a relaxation of
+            // the one rule it was added for.  `llm_arch_mmid_down_bf16()` is the amax set.
             const bool amax_only = llm_arch_mmid_down_bf16(arch);
+            const bool relaxed   = params.split_mode == LLAMA_SPLIT_MODE_RELAXED_TENSOR;
             if (!(relaxed && amax_only)) {
                 throw std::runtime_error(std::string(relaxed ? "LLAMA_SPLIT_MODE_RELAXED_TENSOR" :
                                                                "LLAMA_SPLIT_MODE_TENSOR") +
@@ -2485,15 +2492,13 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         }
 
         // the rotation blocks of the inputs of ffn_down, attn_output and ssm_out would straddle the device slices,
-        // and the sign vectors and the grouped GDN head order of ssm_out have no tensor split state
-        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-            throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR is not supported for models with Hadamard-folded weights (prism.hadamard), use -sm layer");
         // and the sign vectors and the grouped GDN head order of ssm_out have no tensor split state.
         // DELIVERY: the predicate is llm_split_mode_is_tensor_like(), not `== LLAMA_SPLIT_MODE_TENSOR` (upstream
         // #33080): `-sm relaxed-tensor` (block 0300) places the weights exactly as `-sm tensor` does, so a strict
         // equality would let the relaxed mode through to the meta backend's
         // GGML_ASSERT(split_state.ne[j] % div == 0) -- the abort this gate exists to prevent.  See
         // src/llama-impl.h, and DECISIONS.md D108 for the block decision the mode itself is still waiting on.
+        if (llm_split_mode_is_tensor_like(split_mode())) {
             throw std::runtime_error("tensor parallel split modes are not supported for models with Hadamard-folded weights (prism.hadamard), use -sm layer");
         }
 

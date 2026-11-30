@@ -378,7 +378,10 @@ static void llama_context_set_fa_tensor_parallel_hint(const llama_model & model)
             n_cuda_dev++;
         }
     }
+    ggml_set_fa_tensor_parallel(llm_split_mode_is_tensor_like(model.split_mode()) && n_cuda_dev > 1);
 }
+
+// true when this build exposes the CUDA/HIP backend at all
 static bool ggml_backend_cuda_family_available() {
     for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
         const char * name = ggml_backend_reg_name(ggml_backend_reg_get(i));
@@ -2751,7 +2754,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (sampler && llm_split_mode_is_tensor_like(model.split_mode())) {
         static bool warned = false;
         if (!warned) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
@@ -2777,7 +2780,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        sched_need_reserve = true;
+        // A reserve re-creates the scheduler, which frees and allocates every compute buffer again, so ask for one only
+        // when the buffers were not reserved with a backend sampler at least as wide as this one for the sequence.  A
+        // chain set again (the server sets a new one for every request), a narrower one, or a removal needs none: the
+        // graph is rebuilt anyway (its samplers are part of the reuse check), the output buffers are sized per decode,
+        // the allocator grows a buffer if a chain needs more, and only a WIDER chain can exceed the node capacity that
+        // graph_max_nodes() froze at the last reserve (ggml_build_forward asserts on it).
         const uint32_t n_nodes = llama_sampler_backend_n_nodes(sampler);
         const auto it = sampling.reserved.find(seq_id);
         if (!backend_sampler_reserve_once() || it == sampling.reserved.end() || it->second < n_nodes) {
@@ -2790,11 +2798,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && !can_offload) {
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
-        if (sampling.samplers.count(seq_id) > 0) {
         // no reserve: the buffers reserved with the sampler are large enough without it
+        if (!backend_sampler_reserve_once() && sampling.samplers.count(seq_id) > 0) {
             sched_need_reserve = true;
         }
-
         sampling.samplers.erase(seq_id);
 
         return false;
@@ -2803,7 +2810,6 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     // no reserve: the buffers reserved with the sampler are large enough without it
     sampling.samplers.erase(seq_id);
 
-    sched_need_reserve = true;
     if (!backend_sampler_reserve_once()) {
         sched_need_reserve = true;
     }
@@ -3196,6 +3202,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // Kept against upstream 62d6c8cb3's removal (DECISIONS.md D103 sub-question 2): the delivery's CUDA
         // `set_tensor_async` is the async-input ring, which orders the upload against the NEXT graph, never
         // against the previous compute's reads of the destination -- so the destination side still needs this.
+        if (cparams.pipeline_parallel) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
 
         n_reused++;
     } else {
@@ -3217,6 +3226,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        // wip/moe-verify-fusions (narrow-2): route the MTP draft context's compute allocation to the
+        // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
+        // first `alloc_graph`).
         const bool is_draft = cparams.ctx_other != nullptr;
         if (is_draft) {
             for (const auto & d : model.devices) {
@@ -6885,7 +6897,7 @@ llama_context * llama_init_from_model(
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }
 
-    if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (llm_split_mode_is_tensor_like(model->split_mode())) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR\n", __func__);
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -6897,6 +6909,16 @@ llama_context * llama_init_from_model(
         if (model->get_split_state_ud.n_devices == 1) {
             LLAMA_LOG_WARN("%s: SPLIT_MODE_TENSOR being used for a single device is not recommended\n", __func__);
         }
+
+        // SPLIT_MODE_TENSOR runs the attention through the flash-attention kernels split across
+        // the tensor-parallel devices. Those kernels have a native read path only for a subset of
+        // quantized types (see llama_kv_type_has_native_fa below, which must mirror
+        // ggml_cuda_fattn_kv_type_supported() in ggml/src/ggml-cuda/fattn.cu); for the rest
+        // (the k-quants and the remaining i-quants) the graph cannot express a splittable
+        // attention and the meta splitter aborts during reserve. This is only a problem when
+        // the Meta device is actually used
+        // (tensor split over >= 2 GPUs; a single-device "tensor" mode skips the Meta wrapper and
+        // is fine).
         const bool use_meta_device =
             [&]() {
                 for (const auto & dev : model->devices) {
@@ -6920,14 +6942,13 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
-        LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
     // Every model requires the same K and V cache types (rdna-boosts, 2026-09-11).  Upstream enforces
     // this for MLA and DeepSeek4 only; here it is general: every mixed pair measured 1.7-3.6x slower
     // than the same-type equivalent and never smaller, and the attention path - including the
     // split/flash-attention one - assumes type_k == type_v, so a mixed configuration is rejected
     // rather than accepted as a slow-but-valid one.  Both types default to f16, so only an explicit
     // --cache-type-k (or --cache-type-v) can trigger this.
+    if (params.type_k != params.type_v) {
         LLAMA_LOG_ERROR("%s: models require the same K and V cache types, got K=%s and V=%s; "
                 "set --cache-type-v to match --cache-type-k (both default to f16)\n",
                 __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
@@ -7032,7 +7053,6 @@ llama_context * llama_init_from_model(
 
         return ctx;
     } catch (const std::exception & err) {
-        LLAMA_LOG_ERROR("%s: failed to initialize the context: %s\n", __func__, err.what());
         // `--fit` probes the extra (draft) model by building its context BEFORE the target context exists, so a
         // model whose graph always needs the target's hidden state (ctx_other) fails here BY DESIGN; the fit
         // falls back to the derived reserve.  That case is expected, so report it as a warning; anything else

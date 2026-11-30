@@ -667,6 +667,8 @@ extern "C" {
         // single-device (`GGML_BACKEND_SPLIT_AXIS_NONE`) tensor: the meta backend's single-device compatibility
         // check admits MIRRORED only, so a NONE + PER_DEVICE mix is a loud assert rather than a silent layout
         // guess.  Measured on `flint` (2 devices, the mode's own model): 374 PER_DEVICE nodes, 0 such mixes.
+        GGML_BACKEND_SPLIT_AXIS_PER_DEVICE = 12,
+
         // for internal bookkeeping only:
         GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99,
     };
@@ -707,6 +709,7 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    // returns true if the device was created by ggml_backend_meta_device()
     GGML_API bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev);
 
     // Select the view slot (0 or 1) of the meta buffers' external views.  A context that keeps two graphs allocated at

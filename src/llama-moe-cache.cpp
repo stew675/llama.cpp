@@ -818,7 +818,7 @@ struct llama_moe_cache::impl {
         if (devices.empty()) {
             throw std::runtime_error("MoE cache requires a GPU backend");
         }
-        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        if (llm_split_mode_is_tensor_like(model.split_mode())) {
             throw std::runtime_error("MoE cache does not support tensor parallelism");
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
@@ -1338,6 +1338,10 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
+        // upstream relaxation (#33133): `sel` may be a scheduler copy with no source to read the shape from.  When
+        // it IS the RESHAPE build_lookup made, cross-check the per-layer record against it, so a stale `n_used`
+        // cannot silently re-interpret the layout: the old assertion pinned [n_used, n_tokens], this keeps the
+        // guarantee without re-imposing the restriction.
         if (sel->op == GGML_OP_RESHAPE && sel->src[0] != nullptr) {
             GGML_ASSERT(sel->src[0]->ne[0] == n_used && sel->src[0]->ne[1] == n_tokens);
         }
