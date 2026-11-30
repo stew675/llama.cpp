@@ -165,6 +165,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
 // engine can read directly and fault on (ROCm 7.14, gfx1201) -- the `--load-mode none` startup fault.
     std::vector<ggml_backend_event_t> simple_events;
 
+static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_t dev) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
     auto * ev_ctx = new ggml_backend_meta_event_context();
@@ -213,6 +214,7 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     // no simple backend has to implement it for the meta device to run it.
     if (op->op == GGML_OP_ALL_GATHER) {
         return true;
+    }
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
     return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
         [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_supports_op(simple_dev, op); });
@@ -404,7 +406,6 @@ size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
     return meta_dev_ctx->simple_devs.size();
 }
 
-static ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
 ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
     GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
@@ -419,6 +420,8 @@ ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev,
 // `ggml_backend_meta_buffer_init_tensor_impl` uses to build each device's tensor (the split is
 // granularity-rounded, so it need not be even), and the byte size scales linearly with it because the
 // tensor is contiguous.
+size_t ggml_backend_meta_split_dev_bytes(const struct ggml_tensor * tensor,
+        const struct ggml_backend_meta_split_state * split_state, size_t n_devs, size_t dev) {
     if (tensor == nullptr || split_state == nullptr || dev >= n_devs) {
         return 0;
     }
@@ -3918,10 +3921,12 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * 
 
 static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    float bw = 0.0f;
         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
         if (simple_backend->iface.stage_h2d_gbps == nullptr) {
             return 0.0f;
         }
+        const float b = simple_backend->iface.stage_h2d_gbps(simple_backend);
         if (b <= 0.0f) {
             return 0.0f;
         }
