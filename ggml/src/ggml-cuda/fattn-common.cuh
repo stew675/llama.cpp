@@ -1195,6 +1195,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                         }
                     } else {
                         // The delivery's RDNA2 (gfx1030) tile rule, now inside the matrix it belongs
+                        // to: an out-of-range row is CLAMPED to the last in-bounds row instead of
                         // the softmax, so the duplicated values never reach the result while every
                         // read stays inside the KV cache (the unchecked read past k_VKQ_max faults at
                         // a full 131k context).  The single global pointer also avoids the

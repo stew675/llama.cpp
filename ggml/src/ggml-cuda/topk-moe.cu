@@ -1,15 +1,33 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
 #include "topk-moe.cuh"
+#include "mmvf.cuh"
+#include "mmb.cuh"
 
 #include <cmath>
 #include <initializer_list>
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
+    bool use_sigmoid;
+    bool use_sqrt_softplus;
+    bool with_norm;
+    bool delayed_softmax;
+    int  n_groups;
+    int  n_group_used;
+    float norm_bias;       // the weight sum gets SCALE (sum + bias) instead of CLAMP: upstream 51ab45e3c
+    bool sorted;           // per-lane sorted candidates (see topk_moe_sort_lane); set by the launcher
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
+//
+// Must be bit-identical to the generic softmax -> block_reduce chain, otherwise whether this
+// fusion fires (an address-overlap decision in ggml_cuda_check_fusion_memory_ranges) changes the
+// model output.  The generic soft_max_f32 kernel launches one thread per column (a power of two
+// >= ncols, capped at 1024) and reduces with a per-warp butterfly followed by a cross-warp
+// butterfly.  Here lane l holds column `l + i*WARP_SIZE`, so the generic per-warp phase is exactly
+// warp_reduce_sum(vals[i]); the cross-warp phase then re-reduces those per-warp results.  The
+// fused kernel used to do a single flat warp reduction, which differs by ULPs.
 template <int experts_per_thread, bool use_limit>
 __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {
     float max_val = -INFINITY;
@@ -26,11 +44,34 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
 
     max_val = warp_reduce_max<warp_size>(max_val);
 
+    if (experts_per_thread == 1) {
+        // the generic kernel uses a single warp for ncols <= WARP_SIZE: one warp reduction
+        const bool  active  = !use_limit || (lane < limit);
+        vals[0]             = active ? expf(vals[0] - max_val) : 0.f;
+        const float sum     = warp_reduce_sum(vals[0]);
+        const float inv_sum = 1.0f / sum;
 
+        if (active) {
+            vals[0] *= inv_sum;
+        }
+        return;
+    }
+
+    // phase 1: per "virtual warp" (the generic kernel's consecutive 32-column group)
+    float partial = 0.f;
 #pragma unroll
+    for (int w = 0; w < experts_per_thread; w++) {
+        const int   idx    = lane + w * WARP_SIZE;
+        const bool  active = !use_limit || (idx < limit);
+        vals[w]            = active ? expf(vals[w] - max_val) : 0.f;
+        const float rw     = warp_reduce_sum(vals[w]);
+        if (lane == w) {
+            partial = rw;
         }
     }
 
+    // phase 2: re-reduce the per-warp results (lanes >= experts_per_thread contribute 0)
+    const float sum     = warp_reduce_sum(lane < experts_per_thread ? partial : 0.f);
     const float inv_sum = 1.0f / sum;
 
 #pragma unroll
@@ -65,6 +106,7 @@ __device__ void sqrt_softplus_warp_inplace(float (&vals)[experts_per_thread], co
     }
 }
 
+#if !defined(GGML_USE_HIP) || HIP_VERSION >= 60300000
 // Set -inf for experts outside the top n_group_used groups. Group score is the sum of its top-2 experts (DeepSeek V3).
 template <int n_experts, int experts_per_thread>
 __device__ void group_mask_warp_inplace(float (&vals)[experts_per_thread], const int n_groups, const int n_group_used, const int lane) {
@@ -111,6 +153,7 @@ __device__ void group_mask_warp_inplace(float (&vals)[experts_per_thread], const
         }
     }
 }
+#endif // !defined(GGML_USE_HIP) || HIP_VERSION >= 60300000
 
 static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_size)
 {
@@ -122,6 +165,91 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
     }
     return n_experts / warp_size + 1;
 }
+// Lane exchange of the top-k argmax butterfly.  On RDNA (GGML_CUDA_DPP_XOR) a DPP / permlanex16 move instead of
+// __shfl_xor_sync, which lowers to ds_bpermute through LDS: the argmax runs n_expert_used rounds of 5 dependent
+// stages with two exchanges each, so the LDS round trip was most of the kernel.  Same values, so the same result.
+template <int mask, typename T>
+static __device__ __forceinline__ T topk_moe_xor(const T x) {
+#if defined(GGML_CUDA_DPP_XOR)
+    return ggml_cuda_xor_lane<mask>(x);
+#else
+    return ggml_cuda_shfl_xor(x, mask, WARP_SIZE);
+#endif // defined(GGML_CUDA_DPP_XOR)
+}
+
+template <int mask>
+static __device__ __forceinline__ void topk_moe_argmax_stage(float & max_val, int & max_expert) {
+    const float val    = topk_moe_xor<mask>(max_val);
+    const int   expert = topk_moe_xor<mask>(max_expert);
+    if (val > max_val || (val == max_val && expert < max_expert)) {
+        max_val    = val;
+        max_expert = expert;
+    }
+}
+
+template <int mask>
+static __device__ __forceinline__ void topk_moe_argmax_stage_bias(float & max_val, float & max_val_s, int & max_expert) {
+    const float val    = topk_moe_xor<mask>(max_val);
+    const float val_s  = topk_moe_xor<mask>(max_val_s);
+    const int   expert = topk_moe_xor<mask>(max_expert);
+    if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
+        max_val    = val;
+        max_val_s  = val_s;
+        max_expert = expert;
+    }
+}
+
+// The argmax rounds pick experts in the order (value descending, lower expert index first on ties).  With `sorted`,
+// each candidate becomes one 64-bit key that orders the same way: the float's order-preserving bit pattern above the
+// inverted expert index (unique, so no two keys are equal), and each lane sorts its keys once (bitonic network, E a
+// power of 2).  A round is then a 5-stage max over the lane heads and a shift on the winning lane, with one unsigned
+// compare per step instead of the float/index tie logic.  The keys order exactly as the float compare does for any
+// never -0.0; NaN is already sanitized), and recovers the float bit-exactly from the key.
+static __device__ __forceinline__ uint64_t topk_moe_key(const float v, const int expert) {
+    const uint32_t u = __float_as_uint(v);
+    const uint32_t o = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ((uint64_t) o << 32) | (uint32_t) ~(uint32_t) expert;
+}
+
+static __device__ __forceinline__ float topk_moe_key_val(const uint64_t key) {
+    const uint32_t o = (uint32_t) (key >> 32);
+    return __uint_as_float((o & 0x80000000u) ? (o & 0x7FFFFFFFu) : ~o);
+}
+
+static __device__ __forceinline__ int topk_moe_key_expert(const uint64_t key) {
+    return (int) ~(uint32_t) key;
+}
+
+template <int mask>
+static __device__ __forceinline__ uint64_t topk_moe_key_max_stage(const uint64_t key) {
+    const uint32_t lo = topk_moe_xor<mask>((int) (uint32_t) key);
+    const uint32_t hi = topk_moe_xor<mask>((int) (uint32_t) (key >> 32));
+    const uint64_t other = ((uint64_t) hi << 32) | lo;
+    return other > key ? other : key;
+}
+
+template <int E>
+static __device__ __forceinline__ void topk_moe_sort_keys(uint64_t (&key)[E]) {
+    static_assert((E & (E - 1)) == 0, "bitonic network needs a power of 2");
+#pragma unroll
+    for (int k = 2; k <= E; k <<= 1) {
+#pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+#pragma unroll
+            for (int i = 0; i < E; ++i) {
+                const int l = i ^ j;
+                if (l > i) {
+                    // descending within (i & k) == 0 blocks, ascending in the others: a descending sort overall
+                    const uint64_t a = key[i];
+                    const uint64_t b = key[l];
+                    const bool swap = (i & k) == 0 ? b > a : a > b;
+                    key[i] = swap ? b : a;
+                    key[l] = swap ? a : b;
+                }
+            }
+        }
+    }
+}
 
 /*
     This kernel does the following:
@@ -132,6 +260,10 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
 
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
+// router: block b first computes logit b of the 1-token router MUL_MAT (F32 weights r_x, input r_y) exactly as
+// mul_mat_vec_f<float, float, 1, 256> does (same loop, same butterflies), and the block that finishes last (r_cnt,
+// a self-resetting counter) runs the selection below on the full row, so the separate topk launch goes away.
+template <int n_experts, bool has_bias, bool router = false>
 __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
 __global__ void topk_moe_cuda(const float *         logits,
                               float *               weights,
@@ -141,12 +273,63 @@ __global__ void topk_moe_cuda(const float *         logits,
                               const int             n_expert_used,
                               const float           clamp_val,
                               const float           scale_val,
+                              const topk_moe_config config,
+                              const float *         r_x,
+                              const float *         r_y,
+                              const int             r_ncols2,
+                              const int64_t         r_stride_row,
+                              int *                 r_cnt) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
+    if constexpr (router) {
+        ggml_cuda_pdl_sync();   // y is the previous kernel's output (as in mul_mat_vec_f)
+        static_assert(TOPK_MOE_ROWS_PER_BLOCK * WARP_SIZE == 256, "the router row is mul_mat_vec_f's 256-thread block");
+        constexpr int block_size = TOPK_MOE_ROWS_PER_BLOCK * WARP_SIZE;
+        const int tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+        __shared__ float buf_iw[WARP_SIZE];
+        __shared__ int   s_last;
+        if (tid < WARP_SIZE) {
+            buf_iw[tid] = 0.0f;
+        }
+        __syncthreads();
+        const float2 * x2 = (const float2 *) (r_x + (int64_t) blockIdx.x * r_stride_row);
+        const float2 * y2 = (const float2 *) r_y;
+        float sumf = 0.0f;
+#pragma unroll 4
+        for (int col2 = tid; col2 < r_ncols2; col2 += block_size) {
+            const float2 tmpx = x2[col2];
+            const float2 tmpy = y2[col2];
+            ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+        }
+        sumf = warp_reduce_sum<WARP_SIZE>(sumf);
+        buf_iw[tid / WARP_SIZE] = sumf;
+        __syncthreads();
+        if (tid < WARP_SIZE) {
+            sumf = buf_iw[tid];
+            sumf = warp_reduce_sum<WARP_SIZE>(sumf);
+        }
+        if (tid == 0) {
+            ((float *) logits)[blockIdx.x] = sumf;
+            __threadfence();
+            s_last = atomicAdd(r_cnt, 1) == (int) gridDim.x - 1;
+        }
+        __syncthreads();
+        if (!s_last) {
+            return;
+        }
+        __threadfence();
+        if (tid == 0) {
+            *r_cnt = 0;
+        }
+    } else {
+        GGML_UNUSED_VARS(r_x, r_y, r_ncols2, r_stride_row, r_cnt);
+    }
 #if defined(GGML_USE_MUSA)
     // MUSA: every warp of a partially filled block must reach the barrier below.
     const int row = MIN(blockIdx.x * blockDim.y + threadIdx.y, n_rows - 1);
 #else
+    const int row = router ? (int) threadIdx.y : blockIdx.x * blockDim.y + threadIdx.y;
 #endif // defined(GGML_USE_MUSA)
     if (row >= n_rows) {
         return;
@@ -170,6 +353,9 @@ __global__ void topk_moe_cuda(const float *         logits,
 #pragma unroll
     for (int i = 0; i < n_experts; i += warp_size) {
         const int expert  = i + threadIdx.x;
+        // router: the other blocks wrote the logits during this launch
+        wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ?
+            (router ? __builtin_nontemporal_load(logits + expert) : logits[expert]) : -INFINITY;
     }
 
     // Weights and IDs can alias logits, so wait until every row in the block reads its logits.
@@ -201,6 +387,7 @@ __global__ void topk_moe_cuda(const float *         logits,
     // when no bias, we use wt directly for both selection and weight values
     [[maybe_unused]] float selection_wt[has_bias ? experts_per_thread : 1];
 
+    if constexpr (has_bias) {
 #pragma unroll
         for (int i = 0; i < experts_per_thread; i++) {
             selection_wt[i] = -INFINITY;
@@ -218,6 +405,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 
     // without bias, masking wt is safe: the matcher ensures the kept groups hold all used experts
     if (config.n_groups > 0) {
+        if constexpr (has_bias) {
             group_mask_warp_inplace<n_experts>(selection_wt, config.n_groups, config.n_group_used, threadIdx.x);
         } else {
             group_mask_warp_inplace<n_experts>(wt, config.n_groups, config.n_group_used, threadIdx.x);
@@ -238,9 +426,58 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     ggml_cuda_pdl_lc();
+
+    constexpr bool sorted_ok = !has_bias && experts_per_thread >= 2 && n_experts % WARP_SIZE == 0 &&
+                               (experts_per_thread & (experts_per_thread - 1)) == 0;
+    const bool use_sorted = sorted_ok && config.sorted && !config.delayed_softmax;
+    if constexpr (sorted_ok) {
+        if (use_sorted) {
+            uint64_t key[experts_per_thread];
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; i++) {
+                key[i] = topk_moe_key(wt[i], threadIdx.x + i * WARP_SIZE);
+            }
+            topk_moe_sort_keys<experts_per_thread>(key);
+
+            for (int k = 0; k < n_expert_used; k++) {
+                static_assert(WARP_SIZE == 32, "five butterfly stages");
+                uint64_t best = key[0];
+                best = topk_moe_key_max_stage<16>(best);
+                best = topk_moe_key_max_stage<8>(best);
+                best = topk_moe_key_max_stage<4>(best);
+                best = topk_moe_key_max_stage<2>(best);
+                best = topk_moe_key_max_stage<1>(best);
+
+                if (key[0] == best) {
+#pragma unroll
+                    for (int i = 0; i < experts_per_thread - 1; i++) {
+                        key[i] = key[i + 1];
+                    }
+                    key[experts_per_thread - 1] = 0;   // below every candidate key
+                }
+
+                const float max_val    = topk_moe_key_val(best);
+                const int   max_expert = topk_moe_key_expert(best);
+
+                if ((k & (WARP_SIZE - 1)) == threadIdx.x) {
+                    output_weights[k / WARP_SIZE] = max_val;
+                }
+
+                if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
+                    ids[k] = max_expert;
+                    if (config.with_norm) {
+                        wt_sum += max_val;
+                    }
+                }
+            }
+        }
+    }
+
+    for (int k = 0; k < (use_sorted ? 0 : n_expert_used); k++) {
         float max_val    = wt[0];
         int   max_expert = threadIdx.x;
 
+        if constexpr (has_bias) {
             float max_val_s = selection_wt[0];
 
 #pragma unroll
@@ -253,6 +490,12 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
+            static_assert(WARP_SIZE == 32, "five butterfly stages");
+            topk_moe_argmax_stage_bias<16>(max_val, max_val_s, max_expert);
+            topk_moe_argmax_stage_bias<8>(max_val, max_val_s, max_expert);
+            topk_moe_argmax_stage_bias<4>(max_val, max_val_s, max_expert);
+            topk_moe_argmax_stage_bias<2>(max_val, max_val_s, max_expert);
+            topk_moe_argmax_stage_bias<1>(max_val, max_val_s, max_expert);
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
                 selection_wt[max_expert / warp_size] = -INFINITY;
@@ -267,6 +510,12 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
+            static_assert(WARP_SIZE == 32, "five butterfly stages");
+            topk_moe_argmax_stage<16>(max_val, max_expert);
+            topk_moe_argmax_stage<8>(max_val, max_expert);
+            topk_moe_argmax_stage<4>(max_val, max_expert);
+            topk_moe_argmax_stage<2>(max_val, max_expert);
+            topk_moe_argmax_stage<1>(max_val, max_expert);
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
                 wt[max_expert / warp_size] = -INFINITY;
@@ -286,7 +535,16 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     if (config.with_norm) {
+        if (n_expert_used <= WARP_SIZE) {
+            // match the generic sum_rows -> reduce_rows_f32 order exactly: lane j holds the
+            // weight of selection j in output_weights[0] (all k < WARP_SIZE rounds write index 0),
+            // and the generic kernel reduces with a warp butterfly over lanes 0..k-1
+            wt_sum = warp_reduce_sum(threadIdx.x < n_expert_used ? output_weights[0] : 0.f);
+        } else {
+            wt_sum = warp_reduce_sum(wt_sum);
         }
+        // sum + bias, which is what the unfused chain computes (0.0f on the CLAMP arm, so exact)
+        wt_sum = max(wt_sum, clamp_val) + config.norm_bias;
     }
 
     if (config.delayed_softmax) {
@@ -297,6 +555,11 @@ __global__ void topk_moe_cuda(const float *         logits,
     for (int i = 0; i < experts_per_thread; i++) {
         const int idx = i * warp_size + threadIdx.x;
         if (idx < n_expert_used) {
+            float w = output_weights[i];
+            if (config.with_norm) {
+                w = w / wt_sum; // generic div (weights / weights_sum), not a reciprocal multiply
+            }
+            weights[idx] = w * scale_val;
         }
     }
 }
@@ -325,47 +588,93 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     switch (n_expert) {
         case 1:
             ggml_cuda_kernel_launch(topk_moe_cuda<1, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 2:
             ggml_cuda_kernel_launch(topk_moe_cuda<2, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 4:
             ggml_cuda_kernel_launch(topk_moe_cuda<4, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 8:
             ggml_cuda_kernel_launch(topk_moe_cuda<8, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 16:
             ggml_cuda_kernel_launch(topk_moe_cuda<16, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 32:
             ggml_cuda_kernel_launch(topk_moe_cuda<32, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 64:
             ggml_cuda_kernel_launch(topk_moe_cuda<64, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 128:
             ggml_cuda_kernel_launch(topk_moe_cuda<128, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 256:
             ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 288: // StepFun 3.7
             ggml_cuda_kernel_launch(topk_moe_cuda<288, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 384: // DeepSeek V4.1
             ggml_cuda_kernel_launch(topk_moe_cuda<384, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 512:
             ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 576:
             ggml_cuda_kernel_launch(topk_moe_cuda<576, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         default:
             GGML_ASSERT(false && "fatal error");
     }
 // from below, op param 0) or, since upstream 51ab45e3c, SCALE with scale 1 whose bias is ADDED
+static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
+    float norm_bias = 0.0f;
+            norm_bias = ggml_get_op_params_f32(denom, 1);
+        } else {
+            clamp_val = ggml_get_op_params_f32(denom, 0);
+        }
+    }
+
+    topk_moe_config config;
+    config.use_sigmoid       = args.sigmoid;
+    config.use_sqrt_softplus = args.sqrt_softplus;
+    config.with_norm         = denom != nullptr;
+    config.delayed_softmax   = args.delayed_softmax;
+    config.n_groups          = args.n_groups;
+    config.n_group_used      = args.n_group_used;
+    config.norm_bias         = norm_bias;
+    // GGML_CUDA_TOPK_SORTED=0: the per-round scan of every candidate (same result)
+    static const bool sorted = [] { const char * e = getenv("GGML_CUDA_TOPK_SORTED"); return !e || atoi(e) != 0; }();
+    config.sorted            = sorted;
+    return config;
 }
 
 void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
@@ -450,6 +759,76 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+
+// 1-token router MUL_MAT + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused router is
+// mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed softmax.
+// The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
+// GGML_CUDA_ROUTER_TOPK=0: off.
+bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * router, const ggml_tensor * logits,
+                                  const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK"); return e == nullptr || atoi(e) != 0; }();
+    const ggml_tensor * x = router->src[0];
+    const ggml_tensor * y = router->src[1];
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
+    if (!on || router->op != GGML_OP_MUL_MAT || router != logits || bias != nullptr || args.delayed_softmax ||
+            ggml_get_op_params_i32(router, 1) == GGML_HINT_SRC0_IS_HADAMARD || bad_padding_clear ||
+            x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 || router->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[0] % 2 != 0 || !ggml_is_contiguous(y) ||
+            !ggml_is_contiguous(router) || y->ne[1] != 1 || y->ne[2] != 1 || y->ne[3] != 1 ||
+            (x->ne[1] != 64 && x->ne[1] != 128 && x->ne[1] != 256)) {
+        return false;
+    }
+    const ggml_cuda_device_info::cuda_device_info & dev = ggml_cuda_info().devices[ctx.device];
+    // the dispatcher takes MMB ahead of mul_mat_vec_f where it supports the shape
+    if (dev.warp_size != 32 || ggml_cuda_mmb_supported_mm(x, y, router) ||
             !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
         return false;
+    }
+    // RDNA4, 256 experts: the one launch is slower than the two (Qwen3.6-35B-A3B tg128 about -1 % on R9700)
+    if (GGML_CUDA_CC_IS_RDNA4(dev.cc) && x->ne[1] > 128) {
+        return false;
+    const int64_t max_block_size = dev.cc > GGML_CUDA_CC_OFFSET_AMD && dev.cc < GGML_CUDA_CC_RDNA1 ? 128 : 256;
+    int64_t block_size_best = dev.warp_size;
+    int64_t niter_best      = (x->ne[0] + 2*dev.warp_size - 1) / (2*dev.warp_size);
+    for (int64_t block_size = 2*dev.warp_size; block_size <= max_block_size; block_size += dev.warp_size) {
+        const int64_t niter = (x->ne[0] + 2*block_size - 1) / (2*block_size);
+        if (niter < niter_best) {
+            niter_best      = niter;
+            block_size_best = block_size;
+        }
+    }
+    return block_size_best == TOPK_MOE_ROWS_PER_BLOCK * 32;
+}
+                                  const ggml_tensor *             router,
+                                  ggml_tensor *                   weights,
+                                  ggml_tensor *                   ids,
                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
+                                  const ggml_tensor *             scale,
+                                  const ggml_cuda_topk_moe_args & args) {
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+    const ggml_tensor * x = router->src[0];
+    const int n_experts = x->ne[1];
+    GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
+    const int n_expert_used = weights->ne[1];
+    const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+    float clamp_val = -INFINITY;
+    // the last slot of the MoE reduction counters: the down + reduction fold uses at most GGML_CUDA_MOE_RED_CNT - 1
+    int * cnt = ctx.moe_red_counters() + GGML_CUDA_MOE_RED_CNT - 1;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+        dim3(n_experts, 1, 1), dim3(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1), 0, ctx.stream());
+    const auto launch = [&](auto ne_c) {
+        constexpr int NE = decltype(ne_c)::value;
+        ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true>, launch_params,
+            (const float *) router->data, (float *) weights->data, (int32_t *) ids->data, (float *) nullptr, 1,
+            n_expert_used, clamp_val, scale_val, config,
+            (const float *) x->data, (const float *) router->src[1]->data, (int) (x->ne[0] / 2),
+            (int64_t) (x->nb[1] / sizeof(float)), cnt);
+    };
+    switch (n_experts) {
+        case  64: launch(std::integral_constant<int,  64>{}); break;
+        case 128: launch(std::integral_constant<int, 128>{}); break;
+        case 256: launch(std::integral_constant<int, 256>{}); break;
+        default: GGML_ABORT("fatal error");
+    }
+}

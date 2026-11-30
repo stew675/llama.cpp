@@ -59,6 +59,7 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
 #endif
 
 #include "mmvq-vecdot.cuh"
+#include "mmvq-moe.cuh"
 
 
 #include "mmvq-rdna.cuh"
@@ -938,11 +939,14 @@ static __global__ void mul_mat_vec_q(
                 tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
                 if constexpr (has_fusion) {
                     if (use_gate) {
+                        tmp_gate[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[j][i]) : warp_reduce_sum<warp_size>(tmp_gate[j][i]);
                     }
                 }
                 if (threadIdx.y > 0) {
                     if (threadIdx.x % warp_size == 0) {
                         if constexpr (has_fusion) {
+                            if (use_gate) {
+                                tmp_shared_gate[threadIdx.y-1][j][i] = tmp_gate[j][i];
                     }
                 }
             }
@@ -1870,18 +1874,30 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
+    // MoE down + weighted reduction fold, armed by ggml_cuda_mwr_fold_mark for this MUL_MAT_ID
     if (ids && ctx.mwr_fold_experts == dst && ggml_cuda_mwr_fold_serve_ok(ctx, dst) &&
             fusion_local.gate == nullptr && fusion_local.shared_up == nullptr &&
             fusion_local.x_bias == nullptr && fusion_local.x_scale == nullptr) {
         fusion_local.red_dst   = (float *) ctx.mwr_fold_dst->data;
         fusion_local.red_w     = (const float *) ctx.mwr_fold_weights->data;
         fusion_local.red_scale = ctx.mwr_fold_scale ? (const float *) ctx.mwr_fold_scale->data : nullptr;
+        // the down matmul's own weight scale: this launch consumes the output in-register, so it must apply what the
+        // graph's post-pass (ggml_cuda_op_mul_mat_scale) would have applied after this launch (issue #408).  It is the
+        // RAW routing ids that index a per-expert scale -- the expert-cache remap would index it by slot.
+        fusion_local.red_wscale = ctx.mwr_fold_wscale ? (const float *) ctx.mwr_fold_wscale->data : nullptr;
+        fusion_local.red_wscale_per_expert = ctx.mwr_fold_wscale_per_expert;
+        if (ctx.mwr_fold_wscale_per_expert) {
+            GGML_ASSERT(ctx.mwr_fold_ids != nullptr);
+            fusion_local.red_ids        = (const int32_t *) ctx.mwr_fold_ids->data;
+            fusion_local.red_ids_stride = (uint32_t) (ctx.mwr_fold_ids->nb[0] / sizeof(int32_t));
+        }
         fusion_local.red_cnt   = ctx.moe_red_counters();
         // the reduction's arithmetic is ONE knob, and both it and the census are decided by the family that owns
         // the reduction (moe-weighted-reduction.cu) when it arms the fold -- carried here in the context so this
         // launcher names no kernel-family symbol (patch-restructure T4, LAYER-MAP.md §5.2).
         fusion_local.red_contract = ctx.mwr_fold_contract;
-        if (ctx.mwr_fold_log) GGML_LOG_INFO("MWR FOLD %s\n", dst->name);
+        if (ctx.mwr_fold_log) GGML_LOG_INFO("MWR FOLD %s (weight scale: %s)\n", dst->name,
+                ctx.mwr_fold_wscale == nullptr ? "none" : (ctx.mwr_fold_wscale_per_expert ? "per-expert" : "per-tensor"));
         ctx.mwr_done_graph = ctx.mwr_fold_graph;
         ctx.mwr_done_idx   = ctx.mwr_fold_idx;
     }
@@ -2387,6 +2403,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
 
     // The down + weighted-reduction fold covers this MUL and the reduction's ADDs in one launch; folding only the
     // MUL here sets x_scale, which disqualifies that fold and leaves the reduction to a second launch per MoE
+    // layer.  ggml_cuda_mwr_fold_mark only ARMS a node ggml_cuda_mwr_fold_serve_ok() answers yes for, so an armed
     // node really is one the reduction fold can serve -- standing aside here can never trade a fold for nothing.
     // GGML_CUDA_MWR_FOLD_FIRST=0: the old precedence (default off outside HIP: nvcc ignores the fold sum's
     // `#pragma clang fp contract(off)`, so there the fold would be the LESS exact of the two; =1 turns it on).

@@ -1153,6 +1153,7 @@ static __global__ void flash_attn_tile(
 
     const half * maskh = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
 
+    // is always a whole number of half2, so the division there is exact.
     const int stride_K2   = s11 / int(sizeof(T_K));
     const int stride_V2   = s21 / int(sizeof(T_V));
     const int stride_mask = s31;

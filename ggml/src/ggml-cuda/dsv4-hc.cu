@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
+static __device__ __forceinline__ uint16_t dsv4_f2bf(float f) {
 
 
 static constexpr int DSV4_HC = 4;
