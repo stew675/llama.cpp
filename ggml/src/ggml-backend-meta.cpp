@@ -236,7 +236,9 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    if (meta_dev_ctx->simple_devs.empty()) {
         return false;
+    }
     // [TAG_META_OFFLOAD_MOE_ONLY]
     // Only the host-resident *MoE expert* op, which is what this hook exists for: its weights are the
     // ones the loader keeps in the host buffer (-ncmoe/-cmoe), and the split state of a MUL_MAT_ID is
@@ -274,6 +276,12 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
     return true;
 }
 
+// wip/flash-next-prefill: the transport region's hooks, forwarded to the simple devices for the same reason as
+// the narrow-2 ones below -- the meta device owns no slab of its own.  This is LOAD-BEARING, not tidiness: the
+// ARM (`slab_stage_set`) is what makes a device's slab carve the region for a wide pass (and re-carve it after
+// the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
+// `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
+// gather or take the serial upload.
     ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
         ggml_backend_dev_slab_stage_set(d, arm);
 
@@ -3714,10 +3722,12 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * 
 
 static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    float bw = 0.0f;
         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
         if (simple_backend->iface.stage_h2d_gbps == nullptr) {
             return 0.0f;
         }
+        const float b = simple_backend->iface.stage_h2d_gbps(simple_backend);
         if (b <= 0.0f) {
             return 0.0f;
         }
