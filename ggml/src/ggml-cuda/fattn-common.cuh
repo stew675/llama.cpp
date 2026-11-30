@@ -807,6 +807,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 // not subsumptions: a BF16 K/V cache read natively with BF16 arithmetic is a precision requirement,
             const nv_bfloat162 * const __restrict__ KV, float * const __restrict__ tile_KV, const int D2, const int stride_KV,
             const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+                    ggml_cuda_memcpy_1<sizeof(tmp_in)>(
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -1446,6 +1447,12 @@ void launch_fattn(
                 (const float2 *) Q->data,
                 mask ? ((const half *) mask->data + k0) : nullptr,
                 (sinks && ci == 0) ? ((const float *) sinks->data) : nullptr,
+                int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+                int32_t(c_nb11 / sizeof(T_K_stride)), int32_t(c_nb12 / sizeof(T_K_stride)), int64_t(c_nb13 / sizeof(T_K_stride)),
+                int32_t(c_nb21 / sizeof(T_V_stride)), int32_t(c_nb22 / sizeof(T_V_stride)), int64_t(c_nb23 / sizeof(T_V_stride)),
+                mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+                mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+                mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
         (const float2 *) Q->data,

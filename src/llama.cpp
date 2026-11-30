@@ -163,6 +163,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 n_devs++;
             }
             if (n_devs == 0) {
+                LLAMA_LOG_ERROR("%s: %s needs >= 1 devices\n", __func__,
                 return false;
             }
             }
@@ -190,6 +191,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 devs.push_back(dev);
             }
             if (devs.empty()) {
+                LLAMA_LOG_ERROR("%s: %s needs >= 1 devices\n", __func__,
                 return false;
             }
 

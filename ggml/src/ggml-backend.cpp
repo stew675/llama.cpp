@@ -4239,6 +4239,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
         // The per-backend events make the wait before a split's inputs are overwritten an in-stream
         // event wait instead of a FULL device synchronize.  Ported from the reporter's PR #51 and
         // defaulted ON at r26: with a single graph copy the full synchronize ran thousands of times per
+        // `-ncmoe 24 -sm tensor` on 2 devices read 4740.92 +- 131.05 / 4754.13 +- 175.14 / 4706.10 +-
         // interval.  On the `-sm layer` + host-expert shape the original 861 -> 1072 came from,
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
