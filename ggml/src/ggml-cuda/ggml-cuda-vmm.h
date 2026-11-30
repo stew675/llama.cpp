@@ -36,6 +36,7 @@ bool   ggml_cuda_slab_active    (int device);
 // `cudaMalloc`.  When neither endpoint lies in a slab or VMM region, plain memory peer copies stage inside
 // the driver and return true.
 // false => stage the copy through pinned host memory.
+bool   ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes);
 size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device);
 // The slab declined because `work estimate + cache floor` does not fit.  The expert cache must then stream
 // the experts from the host instead of building an arena a wide prefill would have to evict wholesale.
@@ -61,6 +62,9 @@ void * ggml_cuda_slab_work_base (int device);
 size_t ggml_cuda_slab_work_size (int device);
 // The arena region's total size on this device (the cache sizes itself against this, not the free VRAM).
 size_t ggml_cuda_slab_arena_total (int device);
+// Free bytes currently available in the arena free list at or above `min_offset` (slab-relative).
+// Used by --bimodal to pack complete expert layers above the live prefill band.
+size_t ggml_cuda_slab_arena_free_above(int device, size_t min_offset);
 // r440 (issue #440): the VA the slab reserved at creation but never mapped -- what `ggml_cuda_slab_extend` would
 // hand the arena if it ran now (0 when it would gain nothing).  Reported by the cache's PRIMING sizing, which cannot
 // run the extension itself (the first wide prefill's graph does not exist yet, r74), so the withheld VRAM is

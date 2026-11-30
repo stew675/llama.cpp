@@ -2,6 +2,7 @@
 #include "common-math.cuh"
 #include "common-reduce.cuh"
 #include "allreduce.cuh"
+#include "allreduce-q8.cuh"
 
 #if defined(GGML_USE_HIP)
 
@@ -640,6 +641,8 @@ struct ggml_cuda_ar_pipeline {
     // MODULE (`libggml-multi-ar.so`, wip/mixed-ce-allreduce, issue #453) has no backend at all: it fills them
     // from the streams its caller hands it and from its own allocator at init, which is what lets ONE module
     // serve a split that spans per-arch libraries.
+    hipStream_t              compute[GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_pool *         pools[GGML_CUDA_MAX_DEVICES];
     ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
     // Whether the slot's last user recorded ev_pool[*][slot].ker (acquire_slot syncs only then).  The chunked kernel
     // path records it only with ker_events (GGML_CUDA_AR_KER_EVENTS=1) or pacing: its slot reuse is already
@@ -1217,6 +1220,7 @@ static size_t ggml_cuda_ar_chunk_bytes(const ggml_cuda_ar_pipeline * p, size_t n
 static void ggml_cuda_ar_wait_for_compute(
         ggml_cuda_ar_pipeline * p, hipStream_t compute_stream, int rank, int slot) {
     ggml_cuda_ar_event_slot & ev = p->ev_pool[rank][slot];
+    CUDA_CHECK(hipEventRecord(ev.app, compute_stream));
     CUDA_CHECK(hipStreamWaitEvent(p->streams[rank], ev.app));
 }
 
@@ -1225,6 +1229,7 @@ static void ggml_cuda_ar_wait_for_compute(
 // ---------------------------------------------------------------------------
 
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+        const int * devices, size_t n_devices, const cudaStream_t * compute, ggml_cuda_pool ** pools,
         uint32_t flags) {
 
     if (n_devices < 2 || n_devices > GGML_CUDA_MAX_DEVICES) {
@@ -1299,6 +1304,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
     p->ker_events       = ggml_cuda_ar_env_u64("GGML_CUDA_AR_KER_EVENTS", 0) != 0 || p->pace;
     // `flags` sets this caller's DEFAULT; the env still overrides in both directions (a diagnostic switch must be
     // able to turn a default-on path off as well as on).
+    p->p2p_large        = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LARGE",
+                              (flags & GGML_CUDA_AR_INIT_P2P_LARGE) != 0 ? 1 : 0) != 0;
     for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
         p->ker_recorded[s] = true;   // pre-recorded at init
     }
@@ -1351,6 +1358,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
         p->streams[i] = stream;
         // A caller that names its own launch stream owns the ordering on that rank; one that does not gets the
         // pipeline's own stream, which is the module's case (it has no backend stream to inherit).
+        p->compute[i] = compute != nullptr ? compute[i] : stream;
+        p->pools[i]   = pools != nullptr ? pools[i] : nullptr;
+
         for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
             bool ok =
                 hipEventCreateWithFlags(&p->ev_pool[i][s].app, hipEventDisableTiming) == hipSuccess &&
@@ -1804,6 +1814,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
         // 1. Each device's contribution is ready on its AR stream (after its compute, and zeroed if inactive).
         for (int i = 0; i < 2; ++i) {
             ggml_cuda_set_device(p->devices[i]);
+            ggml_cuda_ar_wait_for_compute(p, p->compute[i], i, slot);
             if (!compute[i]) {
                 CUDA_CHECK(hipMemsetAsync(src_buf[i], 0, nbytes, p->streams[i]));
             }
@@ -1824,8 +1835,11 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
         }
         // 3. Each compute stream waits for its own pull (the peer data) and the peer's pull (which reads this device's
         //    contribution, so it must finish before this device's add or later work overwrites it), then adds.
+        for (int i = 0; i < 2; ++i) {
             const int peer = 1 - i;
             ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(hipStreamWaitEvent(p->compute[i], p->ev_pool[i][slot].h2d));
+            CUDA_CHECK(hipStreamWaitEvent(p->compute[i], p->ev_pool[peer][slot].h2d));
             const int block_size = 256;
             int n_blocks = (int) ((ne + block_size - 1) / block_size);
             if (n_blocks > 1024) {
@@ -1834,6 +1848,9 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
             ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, p->compute[i]>>>(
                 dst_buf[i], reinterpret_cast<const T_src *>(p->dev_tmp[i]), (int) ne);
             CUDA_CHECK(hipGetLastError());
+            CUDA_CHECK(hipEventRecord(p->dev_tmp_kernel_done[i], p->compute[i]));
+            CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, p->compute[i]));
+        }
         p->ker_recorded[slot] = true;
         p->dev_tmp_kernel_done_valid = true;
         return true;
@@ -1842,6 +1859,12 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
     // Stage 1: both GPUs copy their local contribution to pinned host memory.
     for (int i = 0; i < 2; ++i) {
         ggml_cuda_set_device(p->devices[i]);
+        ggml_cuda_ar_wait_for_compute(p, p->compute[i], i, slot);
+
+        // Wait for peer's H2D from our host_large[i] (recorded in the
+        // previous AR's stage 2) to complete before we overwrite host_large[i].
+        // host_large_read_done[peer] = peer finished reading host_large[i].
+        // No-op on the first AR -- no prior record exists.
         if (p->host_large_read_done_valid) {
             const int peer = 1 - i;
             CUDA_CHECK(hipStreamWaitEvent(p->streams[i], p->host_large_read_done[peer]));
@@ -1870,6 +1893,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
     // stays pure-copy and avoids an in-stream copy->compute engine switch every
     // AR.  dev_tmp is single-buffered: the AR stream waits cross-stream on the
     // prior AR's add_kernel-done event before overwriting it.
+    for (int i = 0; i < 2; ++i) {
         const int peer = 1 - i;
         ggml_cuda_set_device(p->devices[i]);
 
@@ -1898,6 +1922,8 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
         // Hand off from AR stream (copy engine) to compute stream: compute
         // stream waits for all H2Ds to finish, then runs the add_kernel.
         CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
+        CUDA_CHECK(hipStreamWaitEvent(p->compute[i], p->ev_pool[i][slot].h2d));
+
         const int block_size = 256;
         int n_blocks = (int) ((ne + block_size - 1) / block_size);
         if (n_blocks > 1024) {
@@ -1912,6 +1938,9 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
         // Record dev_tmp-released on the compute stream so the next copy_impl
         // can wait for the kernel to finish before overwriting dev_tmp.  Also
         // record AR-done as ev.ker for acquire_slot's pool-wraparound sync.
+        CUDA_CHECK(hipEventRecord(p->dev_tmp_kernel_done[i], p->compute[i]));
+        CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, p->compute[i]));
+    }
     p->ker_recorded[slot] = true;
     p->host_large_read_done_valid = true;
     p->dev_tmp_kernel_done_valid = true;
@@ -1936,6 +1965,7 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
     GGML_ASSERT(outer_max_elems > 0);
 
     bool ok = true;
+    for (int64_t outer_start = 0; outer_start < ne && ok; outer_start += outer_max_elems) {
         const int64_t outer_ne     = std::min(outer_max_elems, ne - outer_start);
         const size_t  outer_nbytes = (size_t) outer_ne * sizeof(T_src);
 
@@ -1945,6 +1975,9 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
             src[i] = src_buf[i] + outer_start;
             dst[i] = dst_buf[i] + outer_start;
         }
+        ok = ggml_cuda_ar_allreduce_copy_impl<T_src, T_dst>(
+            p, src, dst, compute, outer_ne, outer_nbytes);
+    }
     return ok;
 }
 
@@ -1955,12 +1988,27 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
 // delivery's caller and derives those arguments from its tensors and its contexts.
 bool ggml_cuda_ar_allreduce_raw(
         ggml_cuda_ar_pipeline * p,
+        void **                 ptrs,
+        int64_t                 ne,
+        ggml_type               input_type,
         const bool *            compute_flags) {
     GGML_ASSERT(p != nullptr);
+    GGML_ASSERT(ptrs != nullptr && compute_flags != nullptr);
+
     const int n = p->n_devices;
     GGML_ASSERT(n >= 2);
     GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
     GGML_ASSERT(ne > 0);
+    for (int i = 0; i < n; i++) {
+        GGML_ASSERT(ptrs[i] != nullptr);
+        GGML_ASSERT(p->pools[i] != nullptr && "a rank's staging allocator must be set before its first collective");
+    }
+
+    // Hard-cap recovery: if a previous chunked kernel waited past the HARD cap
+    // (the peer is not merely late), the kernel set the host-mapped poison flag
+    // and left its tensor holding the local shard.  Run this call through the
+    // meta-backend butterfly (self-contained, no two-sided protocol) to re-sync
+    // both devices; the chunked path resumes on the next call.
     if (*(volatile int *) p->poison.host != 0) {
         *(volatile int *) p->poison.host = 0;
         GGML_LOG_WARN("internal AR: peer arrival not observed within the %u ms hard cap "
@@ -1980,6 +2028,12 @@ bool ggml_cuda_ar_allreduce_raw(
                       p->spin_timeout_ms, (unsigned long long) p->call_count);
     }
 
+    const size_t   input_nbytes = (size_t) ne * ggml_type_size(input_type);
+
+    // BF16 round-trip: F32 inputs >= bf16_threshold are converted to BF16 for
+    // the reduction (chunked or copy-engine), halving on-wire bytes. Matches
+    // RCCL's behaviour. The pre-conversion zeroes inactive shards so the
+    // inner paths see them as already-prepared compute tensors.
     const bool use_bf16 =
         input_type == GGML_TYPE_F32 &&
         p->bf16_threshold > 0 &&
@@ -1992,6 +2046,7 @@ bool ggml_cuda_ar_allreduce_raw(
 
     // --- WIP tuning instrumentation: bracket the call on device 0's compute
     // stream (the caller's stream; both paths' last work lands there).
+    hipStream_t prof_stream = p->compute[0];
     const bool prof_on = p->prof_enabled && p->prof_n < GGML_CUDA_AR_PROF_MAX;
     const size_t prof_idx = p->prof_n;
     if (prof_on) {
@@ -2005,6 +2060,15 @@ bool ggml_cuda_ar_allreduce_raw(
     // --- end WIP instrumentation ---
 
     bool compute_flag[GGML_CUDA_MAX_DEVICES] = {};
+    for (int i = 0; i < n; ++i) {
+        compute_flag[i] = compute_flags[i];
+    }
+
+    // Decide between copy-engine and chunked kernel paths based on the working
+    // type's actual byte count.  No upper bound: copy_outer slices reductions
+    // larger than copy_bytes into copy_bytes-sized pieces.
+    // Copy-engine path is pairwise (n_devices == 2); larger fanouts use the
+    // chunked kernel, which handles any size via chunking.
     const bool use_copy_engine =
         p->n_devices == 2 &&
         p->copy_threshold > 0 &&
@@ -2021,19 +2085,39 @@ bool ggml_cuda_ar_allreduce_raw(
     // (chunked kernel path) and the combined add kernel (copy_engine path)
     // both accumulate into the F32 tensor data directly, so an inactive
     // shard's accumulator must start at zero.
+    if (use_bf16) {
+        for (int i = 0; i < n; ++i) {
+            if (!compute_flag[i]) {
                 ggml_cuda_set_device(p->devices[i]);
+                CUDA_CHECK(hipMemsetAsync(ptrs[i], 0, (size_t) ne * sizeof(float), p->compute[i]));
+            }
+        }
+    }
+
+    // Pre-convert F32 -> BF16 into bf16_tmp ONLY for the copy_engine + use_bf16
+    // path; the chunked kernel path's combined kernel does the conversion
+    // inline as it writes to host_buf.
     ggml_cuda_pool_alloc<nv_bfloat16> bf16_tmp[GGML_CUDA_MAX_DEVICES];
     void * copy_src_ptr[GGML_CUDA_MAX_DEVICES] = {};
 
+    if (use_copy_engine && !use_large_kernel && use_bf16) {
         to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
         for (int i = 0; i < n; ++i) {
             // wip/slab-transient-absorption (step 2b): this scratch is held across the copy-engine
             // sub-launches of the whole all-reduce, so it must not come from the prefill-only wide band.
+            ggml_cuda_pool_wide_pin wide_pin(*p->pools[i]);
+            bf16_tmp[i].pool = p->pools[i];
             bf16_tmp[i].alloc(ne);
             ggml_cuda_set_device(p->devices[i]);
+            if (compute_flag[i]) {
+                to_bf16(ptrs[i], bf16_tmp[i].get(), ne, p->compute[i]);
                 CUDA_CHECK(hipGetLastError());
+            } else {
+                CUDA_CHECK(hipMemsetAsync(bf16_tmp[i].get(), 0, nbytes, p->compute[i]));
+            }
             copy_src_ptr[i] = bf16_tmp[i].get();
         }
+    }
 
     bool ok = true;
     if (use_large_kernel) {
@@ -2153,19 +2237,39 @@ bool ggml_cuda_ar_allreduce_raw(
             GGML_ASSERT(kernel_type == GGML_TYPE_BF16);
             nv_bfloat16 * src[GGML_CUDA_MAX_DEVICES] = {};
             float       * dst[GGML_CUDA_MAX_DEVICES] = {};
+            for (int i = 0; i < n; ++i) {
                 src[i] = static_cast<nv_bfloat16 *>(copy_src_ptr[i]);
+                dst[i] = static_cast<float *>(ptrs[i]);
+            }
+            ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, float>(
+                p, src, dst, inner_compute, ne);
         } else {
             switch (kernel_type) {
                 case GGML_TYPE_F32: {
                     float * buf[GGML_CUDA_MAX_DEVICES] = {};
+                    for (int i = 0; i < n; ++i) {
+                        buf[i] = static_cast<float *>(ptrs[i]);
+                    }
+                    ok = ggml_cuda_ar_allreduce_copy_outer<float, float>(
+                        p, buf, buf, inner_compute, ne);
                     break;
                 }
                 case GGML_TYPE_BF16: {
                     nv_bfloat16 * buf[GGML_CUDA_MAX_DEVICES] = {};
+                    for (int i = 0; i < n; ++i) {
+                        buf[i] = static_cast<nv_bfloat16 *>(ptrs[i]);
+                    }
+                    ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, nv_bfloat16>(
+                        p, buf, buf, inner_compute, ne);
                     break;
                 }
                 case GGML_TYPE_F16: {
                     half * buf[GGML_CUDA_MAX_DEVICES] = {};
+                    for (int i = 0; i < n; ++i) {
+                        buf[i] = static_cast<half *>(ptrs[i]);
+                    }
+                    ok = ggml_cuda_ar_allreduce_copy_outer<half, half>(
+                        p, buf, buf, inner_compute, ne);
                     break;
                 }
                 default:
@@ -2212,6 +2316,13 @@ bool ggml_cuda_ar_allreduce_raw(
                     }
                 }
                 ggml_cuda_set_device(p->devices[i]);
+                hipStream_t stream = p->compute[i];
+
+                char * data = static_cast<char *>(ptrs[i]) + chunk_start * (int64_t) input_type_size;
+
+                // Match RCCL/meta-backend semantics: inactive shards contribute
+                // zeros.  On the BF16 path the F32 tensor data was already
+                // zeroed up-front (above), so per-chunk zeroing isn't needed.
                 if (!compute_flag[i] && !use_bf16) {
                     CUDA_CHECK(hipMemsetAsync(data, 0, chunk_dst_bytes, stream));
                 }
@@ -2356,4 +2467,1012 @@ bool ggml_cuda_ar_allreduce_raw(
 // The single-exchange form's kernel.  `a` is this rank's staged partial, `b` the peer's, `o` this rank's output
 // (F32).  Not static-only: the delivery's sequence-parallel reduce-scatter and its per-rank `mixedce` exchange
 // keep the same rounding, and reach it through the launcher below rather than a cross-TU kernel launch.
+static __global__ void ggml_cuda_ce_add_bf16_to_f32(const nv_bfloat16 * __restrict__ a,
+                                                    const nv_bfloat16 * __restrict__ b,
+                                                    float * __restrict__ o, long n) {
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        o[i] = __bfloat162float(__float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i])));
+    }
+}
+
+void ggml_cuda_ce_add_bf16_to_f32_launch(const void * a, const void * b, void * out, int64_t ne, cudaStream_t stream) {
+    if (ne <= 0) {
+        return;
+    }
+    ggml_cuda_ce_add_bf16_to_f32<<<256, 256, 0, stream>>>((const nv_bfloat16 *) a, (const nv_bfloat16 *) b,
+                                                         (float *) out, (long) ne);
+    CUDA_CHECK(hipGetLastError());
+}
+
+// The switch is a caller-independent property of the FORM (a default-on arm with a kill switch, not a tuning
+// value), so it is read here rather than by each caller: `GGML_CUDA_AR_CE_SINGLE=0` must mean the same thing to
+// the delivery and to the module.
+static bool ggml_cuda_ar_ce_single() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AR_CE_SINGLE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Does the form apply to this call?  `copy_threshold` is the caller's own large-tensor boundary: the copy engine is
+// a bandwidth arm (it stages the whole tensor), so it must not serve the decode-sized tensors the pipelines'
+// kernels take.  A caller that has no such boundary passes 0.
+bool ggml_cuda_ar_ce_single_applies(int64_t n_ranks, int64_t ne, ggml_type type, size_t copy_threshold) {
+    return n_ranks == 2 && type == GGML_TYPE_F32 && ne > 0 &&
+           (size_t) ne * sizeof(float) >= copy_threshold && ggml_cuda_ar_ce_single();
+}
+
+bool ggml_cuda_ar_ce_single_raw(
+        const int *                     devices,
+        const cudaStream_t *            streams,
+        void **                         ptrs,
+        int64_t                         ne,
+        ggml_type                       type,
+        const bool *                    compute_flags,
+        const ggml_cuda_ar_ce_scratch * scratch) {
+    GGML_ASSERT(scratch != nullptr);
+    if (!ggml_cuda_ar_ce_single_applies(2, ne, type, 0)) {
+        return false;
+    }
+    GGML_ASSERT(devices != nullptr && streams != nullptr && ptrs != nullptr && compute_flags != nullptr);
+    for (int i = 0; i < 2; ++i) {
+        GGML_ASSERT(scratch->stage[i] != nullptr && scratch->recv[i] != nullptr &&
+                    scratch->send[i] != nullptr && scratch->done[i] != nullptr);
+        GGML_ASSERT(ptrs[i] != nullptr && streams[i] != nullptr);
+    }
+
+    // Logged once, because a `-lv 4` census has to be able to name the form that ran (the two-phase form is silent
+    // too, so this is the only marker), and because a module arm must prove it served something.
+    static const bool logged = [] {
+        GGML_LOG_INFO("all-reduce: copy-engine 2-rank arm -- ONE exchange, both ranks form every element "
+                      "(GGML_CUDA_AR_CE_SINGLE=0 restores the caller's own fallback form)\n");
+        return true;
+    }();
+    (void) logged;
+
+    const size_t esz = sizeof(nv_bfloat16);
+
+    to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+
+    // phase 0: stage each rank's contribution as bf16 (an inactive rank contributes zeros, the RCCL and
+    // meta-backend convention)
+    for (int i = 0; i < 2; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        if (compute_flags[i]) {
+            to_bf16(ptrs[i], (nv_bfloat16 *) scratch->stage[i], ne, streams[i]);
+            CUDA_CHECK(hipGetLastError());
+        } else {
+            CUDA_CHECK(hipMemsetAsync(scratch->stage[i], 0, (size_t) ne * esz, streams[i]));
+        }
+    }
+
+    // The exchange.  recv[p] is reused across calls, so the send waits for the peer's previous read of it
+    // (`done[p]`); that record is from the previous call, so the wait does not stall -- and a wait on an event that
+    // has never been recorded is a no-op (the first call, and a caller that shares the events with another form).
+    for (int i = 0; i < 2; ++i) {
+        const int p = 1 - i;
+        ggml_cuda_set_device(devices[i]);
+        CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->done[p], 0));
+        // `hipMemcpyPeerAsync` takes the runtime ORDINAL of a device, not this library's table position
+        // (issue #415, and the module's identity map): same translation the copy-engine path above uses.
+        CUDA_CHECK(hipMemcpyPeerAsync(scratch->recv[p], ggml_cuda_get_physical_device(devices[p]),
+                                      scratch->stage[i], ggml_cuda_get_physical_device(devices[i]),
+                                      (size_t) ne * esz, streams[i]));
+        CUDA_CHECK(hipEventRecord(scratch->send[i], streams[i]));
+    }
+    for (int i = 0; i < 2; ++i) {
+        const int p = 1 - i;
+        ggml_cuda_set_device(devices[i]);
+        CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->send[p], 0));
+        ggml_cuda_ce_add_bf16_to_f32_launch(scratch->stage[i], scratch->recv[i], ptrs[i], ne, streams[i]);
+        CUDA_CHECK(hipEventRecord(scratch->done[i], streams[i]));
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The N-RANK copy-engine all-reduce (N >= 3).  Declared in `allreduce.cuh` with the measurement that puts it here;
+// the algorithm is the delivery's `ggml_backend_cuda_comm_allreduce_ce` (bf16 wire), unchanged, so the two callers
+// cannot drift in their arithmetic.
+// ---------------------------------------------------------------------------
+
+static __global__ void ggml_cuda_ar_ce_add_bf16(const nv_bfloat16 * __restrict__ a,
+                                               const nv_bfloat16 * __restrict__ b,
+                                               nv_bfloat16 * __restrict__ o, long n) {
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        o[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
+    }
+}
+
+// A prefill-sized staging pass wants more than 65 k threads: these three kernels are a pure elementwise walk over
+// the whole tensor (twice per collective: the narrow and the widen), so the grid is sized to the work and capped.
+static unsigned ggml_cuda_ar_elem_blocks(int64_t ne) {
+    const int64_t b = (ne + 255) / 256;
+    return (unsigned) std::max<int64_t>(1, std::min<int64_t>(b, 8192));
+}
+
+void ggml_cuda_ar_ce_add_bf16_launch(const void * a, const void * b, void * o, int64_t ne, cudaStream_t stream) {
+    if (ne <= 0) {
+        return;
+    }
+    ggml_cuda_ar_ce_add_bf16<<<ggml_cuda_ar_elem_blocks(ne), 256, 0, stream>>>(
+        (const nv_bfloat16 *) a, (const nv_bfloat16 *) b, (nv_bfloat16 *) o, (long) ne);
+    CUDA_CHECK(hipGetLastError());
+}
+
+static __global__ void ggml_cuda_ar_f32_to_bf16_kernel(const float * __restrict__ x, nv_bfloat16 * __restrict__ y,
+                                                      long n) {
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        y[i] = __float2bfloat16(x[i]);
+    }
+}
+
+void ggml_cuda_ar_f32_to_bf16_launch(const void * src, void * out, int64_t ne, cudaStream_t stream) {
+    if (ne <= 0) {
+        return;
+    }
+    ggml_cuda_ar_f32_to_bf16_kernel<<<ggml_cuda_ar_elem_blocks(ne), 256, 0, stream>>>(
+        (const float *) src, (nv_bfloat16 *) out, (long) ne);
+    CUDA_CHECK(hipGetLastError());
+}
+
+bool ggml_cuda_ar_ce_multi_applies(int64_t n_ranks, int64_t ne, ggml_type type, size_t copy_threshold) {
+    return n_ranks >= 3 && type == GGML_TYPE_F32 && ne > 0 &&
+           (size_t) ne * sizeof(float) >= copy_threshold && ggml_cuda_ar_ce_single();
+}
+
+bool ggml_cuda_ar_ce_multi_raw(
+        const int *                     devices,
+        const cudaStream_t *            streams,
+        void **                         ptrs,
+        int64_t                         ne,
+        ggml_type                       type,
+        const bool *                    compute_flags,
+        int                             n_ranks,
+        const ggml_cuda_ar_ce_scratch * scratch,
+        size_t                          tmp_bytes) {
+    GGML_ASSERT(scratch != nullptr);
+    if (!ggml_cuda_ar_ce_multi_applies(n_ranks, ne, type, 0)) {
+        return false;
+    }
+    GGML_ASSERT(devices != nullptr && streams != nullptr && ptrs != nullptr && compute_flags != nullptr);
+    const int n = n_ranks;
+
+    // Chunk c covers [off[c], off[c+1]); the first `rem` chunks take one extra element when ne is not divisible by n
+    // (the delivery's partition, so a caller that switches forms keeps the same chunk boundaries).
+    int64_t off[GGML_CUDA_MAX_DEVICES + 1] = {};
+    for (int c = 0; c <= n; ++c) {
+        off[c] = (int64_t) c * (ne / n) + std::min<int64_t>(c, ne % n);
+    }
+    const int64_t chunk_max = (ne + n - 1) / n;
+    const size_t  esz       = sizeof(nv_bfloat16);
+
+    if (tmp_bytes < (size_t) n * (size_t) chunk_max * esz) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        GGML_ASSERT(scratch->stage[i] != nullptr && scratch->tmp1[i] != nullptr && scratch->tmp2[i] != nullptr &&
+                    scratch->xsend[i] != nullptr && scratch->xdone[i] != nullptr &&
+                    scratch->xrecv[i] != nullptr && scratch->xout[i] != nullptr);
+        GGML_ASSERT(ptrs[i] != nullptr && streams[i] != nullptr);
+    }
+
+    // Logged once, because a `-lv 4` census has to be able to name the form that ran (and a module arm must prove it
+    // served something): the two CE forms are the only marker a multi-rank module arm has.
+    static const bool logged = [] {
+        GGML_LOG_INFO("all-reduce: copy-engine N-rank arm -- reduce-scatter then all-gather, one direct send per peer"
+                      " per phase (GGML_CUDA_AR_CE_SINGLE=0 restores the caller's own fallback form)\n");
+        return true;
+    }();
+    (void) logged;
+
+    // phase 0: stage each rank's contribution as bf16 (an inactive rank contributes zeros, the RCCL and
+    // meta-backend convention)
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        if (compute_flags[i]) {
+            ggml_cuda_ar_f32_to_bf16_launch(ptrs[i], scratch->stage[i], ne, streams[i]);
+        } else {
+            CUDA_CHECK(hipMemsetAsync(scratch->stage[i], 0, (size_t) ne * esz, streams[i]));
+        }
+    }
+
+    // phase 1a: rank i ships its chunk c to rank c, which owns the reduced chunk c.  tmp1 is reused across calls, so
+    // the sends wait for the peer's previous phase-1b reads (`xdone[c]`, recorded by the call before, so the wait
+    // does not stall).
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        for (int c = 0; c < n; ++c) {
+            if (c != i) {
+                CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->xdone[c], 0));
+            }
+        }
+        for (int c = 0; c < n; ++c) {
+            if (c == i) {
+                continue;
+            }
+            CUDA_CHECK(hipMemcpyPeerAsync((char *) scratch->tmp1[c] + (size_t) i * chunk_max * esz,
+                                          ggml_cuda_get_physical_device(devices[c]),
+                                          (char *) scratch->stage[i] + (size_t) off[c] * esz,
+                                          ggml_cuda_get_physical_device(devices[i]),
+                                          (size_t) (off[c + 1] - off[c]) * esz, streams[i]));
+        }
+        CUDA_CHECK(hipEventRecord(scratch->xsend[i], streams[i]));
+    }
+
+    // phase 1b: reduce the received slices into the own chunk, in place
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        for (int c = 0; c < n; ++c) {
+            if (c != i) {
+                CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->xsend[c], 0));
+            }
+        }
+        const int64_t w = off[i + 1] - off[i];
+        for (int c = 0; c < n; ++c) {
+            if (c == i) {
+                continue;
+            }
+            ggml_cuda_ar_ce_add_bf16_launch((char *) scratch->stage[i] + (size_t) off[i] * esz,
+                                            (char *) scratch->tmp1[i] + (size_t) c * chunk_max * esz,
+                                            (char *) scratch->stage[i] + (size_t) off[i] * esz, w, streams[i]);
+        }
+        CUDA_CHECK(hipEventRecord(scratch->xdone[i], streams[i]));
+    }
+
+    // phase 2a: all-gather -- rank i ships its reduced chunk i to every peer.  tmp2 is a SEPARATE region from tmp1, so
+    // this needs no wait on the peers' phase-1b adds: the only dependency is the peer's previous phase-2b read
+    // (`xout[p]`, also from the previous call).  That removes a full barrier between the two phases.
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        for (int p = 0; p < n; ++p) {
+            if (p != i) {
+                CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->xout[p], 0));
+            }
+        }
+        for (int p = 0; p < n; ++p) {
+            if (p == i) {
+                continue;
+            }
+            CUDA_CHECK(hipMemcpyPeerAsync((char *) scratch->tmp2[p] + (size_t) i * chunk_max * esz,
+                                          ggml_cuda_get_physical_device(devices[p]),
+                                          (char *) scratch->stage[i] + (size_t) off[i] * esz,
+                                          ggml_cuda_get_physical_device(devices[i]),
+                                          (size_t) (off[i + 1] - off[i]) * esz, streams[i]));
+        }
+        CUDA_CHECK(hipEventRecord(scratch->xrecv[i], streams[i]));
+    }
+
+    // phase 2b: the own reduced chunk from the staging, every other chunk from tmp2, widened to F32
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        for (int c = 0; c < n; ++c) {
+            if (c != i) {
+                CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->xrecv[c], 0));
+            }
+        }
+        ggml_cuda_ar_bf16_to_f32_launch((char *) scratch->stage[i] + (size_t) off[i] * esz,
+                                        (char *) ptrs[i] + (size_t) off[i] * sizeof(float),
+                                        off[i + 1] - off[i], streams[i]);
+        for (int c = 0; c < n; ++c) {
+            if (c == i) {
+                continue;
+            }
+            ggml_cuda_ar_bf16_to_f32_launch((char *) scratch->tmp2[i] + (size_t) c * chunk_max * esz,
+                                            (char *) ptrs[i] + (size_t) off[c] * sizeof(float),
+                                            off[c + 1] - off[c], streams[i]);
+        }
+        CUDA_CHECK(hipEventRecord(scratch->xout[i], streams[i]));
+    }
+
+    return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// The 8-bit copy-engine wire (`GGML_CUDA_ALLREDUCE=q8ce`, TODO #495).  Same two forms as the bf16 copy-engine
+// entries above, with q8_0 blocks of Hadamard-rotated values on the wire.  ONE implementation with TWO callers:
+// the delivery's comm layer (which keeps its own scratch and budget) and the collective module.  The kernels live
+// in `allreduce-q8.cuh` so neither caller carries a private copy.
+// ---------------------------------------------------------------------------
+
+size_t ggml_cuda_ar_ce_q8_min_bytes(int64_t n_ranks) {
+    const int64_t min_elems = n_ranks >= 4 ? 262144 : 131072;
+    return (size_t) min_elems * sizeof(float);
+}
+
+bool ggml_cuda_ar_ce_q8_single_applies(int64_t n_ranks, int64_t ne, ggml_type type, size_t copy_threshold) {
+    return n_ranks == 2 && type == GGML_TYPE_F32 && ne > 0 && ne % QK8_0 == 0 &&
+           n_ranks - 1 <= GGML_CUDA_CE_Q8_RANKS &&
+           (size_t) ne * sizeof(float) >= copy_threshold && ggml_cuda_ar_ce_single();
+}
+
+bool ggml_cuda_ar_ce_q8_single_raw(
+        const int *                     devices,
+        const cudaStream_t *            streams,
+        void **                         ptrs,
+        int64_t                         ne,
+        ggml_type                       type,
+        const bool *                    compute_flags,
+        const ggml_cuda_ar_ce_scratch * scratch) {
+    GGML_ASSERT(scratch != nullptr);
+    if (!ggml_cuda_ar_ce_q8_single_applies(2, ne, type, 0)) {
+        return false;
+    }
+    GGML_ASSERT(devices != nullptr && streams != nullptr && ptrs != nullptr && compute_flags != nullptr);
+    for (int i = 0; i < 2; ++i) {
+        GGML_ASSERT(scratch->stage[i] != nullptr && scratch->recv[i] != nullptr &&
+                    scratch->send[i] != nullptr && scratch->done[i] != nullptr);
+        GGML_ASSERT(ptrs[i] != nullptr && streams[i] != nullptr);
+    }
+
+    static const bool logged = [] {
+        GGML_LOG_INFO("all-reduce: q8ce 2-rank single-exchange arm -- ONE peer transfer and ONE "
+                      "q8_0 quantization per element (GGML_CUDA_AR_CE_SINGLE=0 restores 2-phase RS+AG)\n");
+        return true;
+    }();
+    (void) logged;
+
+    const int64_t nblk_q8   = ne / QK8_0;
+    const size_t  nbytes_q8 = (size_t) nblk_q8 * sizeof(block_q8_0);
+
+    // phase 0: rotate & quantize each rank's full contribution once
+    for (int i = 0; i < 2; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        cudaStream_t s = streams[i];
+        if (compute_flags[i]) {
+            ggml_cuda_ce_q8_quant<<<ggml_cuda_ce_q8_grid(nblk_q8), 256, 0, s>>>(
+                (const float *) ptrs[i], (block_q8_0 *) scratch->stage[i], nblk_q8);
+            CUDA_CHECK(hipGetLastError());
+        } else {
+            CUDA_CHECK(hipMemsetAsync(scratch->stage[i], 0, nbytes_q8, s));
+        }
+    }
+    // phase 1: ONE peer exchange of the full q8_0 payload
+    for (int i = 0; i < 2; ++i) {
+        const int peer = 1 - i;
+        ggml_cuda_set_device(devices[i]);
+        cudaStream_t s = streams[i];
+        CUDA_CHECK(hipStreamWaitEvent(s, scratch->done[peer], 0));
+        CUDA_CHECK(hipMemcpyPeerAsync(scratch->recv[peer], ggml_cuda_get_physical_device(devices[peer]),
+                                      scratch->stage[i], ggml_cuda_get_physical_device(devices[i]),
+                                      nbytes_q8, s));
+        CUDA_CHECK(hipEventRecord(scratch->send[i], s));
+    }
+    // phase 2: both ranks dequantize own + peer, sum in fp32 (commutative -> bit-identical), and
+    // inverse-Hadamard straight into the output tensor
+    for (int i = 0; i < 2; ++i) {
+        const int peer = 1 - i;
+        ggml_cuda_set_device(devices[i]);
+        cudaStream_t s = streams[i];
+        CUDA_CHECK(hipStreamWaitEvent(s, scratch->send[peer], 0));
+        ggml_cuda_ce_q8_single_add_dequant<<<ggml_cuda_ce_q8_grid(nblk_q8), 256, 0, s>>>(
+            (const block_q8_0 *) scratch->stage[i], (const block_q8_0 *) scratch->recv[i],
+            (float *) ptrs[i], nblk_q8);
+        CUDA_CHECK(hipGetLastError());
+        CUDA_CHECK(hipEventRecord(scratch->done[i], s));
+    }
+    return true;
+}
+
+bool ggml_cuda_ar_ce_q8_multi_applies(int64_t n_ranks, int64_t ne, ggml_type type, size_t copy_threshold) {
+    return n_ranks >= 2 && n_ranks <= GGML_CUDA_MAX_DEVICES && type == GGML_TYPE_F32 && ne > 0 &&
+           ne % QK8_0 == 0 && n_ranks - 1 <= GGML_CUDA_CE_Q8_RANKS &&
+           (size_t) ne * sizeof(float) >= copy_threshold;
+}
+
+bool ggml_cuda_ar_ce_q8_multi_raw(
+        const int *                     devices,
+        const cudaStream_t *            streams,
+        void **                         ptrs,
+        int64_t                         ne,
+        ggml_type                       type,
+        const bool *                    compute_flags,
+        int                             n_ranks,
+        const ggml_cuda_ar_ce_scratch * scratch,
+        size_t                          tmp_bytes) {
+    GGML_ASSERT(scratch != nullptr);
+    if (!ggml_cuda_ar_ce_q8_multi_applies(n_ranks, ne, type, 0)) {
+        return false;
+    }
+    GGML_ASSERT(devices != nullptr && streams != nullptr && ptrs != nullptr && compute_flags != nullptr);
+    const int n = n_ranks;
+    const int64_t nblk_q8 = ne / QK8_0;
+    const int64_t blk_max = (nblk_q8 + n - 1) / n;
+    const size_t  qbytes  = sizeof(block_q8_0);
+    if (tmp_bytes < (size_t) n * (size_t) blk_max * qbytes) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        GGML_ASSERT(scratch->stage[i] != nullptr && scratch->tmp1[i] != nullptr && scratch->tmp2[i] != nullptr &&
+                    scratch->xsend[i] != nullptr && scratch->xdone[i] != nullptr &&
+                    scratch->xrecv[i] != nullptr && scratch->xout[i] != nullptr);
+        GGML_ASSERT(ptrs[i] != nullptr && streams[i] != nullptr);
+    }
+
+    static const bool logged = [] {
+        GGML_LOG_INFO("all-reduce: q8ce N-rank arm -- q8_0 blocks of Hadamard-rotated values, reduce-scatter then "
+                      "all-gather\n");
+        return true;
+    }();
+    (void) logged;
+
+    const int64_t rem = nblk_q8 % n;
+    int64_t qblk[GGML_CUDA_MAX_DEVICES] = {};   // q8_0 blocks in chunk c
+    size_t  qoff[GGML_CUDA_MAX_DEVICES] = {};   // byte offset of chunk c inside a staged buffer
+    int64_t qele[GGML_CUDA_MAX_DEVICES] = {};   // element offset of chunk c inside the tensor
+    {
+        int64_t acc = 0;
+        for (int c = 0; c < n; ++c) {
+            qblk[c] = nblk_q8 / n + (c < rem ? 1 : 0);
+            qoff[c] = (size_t) acc * qbytes;
+            qele[c] = acc * QK8_0;
+            acc += qblk[c];
+        }
+        GGML_ASSERT(acc == nblk_q8);
+    }
+    auto treg = [&](int sender) -> size_t { return (size_t) sender * (size_t) blk_max * qbytes; };
+
+    // phase 0: quantize each rank's whole contribution
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        cudaStream_t s = streams[i];
+        if (compute_flags[i]) {
+            ggml_cuda_ce_q8_quant<<<ggml_cuda_ce_q8_grid(nblk_q8), 256, 0, s>>>(
+                (const float *) ptrs[i], (block_q8_0 *) scratch->stage[i], nblk_q8);
+            CUDA_CHECK(hipGetLastError());
+        } else {
+            CUDA_CHECK(hipMemsetAsync(scratch->stage[i], 0, (size_t) nblk_q8 * qbytes, s));
+        }
+    }
+
+    // phase 1a: rank i ships its q8 chunk c to rank c
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        cudaStream_t s = streams[i];
+        for (int c = 0; c < n; ++c) {
+            if (c != i) {
+                CUDA_CHECK(hipStreamWaitEvent(s, scratch->xdone[c], 0));
+            }
+        }
+        for (int c = 0; c < n; ++c) {
+            if (c == i) {
+                continue;
+            }
+            CUDA_CHECK(hipMemcpyPeerAsync((char *) scratch->tmp1[c] + treg(i),
+                                          ggml_cuda_get_physical_device(devices[c]),
+                                          (char *) scratch->stage[i] + qoff[c],
+                                          ggml_cuda_get_physical_device(devices[i]),
+                                          (size_t) qblk[c] * qbytes, s));
+        }
+        CUDA_CHECK(hipEventRecord(scratch->xsend[i], s));
+    }
+
+    // phase 1b: own fp32 chunk + every peer's dequantized slice -> the reduced q8 chunk
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        cudaStream_t s = streams[i];
+        for (int c = 0; c < n; ++c) {
+            if (c != i) {
+                CUDA_CHECK(hipStreamWaitEvent(s, scratch->xsend[c], 0));
+            }
+        }
+        ggml_cuda_ce_q8_peers peers;
+        int npeers = 0;
+        for (int p = 0; p < n; ++p) {
+            if (p == i) {
+                continue;
+            }
+            GGML_ASSERT(npeers < GGML_CUDA_CE_Q8_RANKS);
+            peers.p[npeers++] = (const block_q8_0 *) ((const char *) scratch->tmp1[i] + treg(p));
+        }
+        const float * own = compute_flags[i] ? (const float *) ptrs[i] + qele[i] : nullptr;
+        ggml_cuda_ce_q8_sum_requant<<<ggml_cuda_ce_q8_grid(qblk[i]), 256, 0, s>>>(
+            own, peers, npeers, (block_q8_0 *) ((char *) scratch->stage[i] + qoff[i]), qblk[i]);
+        CUDA_CHECK(hipGetLastError());
+        CUDA_CHECK(hipEventRecord(scratch->xdone[i], s));
+    }
+
+    // phase 2a: all-gather -- rank i ships its reduced q8 chunk to every peer
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        cudaStream_t s = streams[i];
+        for (int c = 0; c < n; ++c) {
+            if (c != i) {
+                CUDA_CHECK(hipStreamWaitEvent(s, scratch->xout[c], 0));
+            }
+        }
+        for (int p = 0; p < n; ++p) {
+            if (p == i) {
+                continue;
+            }
+            CUDA_CHECK(hipMemcpyPeerAsync((char *) scratch->tmp2[p] + treg(i),
+                                          ggml_cuda_get_physical_device(devices[p]),
+                                          (char *) scratch->stage[i] + qoff[i],
+                                          ggml_cuda_get_physical_device(devices[i]),
+                                          (size_t) qblk[i] * qbytes, s));
+        }
+        CUDA_CHECK(hipEventRecord(scratch->xrecv[i], s));
+    }
+
+    // phase 2b: dequantize the own reduced chunk AND every peer's, so all ranks hold identical values
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        cudaStream_t s = streams[i];
+        for (int c = 0; c < n; ++c) {
+            if (c != i) {
+                CUDA_CHECK(hipStreamWaitEvent(s, scratch->xrecv[c], 0));
+            }
+        }
+        ggml_cuda_ce_q8_dequant<<<ggml_cuda_ce_q8_grid(qblk[i]), 256, 0, s>>>(
+            (const block_q8_0 *) ((char *) scratch->stage[i] + qoff[i]),
+            (float *) ptrs[i] + qele[i], qblk[i]);
+        CUDA_CHECK(hipGetLastError());
+        for (int p = 0; p < n; ++p) {
+            if (p == i) {
+                continue;
+            }
+            ggml_cuda_ce_q8_dequant<<<ggml_cuda_ce_q8_grid(qblk[p]), 256, 0, s>>>(
+                (const block_q8_0 *) ((const char *) scratch->tmp2[i] + treg(p)),
+                (float *) ptrs[i] + qele[p], qblk[p]);
+            CUDA_CHECK(hipGetLastError());
+        }
+        CUDA_CHECK(hipEventRecord(scratch->xout[i], s));
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The SEQUENCE-PARALLEL slice collectives (LLAMA_SEQPAR), TODO #464.  Same reasoning as the single-exchange form
+// above: they lived in `ggml-cuda.cu` as arms of ONE per-arch library, so a split that spans libraries could not
+// reach them and the meta backend fell back to "all-reduce + local slice" (reduce-scatter) and to generic
+// per-device copies (the token-axis all-gather).  On a fully-resident Qwen4-35B-A3B Q8_0 that fallback is 16 % of
+// prefill -- one library 7041.56 t/s at pp2048, a mixed pair 5064.42 -- because each generic gather is a scheduler
+// split with a cross-library copy (161 subgraphs against one copy-engine call per slice in one library).
+//
+// They are raw-pointer entries for the reason the all-reduce entries are: the caller hands its own rank devices, its
+// own launch streams, its own scratch and the BYTE SIZE of its gather region (a caller that never serves the gather
+// passes 0 and the form declines; nothing is enqueued then).
+//
+// The protocols are the delivery's, unchanged, and they are worth stating because they are what makes the two forms
+// interleave with the all-reduce in any order:
+//   reduce-scatter : stage (own partial as bf16) + recv (the peer's token slice) + send/done -- the 2-rank
+//                    single-exchange all-reduce minus the half of the data the receiver does not keep;
+//   all-gather     : stage (one chunk of the own slice) + gather (the (n-1) peer chunks of one round) + gsend/gdone.
+// Neither ever writes into another device's compute buffer: a peer copy lands in the RECEIVER's scratch and the
+// receiver's own stream copies it into place, so the meta allocator's reuse of a destination is ordered on that
+// device's stream like any other kernel.
+// ---------------------------------------------------------------------------
+
+static __global__ void ggml_cuda_ar_bf16_to_f32_kernel(const nv_bfloat16 * __restrict__ x, float * __restrict__ y,
+                                                       long n) {
+    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
+        y[i] = __bfloat162float(x[i]);
+    }
+}
+
+void ggml_cuda_ar_bf16_to_f32_launch(const void * src, void * out, int64_t ne, cudaStream_t stream) {
+    if (ne <= 0) {
+        return;
+    }
+    ggml_cuda_ar_bf16_to_f32_kernel<<<256, 256, 0, stream>>>((const nv_bfloat16 *) src, (float *) out, (long) ne);
+    CUDA_CHECK(hipGetLastError());
+}
+
+bool ggml_cuda_ar_ce_reduce_scatter_raw(
+        const int *                     devices,
+        const cudaStream_t *            streams,
+        void * const *                  src,
+        void * const *                  dst,
+        const int64_t *                 off,
+        const int64_t *                 dst_ne,
+        int64_t                         ne,
+        const bool *                    compute_flags,
+        const ggml_cuda_ar_ce_scratch * scratch) {
+    GGML_ASSERT(scratch != nullptr);
+    if (!ggml_cuda_ar_ce_single_applies(2, ne, GGML_TYPE_F32, 0)) {
+        return false;
+    }
+    GGML_ASSERT(devices != nullptr && streams != nullptr && src != nullptr && dst != nullptr && off != nullptr &&
+                dst_ne != nullptr && compute_flags != nullptr);
+    for (int i = 0; i < 2; ++i) {
+        GGML_ASSERT(scratch->stage[i] != nullptr && scratch->recv[i] != nullptr &&
+                    scratch->send[i] != nullptr && scratch->done[i] != nullptr);
+        GGML_ASSERT(src[i] != nullptr && dst[i] != nullptr && streams[i] != nullptr);
+        GGML_ASSERT(off[i] >= 0 && off[i] + dst_ne[i] <= ne);
+    }
+    if (ne == 0) {
+        return true;
+    }
+    static const bool logged = [] {
+        GGML_LOG_INFO("sequence-parallel reduce-scatter: served by the copy engine (ONE exchange per rank, the "
+                      "same rounding as the all-reduce); the meta backend all-reduces and slices otherwise\n");
+        return true;
+    }();
+    (void) logged;
+
+    const size_t esz = sizeof(nv_bfloat16);
+    to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+
+    // phase 0: stage the whole partial as bf16, exactly as the all-reduce does (an inactive rank stages zeros)
+    for (int i = 0; i < 2; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        if (compute_flags[i]) {
+            to_bf16(src[i], (nv_bfloat16 *) scratch->stage[i], ne, streams[i]);
+            CUDA_CHECK(hipGetLastError());
+        } else {
+            CUDA_CHECK(hipMemsetAsync(scratch->stage[i], 0, (size_t) ne * esz, streams[i]));
+        }
+    }
+    // phase 1: rank i ships the PEER's token slice of its partial into the peer's recv[p], guarded by the peer's
+    // previous read of it (done[p], the all-reduce's own cross-call guard)
+    for (int i = 0; i < 2; ++i) {
+        const int p = 1 - i;
+        ggml_cuda_set_device(devices[i]);
+        CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->done[p], 0));
+        CUDA_CHECK(hipMemcpyPeerAsync(scratch->recv[p], ggml_cuda_get_physical_device(devices[p]),
+                                      (char *) scratch->stage[i] + (size_t) off[p] * esz,
+                                      ggml_cuda_get_physical_device(devices[i]),
+                                      (size_t) dst_ne[p] * esz, streams[i]));
+        CUDA_CHECK(hipEventRecord(scratch->send[i], streams[i]));
+    }
+    // phase 2: own slice + the peer's slice -> this rank's output, own operand first like the all-reduce
+    for (int i = 0; i < 2; ++i) {
+        const int p = 1 - i;
+        ggml_cuda_set_device(devices[i]);
+        CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->send[p], 0));
+        ggml_cuda_ce_add_bf16_to_f32_launch((const char *) scratch->stage[i] + (size_t) off[i] * esz,
+                                            scratch->recv[i], dst[i], dst_ne[i], streams[i]);
+        CUDA_CHECK(hipEventRecord(scratch->done[i], streams[i]));
+    }
+    return true;
+}
+
+// The bf16-wire gather: per round, rank i converts one chunk of its slice to bf16 in its own stage, ships that chunk
+// into every peer's gather area for it, and widens its own copy into place; the receivers widen the peer chunks from
+// their gather area into place.  Every rank -- own slice included -- stores f32(bf16(x)), which is the value the
+// GEMMs' own src1 rounding gives.
+static bool ggml_cuda_ar_ce_all_gather_bf16(
+        const int *                     devices,
+        const cudaStream_t *            streams,
+        void * const *                  src,
+        const int64_t *                 src_ne,
+        void * const *                  dst,
+        const int64_t *                 off,
+        int64_t                         ne,
+        int                             n,
+        size_t                          gather_bytes,
+        const ggml_cuda_ar_ce_scratch * scratch) {
+    const size_t esz = sizeof(nv_bfloat16);
+    int64_t n_max = 0;
+    for (int i = 0; i < n; ++i) {
+        n_max = std::max<int64_t>(n_max, src_ne[i]);
+    }
+    static const int64_t chunk_cap = [] {
+        const char * e = getenv("GGML_SEQPAR_GATHER_CHUNK");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) 0;
+    }();
+    int64_t chunk = (int64_t) (gather_bytes / ((size_t) (n - 1) * esz));
+    if (chunk_cap > 0) {
+        chunk = std::min(chunk, chunk_cap);
+    }
+    GGML_ASSERT(chunk > 0);
+    const size_t region = (size_t) chunk * esz;
+    to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+    auto stage = [&](int i) -> char * { return (char *) scratch->stage[i]; };
+    auto gr    = [&](int i) -> char * { return (char *) scratch->gather[i]; };
+    auto slot  = [&](int s, int d) -> size_t { return (size_t) (s < d ? s : s - 1) * region; };
+
+    for (int64_t c0 = 0; c0 < n_max; c0 += chunk) {
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(devices[i]);
+            cudaStream_t s = streams[i];
+            const int64_t w = std::min<int64_t>(chunk, src_ne[i] - c0);
+            if (w > 0) {
+                to_bf16((const float *) src[i] + c0, (nv_bfloat16 *) stage(i), w, s);
+                CUDA_CHECK(hipGetLastError());
+            }
+            for (int p = 0; p < n; ++p) {
+                if (p != i) {
+                    CUDA_CHECK(hipStreamWaitEvent(s, scratch->gdone[p], 0));
+                }
+            }
+            for (int p = 0; p < n && w > 0; ++p) {
+                if (p == i) {
+                    continue;
+                }
+                CUDA_CHECK(hipMemcpyPeerAsync(gr(p) + slot(i, p), ggml_cuda_get_physical_device(devices[p]),
+                                              stage(i), ggml_cuda_get_physical_device(devices[i]),
+                                              (size_t) w * esz, s));
+            }
+            CUDA_CHECK(hipEventRecord(scratch->gsend[i], s));
+            if (w > 0) {
+                // own slice: the same fp32(bf16(x)) the peers store (src and dst are distinct allocations)
+                ggml_cuda_ar_bf16_to_f32_launch(stage(i), (char *) dst[i] + (size_t) (off[i] + c0) * sizeof(float),
+                                                w, s);
+            }
+        }
+        for (int d = 0; d < n; ++d) {
+            ggml_cuda_set_device(devices[d]);
+            cudaStream_t s = streams[d];
+            for (int p = 0; p < n; ++p) {
+                if (p != d) {
+                    CUDA_CHECK(hipStreamWaitEvent(s, scratch->gsend[p], 0));
+                }
+            }
+            for (int p = 0; p < n; ++p) {
+                const int64_t w = std::min<int64_t>(chunk, src_ne[p] - c0);
+                if (p == d || w <= 0) {
+                    continue;
+                }
+                ggml_cuda_ar_bf16_to_f32_launch(gr(d) + slot(p, d),
+                                                (char *) dst[d] + (size_t) (off[p] + c0) * sizeof(float), w, s);
+            }
+            CUDA_CHECK(hipEventRecord(scratch->gdone[d], s));
+        }
+    }
+    return true;
+}
+
+// Direct-write token-axis ALL_GATHER (F32): each rank writes its slice into every peer's destination slice
+// directly, on the compute streams, with no receive scratch and no receiver copy.  `gfree[i]` is recorded on rank
+// i's stream when its destination is safe to overwrite; every sender waits it before writing into rank i's
+// destination.  `gready[i]` is recorded on rank i's stream when its writes are done; every receiver waits the
+// peers' `gready` before the destination is consumed.  Same bytes, same destination offsets as the buffer form.
+bool ggml_cuda_ar_ce_all_gather_direct_raw(
+        const int *                     devices,
+        const cudaStream_t *            streams,
+        int                             n_ranks,
+        void * const *                  src,
+        const int64_t *                 src_ne,
+        void * const *                  dst,
+        const int64_t *                 off,
+        int64_t                         ne,
+        ggml_type                       type,
+        cudaEvent_t *                   gfree,
+        cudaEvent_t *                   gready) {
+    if (devices == nullptr || streams == nullptr || src == nullptr || src_ne == nullptr || dst == nullptr ||
+            off == nullptr || gfree == nullptr || gready == nullptr || ne <= 0) {
+        return false;
+    }
+    const int n = n_ranks;
+    if (n < 2 || n > GGML_CUDA_MAX_DEVICES || ggml_blck_size(type) != 1) {
+        return false;
+    }
+    const size_t esz = ggml_type_size(type);
+    for (int i = 0; i < n; ++i) {
+        GGML_ASSERT(src[i] != nullptr && dst[i] != nullptr && streams[i] != nullptr &&
+                    gfree[i] != nullptr && gready[i] != nullptr);
+        GGML_ASSERT(off[i] >= 0 && off[i] + src_ne[i] <= ne);
+    }
+    // phase 0: publish each rank's destination as free to overwrite (ordered after its producer/consumer work)
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        CUDA_CHECK(hipEventRecord(gfree[i], streams[i]));
+    }
+    // phase 1: each rank writes its own slice to its own destination and to every peer's destination
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        cudaStream_t s = streams[i];
+        if (src_ne[i] <= 0) {
+            CUDA_CHECK(hipEventRecord(gready[i], s));
+            continue;
+        }
+        for (int p = 0; p < n; ++p) {
+            if (p != i) {
+                CUDA_CHECK(hipStreamWaitEvent(s, gfree[p], 0));
+            }
+        }
+        CUDA_CHECK(hipMemcpyAsync((char *) dst[i] + (size_t) off[i] * esz, src[i],
+                                  (size_t) src_ne[i] * esz, hipMemcpyDeviceToDevice, s));
+        for (int p = 0; p < n; ++p) {
+            if (p == i) {
+                continue;
+            }
+            CUDA_CHECK(hipMemcpyPeerAsync((char *) dst[p] + (size_t) off[i] * esz,
+                                          ggml_cuda_get_physical_device(devices[p]),
+                                          src[i], ggml_cuda_get_physical_device(devices[i]),
+                                          (size_t) src_ne[i] * esz, s));
+        }
+        CUDA_CHECK(hipEventRecord(gready[i], s));
+    }
+    // phase 2: each destination waits for every peer's writes (its own slice copy is already ordered on its stream)
+    for (int d = 0; d < n; ++d) {
+        ggml_cuda_set_device(devices[d]);
+        cudaStream_t s = streams[d];
+        for (int p = 0; p < n; ++p) {
+            if (p != d) {
+                CUDA_CHECK(hipStreamWaitEvent(s, gready[p], 0));
+            }
+        }
+    }
+    return true;
+}
+
+bool ggml_cuda_ar_ce_all_gather_raw(
+        const int *                     devices,
+        const cudaStream_t *            streams,
+        int                             n_ranks,
+        void * const *                  src,
+        const int64_t *                 src_ne,
+        void * const *                  dst,
+        const int64_t *                 off,
+        int64_t                         ne,
+        ggml_type                       type,
+        int                             wire,
+        size_t                          gather_bytes,
+        const ggml_cuda_ar_ce_scratch * scratch) {
+    GGML_ASSERT(scratch != nullptr);
+    if (devices == nullptr || streams == nullptr || src == nullptr || src_ne == nullptr || dst == nullptr ||
+            off == nullptr || ne <= 0) {
+        return false;
+    }
+    const int n = n_ranks;
+    if (n < 2 || n > GGML_CUDA_MAX_DEVICES || gather_bytes < sizeof(nv_bfloat16)) {
+        return false;
+    }
+    static const bool ce_gather = [] {
+        const char * e = getenv("GGML_SEQPAR_CE_GATHER");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!ce_gather) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        GGML_ASSERT(scratch->stage[i] != nullptr && scratch->gather[i] != nullptr &&
+                    scratch->gsend[i] != nullptr && scratch->gdone[i] != nullptr);
+        GGML_ASSERT(src[i] != nullptr && dst[i] != nullptr && streams[i] != nullptr);
+        GGML_ASSERT(off[i] >= 0 && off[i] + src_ne[i] <= ne);
+    }
+    static const bool logged = [] {
+        GGML_LOG_INFO("sequence-parallel all_gather: served by the comm backend's copy engine (chunked through the "
+                      "receive region); the meta backend copies per (source, destination) pair otherwise\n");
+        return true;
+    }();
+    (void) logged;
+
+    if (wire == 1) {
+        GGML_ASSERT(type == GGML_TYPE_F32);
+        // GGML_SEQPAR_GATHER_ROUND=1 (control): F32 wire, then the same rounding in place -- the same values, no
+        // link saving.
+        static const bool round_only = [] {
+            const char * e = getenv("GGML_SEQPAR_GATHER_ROUND");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        if (!round_only) {
+            return ggml_cuda_ar_ce_all_gather_bf16(devices, streams, src, src_ne, dst, off, ne, n, gather_bytes, scratch);
+        }
+    }
+
+    // The verbatim gather: own slice copied locally, every peer's slice through the receive region in rounds.
+    const size_t  esz = ggml_type_size(type);
+    int64_t n_max = 0;
+    for (int i = 0; i < n; ++i) {
+        n_max = std::max<int64_t>(n_max, src_ne[i]);
+    }
+    if (n_max == 0) {
+        return true;
+    }
+    int64_t chunk = (int64_t) (gather_bytes / ((size_t) (n - 1) * esz));
+    GGML_ASSERT(chunk > 0);
+    const size_t region = (size_t) chunk * esz;
+    auto gr   = [&](int i) -> char * { return (char *) scratch->gather[i]; };
+    auto slot = [&](int s, int d) -> size_t { return (size_t) (s < d ? s : s - 1) * region; };
+
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(devices[i]);
+        if (src_ne[i] > 0) {
+            CUDA_CHECK(hipMemcpyAsync((char *) dst[i] + (size_t) off[i] * esz, src[i], (size_t) src_ne[i] * esz,
+                                      hipMemcpyDeviceToDevice, streams[i]));
+        }
+    }
+    for (int64_t c0 = 0; c0 < n_max; c0 += chunk) {
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(devices[i]);
+            cudaStream_t s = streams[i];
+            for (int p = 0; p < n; ++p) {
+                if (p != i) {
+                    CUDA_CHECK(hipStreamWaitEvent(s, scratch->gdone[p], 0));
+                }
+            }
+            const int64_t w = std::min<int64_t>(chunk, src_ne[i] - c0);
+            for (int p = 0; p < n && w > 0; ++p) {
+                if (p == i) {
+                    continue;
+                }
+                CUDA_CHECK(hipMemcpyPeerAsync(gr(p) + slot(i, p), ggml_cuda_get_physical_device(devices[p]),
+                                              (const char *) src[i] + (size_t) c0 * esz,
+                                              ggml_cuda_get_physical_device(devices[i]), (size_t) w * esz, s));
+            }
+            CUDA_CHECK(hipEventRecord(scratch->gsend[i], s));
+        }
+        for (int d = 0; d < n; ++d) {
+            ggml_cuda_set_device(devices[d]);
+            cudaStream_t s = streams[d];
+            for (int p = 0; p < n; ++p) {
+                if (p != d) {
+                    CUDA_CHECK(hipStreamWaitEvent(s, scratch->gsend[p], 0));
+                }
+            }
+            for (int p = 0; p < n; ++p) {
+                const int64_t w = std::min<int64_t>(chunk, src_ne[p] - c0);
+                if (p == d || w <= 0) {
+                    continue;
+                }
+                CUDA_CHECK(hipMemcpyAsync((char *) dst[d] + (size_t) (off[p] + c0) * esz, gr(d) + slot(p, d),
+                                          (size_t) w * esz, hipMemcpyDeviceToDevice, s));
+            }
+            CUDA_CHECK(hipEventRecord(scratch->gdone[d], s));
+        }
+    }
+    if (wire == 1) {
+        // round_only control: fp32(bf16(x)) in place, through the own stage, rounded like the wire path
+        to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+        const int64_t rc = (int64_t) (gather_bytes / sizeof(nv_bfloat16));
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(devices[i]);
+            cudaStream_t s = streams[i];
+            for (int64_t c0 = 0; c0 < ne; c0 += rc) {
+                const int64_t w = std::min<int64_t>(rc, ne - c0);
+                to_bf16((const float *) dst[i] + c0, (nv_bfloat16 *) scratch->stage[i], w, s);
+                ggml_cuda_ar_bf16_to_f32_launch(scratch->stage[i], (float *) dst[i] + c0, w, s);
+            }
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The delivery's entry points.  They keep the signatures this tree has always used, derive from the caller's
+// tensors and its ranks' backend contexts exactly what the core needs, and hand over.  That is what keeps the
+// delivery's own path unchanged: same stream per rank, same pool per rank, same flags -- and it is why the
+// module and the delivery can never drift apart in the arithmetic.
+//
+// The COLLECTIVE MODULE (libggml-multi-ar.so) compiles this same file with `GGML_MULTI_AR_NO_BACKEND_ENTRY`, so
+// it carries the core and none of these: it has no `ggml_backend_t` to take and no backend pool to ask, and it
+// must not leave a reference to either behind (a module that borrows them is the coupling it exists to remove).
+// ---------------------------------------------------------------------------
+void ggml_cuda_ar_set_compute_streams(ggml_cuda_ar_pipeline * p, const cudaStream_t * compute) {
+    GGML_ASSERT(p != nullptr);
+    for (int i = 0; i < p->n_devices; ++i) {
+        p->compute[i] = compute[i] != nullptr ? compute[i] : p->streams[i];
+    }
+}
+
+cudaStream_t ggml_cuda_ar_stream(const ggml_cuda_ar_pipeline * p, int rank) {
+    GGML_ASSERT(p != nullptr && rank >= 0 && rank < p->n_devices);
+    return p->streams[rank];
+}
+
+size_t ggml_cuda_ar_copy_threshold(const ggml_cuda_ar_pipeline * p) {
+    GGML_ASSERT(p != nullptr);
+    return p->copy_threshold;
+}
+
+#if !defined(GGML_MULTI_AR_NO_BACKEND_ENTRY)
+ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
+    return ggml_cuda_ar_pipeline_init_raw(devices, n_devices, nullptr, nullptr, 0);
+}
+
+bool ggml_cuda_ar_allreduce(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        ggml_tensor           ** tensors) {
+    GGML_ASSERT(p != nullptr && backends != nullptr && tensors != nullptr);
+
+    void * ptrs [GGML_CUDA_MAX_DEVICES] = {};
+    bool   flags[GGML_CUDA_MAX_DEVICES] = {};
+    for (int i = 0; i < p->n_devices; ++i) {
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+        p->compute[i] = cuda_ctx->stream();
+        p->pools[i]   = &cuda_ctx->pool();
+        ptrs [i] = tensors[i]->data;
+        flags[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    }
+    return ggml_cuda_ar_allreduce_raw(p, ptrs, ggml_nelements(tensors[0]), tensors[0]->type, flags);
+}
+#endif // !defined(GGML_MULTI_AR_NO_BACKEND_ENTRY)
+
 #endif // defined(GGML_USE_HIP)
