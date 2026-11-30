@@ -55,6 +55,8 @@ const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis
             return "MIRRORED";
         case GGML_BACKEND_SPLIT_AXIS_PARTIAL:
             return "PARTIAL";
+        case GGML_BACKEND_SPLIT_AXIS_PER_DEVICE:
+            return "PER_DEVICE";
         case GGML_BACKEND_SPLIT_AXIS_NONE:
             return "NONE";
         case GGML_BACKEND_SPLIT_AXIS_UNKNOWN:
@@ -67,6 +69,11 @@ const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis
 //
 // meta backend device
 //
+
+// Upper bound on the "rows" (elements of every dim above the split axis) an ALL_GATHER collective copies
+// per (source, destination) pair.  The only producer is the DFlash2 selector's draft batch, whose row count
+// is the draft block size times the number of sequences: 16 sequences of an 8-token block is far above any
+// supported --parallel.  A larger batch trips the bound assert instead of overrunning the view pool.
 #define GGML_META_GATHER_MAX_ROWS 128
 
 struct ggml_backend_meta_device_context {
@@ -2804,6 +2811,9 @@ static void ggml_backend_meta_buffer_memset_tensor(
             GGML_ASSERT(value == 0);
             [[fallthrough]];
         }
+        case GGML_BACKEND_SPLIT_AXIS_PER_DEVICE: {
+            GGML_ABORT("%s: a per-device (relaxed-tensor) tensor cannot be memset as one tensor", __func__);
+        }
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
@@ -2824,6 +2834,14 @@ static void ggml_backend_meta_buffer_memset_tensor(
     }
 }
 
+// ONE description of the split geometry, and the only one: the read (ggml_backend_meta_get_tensor_impl below), the
+// write (this function) and a frontend's packed-stage splice all walk ggml_backend_meta_split_plan.  A second walker
+// -- or a consumer that re-derives a direction from a read-shaped list -- is how a MIRRORED window was written to ONE
+// device while the other kept the previous state (wip/state-stage-per-device step 4, measured as torn text).
+// tests/test-backend-meta-plan.cpp drives the buffer's own get AND set through the plan, so a divergence between the
+// description and the implementations it replaces fails there rather than in a state restore.
+// `who` names the CALLER for the one diagnostic this function owns (a shape with no single window); it is threaded
+// through rather than taken from `__func__` so the message keeps naming the operation the user actually reached.
 static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offset, size_t size,
         ggml_backend_split_piece * pieces, size_t * n_pieces, const char * who);
 
@@ -4503,7 +4521,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     }
                 };
 
-                // Chain of MULs with MIRRORED src[1], returns false at the end of the graph
+                // Chain of MULs with MIRRORED or PER_DEVICE src[1], returns false at the end of the graph
                 auto absorb_muls = [&]() -> bool {
                     while (true) {
                         skip_unrelated();
@@ -4511,18 +4529,32 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                             return false;
                         }
                         ggml_tensor * next = cgraph->nodes[id+1];
-                        if (next->op == GGML_OP_MUL && next->src[0] == node &&
-                                ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
-                                n_used == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-                            // Only delay past `node` if `next` is its sole consumer and `node` is not a graph
-                            // output; otherwise delaying leaves `node` unreduced for other splits or get_tensor.
-                            node = next;
-                            id++;
-                            idr = id;
-                            n_used = ggml_node_get_use_count(cgraph, id);
-                        } else {
-                            return true;
+                        if (next->op == GGML_OP_MUL && next->src[0] == node) {
+                            const ggml_backend_meta_split_axis src1_axis = ggml_backend_meta_get_split_state(next->src[1], false).axis;
+                            if (src1_axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE) {
+                                // A per-device operand (the MoE amax rescale's undo factor) must be included in the
+                                // branch, so the reduce point stays AFTER it: each backend then applies its own
+                                // factor to its own partial, which is what makes the per-device value cancel.
+                                // Stopping before this MUL would reduce the unscaled partials and then multiply the
+                                // sum by one backend's factor -- wrong, and silently so whenever every factor is 1.
+                                node = next;
+                                id++;
+                                idr = id;
+                                n_used = ggml_node_get_use_count(cgraph, id);
+                                continue;
+                            }
+                            if (src1_axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                                    n_used == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                                // Only delay past `node` if `next` is its sole consumer and `node` is not a graph
+                                // output; otherwise delaying leaves `node` unreduced for other splits or get_tensor.
+                                node = next;
+                                id++;
+                                idr = id;
+                                n_used = ggml_node_get_use_count(cgraph, id);
+                                continue;
+                            }
                         }
+                        return true;
                     }
                 };
 
