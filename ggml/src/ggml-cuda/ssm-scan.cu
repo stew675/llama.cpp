@@ -11,6 +11,7 @@ using namespace cub;
 #endif // USE_CUB
 
 #include "ssm-scan.cuh"
+#include "common-rdna-host.cuh"
 
 
 // Minimum number of tokens to use SSD (State Space Duality) matmul path instead of scan path.
@@ -901,3 +902,6 @@ void ggml_cuda_op_ssm_scan_fused_cache(ggml_backend_cuda_context & ctx, ggml_ten
                                        ggml_cuda_ssm_scan_fused_cache cache) {
     ggml_cuda_op_ssm_scan_impl(ctx, dst, &cache);
 }
+
+
+// moved out of ggml-cuda.cu (Phase-2 self-contained extraction; see PHASE2-REFACTOR.md)

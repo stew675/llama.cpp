@@ -202,11 +202,18 @@ option(GGML_MUSA                            "ggml: use MUSA"                    
 option(GGML_HGGC                            "ggml: use HGGC"                                  OFF)
 option(GGML_CUDA_FORCE_MMQ                  "ggml: use mmq kernels instead of cuBLAS"         OFF)
 option(GGML_CUDA_FORCE_CUBLAS               "ggml: always use cuBLAS instead of mmq kernels"  OFF)
+# RDNA3_0 (gfx1100-1103) escapes for three default-on kernel choices that are MEASURED wins but are not
+# bit-identical to the kernels they replaced, so they move the greedy text once on that arch.  All three are
+# off by default (i.e. the fast path is on); see ENVIRONMENT.md.
+option(GGML_HIP_RDNA3_Q5K_DENSE_VDR2   "ggml: RDNA3_0 dense Q5_K mmvq: restore the pre-r368 16-element (VDR 2) dot product (GitHub issue #403)" OFF)
+option(GGML_HIP_FA_RDNA3_Q256_REG      "ggml: RDNA3_0 head-256 mma flash attention: restore the generic Q-in-registers prefill row (GitHub issue #401)" OFF)
+option(GGML_HIP_RDNA3_IQ4NL_SCALAR     "ggml: RDNA3_0 iq4_nl KV dequant: restore the scalar codebook loader (pre-r614 arithmetic, contributor PR #619)" OFF)
 option(GGML_CUDA_NO_PEER_COPY               "ggml: do not use peer to peer copies"            OFF)
 option(GGML_CUDA_NO_VMM                     "ggml: do not try to use CUDA VMM"                OFF)
 option(GGML_CUDA_FA                         "ggml: compile ggml FlashAttention CUDA kernels"  ON)
 option(GGML_CUDA_FA_ALL_QUANTS              "ggml: compile all quants for FlashAttention"     OFF)
 set   (GGML_CUDA_FA_QUANTS "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3" CACHE STRING
+set   (GGML_CUDA_FA_QUANTS "q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3" CACHE STRING
                                             "ggml: FlashAttention K-V type combinations to compile, \"all\" or a list such as \"q8_0-q8_0;q8_0-q4_0\"")
 option(GGML_CUDA_GRAPHS                     "ggml: use CUDA graphs (llama.cpp only)"          ${GGML_CUDA_GRAPHS_DEFAULT})
 option(GGML_CUDA_NCCL                       "ggml: use NVIDIA Collective Comm. Library"       ON)
@@ -334,6 +341,10 @@ include(CMakePackageConfigHelpers)
 # all public headers
 set(GGML_PUBLIC_HEADERS
     include/ggml.h
+    include/ggml-meta.h
+    include/ggml-ext.h
+    include/ggml-hc.h
+    include/ggml-qsa.h
     include/ggml-cpu.h
     include/ggml-alloc.h
     include/ggml-backend.h

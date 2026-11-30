@@ -405,6 +405,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_build_forward_expand(gf, Rcur);
         ggml_build_forward_expand(gf, sinks);
 
+        // one zero tensor per head count for the whole graph; expanded right here so the zero FILL stays directly before
+        // the PAD (the delivery's FILL+PAD fusion), while the PAD, MUL_MAT and SUB remain consecutive (upstream's
+        // relative-bias fusion) and before the KV stores
+        ggml_tensor *& zero = zero_sinks[n_head];
+        if (!zero) {
+            zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+            ggml_build_forward_expand(gf, zero);
+        }
+
         ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
@@ -413,11 +422,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         // before the KV stores, so the attention stays with its KV cache under partial offload
         ggml_build_forward_expand(gf, bias);
 
-        // one zero tensor per head count for the whole graph
-        ggml_tensor *& zero = zero_sinks[n_head];
-        if (!zero) {
-            zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
-        }
         sinks = zero;
 
         cur = build_attn(inp,

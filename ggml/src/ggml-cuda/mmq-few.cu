@@ -739,7 +739,7 @@ static __global__ void mul_mat_q_few(
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
-        const ggml_type type_dst) {
+        const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs) {
 #if defined(CP_ASYNC_AVAILABLE)
     constexpr int nwarps    = MMQ_FEW_NWARPS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -968,6 +968,9 @@ static __global__ void mul_mat_q_few(
             break;
         default:
             __trap(); // the host code allows F32 and BF16 results only
+#pragma unroll
+#pragma unroll
+#pragma unroll
     }
 #else
     GGML_UNUSED_VARS(x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
@@ -1540,6 +1543,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int ncg    = ids ? 1 : mmq_few_ncg(ne11);
     const int cc     = ggml_cuda_info().devices[ctx.device].cc;
     const bool fp4   = !ids && mmq_few_use_fp4(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
+
 
     if (src0->type == GGML_TYPE_F8_E4M3) {
         GGML_ASSERT(!ids);

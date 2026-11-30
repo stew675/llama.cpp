@@ -188,6 +188,9 @@ public:
     ggml_tensor * idxs = nullptr; // I64 [n_batch]
 };
 
+class llm_graph_input_draft_dst_rows : public llm_graph_input_i {
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd, llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ)
@@ -486,6 +489,12 @@ public:
 
     llm_attn_mask self_attn_mask;
 
+    const llama_hparams hparams;
+    const llama_cparams cparams;
+
+    const llama_kv_cache_context * mctx;
+};
+class llm_graph_input_kq_derived : public llm_graph_input_i {
     const llama_hparams hparams;
     const llama_cparams cparams;
 
@@ -916,6 +925,7 @@ struct llm_graph_params {
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
+
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
           const std::map<llama_seq_id, llama_sampler *> & rhs) {
@@ -1202,6 +1212,7 @@ struct llm_graph_context {
 
     llm_graph_result * res;
 
+
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
@@ -1425,6 +1436,7 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,

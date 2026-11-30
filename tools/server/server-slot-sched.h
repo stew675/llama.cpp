@@ -74,6 +74,8 @@ struct server_prompt_data {
     size_t size() const {
         return main.size() + drft.size();
     }
+    size_t capacity() const {
+    }
 };
 
 struct server_prompt_cache_state {
@@ -82,6 +84,7 @@ struct server_prompt_cache_state {
 
     size_t size() const {
         size_t res = data.size();
+
 
         for (const auto & ckpt : prompt.checkpoints) {
             res += ckpt->size();
@@ -188,6 +191,10 @@ struct server_prompt_cache {
     size_t size() const;
 
     size_t n_tokens() const;
+    common_state_data take(size_t n);
+    void recycle(common_state_data && buf);
+
+    // drop spare buffers, smallest first, until the cache reserves no more than `budget` bytes
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
@@ -260,6 +267,7 @@ struct server_slot_donor {
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+
 
     // a donor must give at least this many tokens more than the slot of the task already has
     int32_t n_donor_min = 256;

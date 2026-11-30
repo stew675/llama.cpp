@@ -264,6 +264,9 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
     return idxs->ne[0] == params.ubatch.n_tokens;
 }
 
+bool llm_graph_input_draft_dst_rows::can_reuse(const llm_graph_params & params) {
+}
+
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -588,6 +591,10 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+
+    }
+
+void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     set_input_rep(mctx, ubatch);
 }
 
@@ -3781,6 +3788,7 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * top_k) const {
     GGML_ASSERT(v_mla == nullptr);
 
+
     if (top_k) {
         mask = mask ? mask : inp->self_attn_mask.raw;
         if (cparams.training) {
@@ -4139,6 +4147,9 @@ static ggml_tensor * build_attn_iswa_impl(
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     ggml_build_forward_expand(gf, q_cur);
+    if (v_cur) {
+        ggml_build_forward_expand(gf, v_cur);
+    }
 
     if (k_cur) {
         ggml_build_forward_expand(gf, k_cur);
@@ -4579,6 +4590,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
     inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
+
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();

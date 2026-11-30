@@ -83,6 +83,7 @@ int main() {
                     llama_context * ctx = llama_init_from_model(model.get(), params);
                     GGML_ASSERT(ctx == nullptr);
                     if (type_k == type_v || (!model->hparams.is_mla() && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_DEEPSEEK41)) {
+                    } else {
                         GGML_ASSERT(errors.find("FP8 cache is not supported for architecture") != std::string::npos);
                     } else {
                         GGML_ASSERT(errors.find("model does not support different K") != std::string::npos);

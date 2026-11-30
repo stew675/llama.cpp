@@ -6,6 +6,7 @@
 #include "norm.cuh"
 #include "convert.cuh"
 #include <cstdint>
+#include "common-rdna-host.cuh"
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
 static __global__ void __launch_bounds__(block_size, 1) norm_f32(const float * x,
@@ -189,6 +190,8 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                 addc = add + add_sample * add_stride_sample + add_channel * add_stride_channel + add_row * add_stride_row;
             }
 
+            }
+
             if constexpr (do_vec) {
                 const int      ncols4 = ncols / 4;
                 [[maybe_unused]] const float4 * mul4 = (const float4 *) mulc;
@@ -314,6 +317,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                         dstc[col] = ggml_cuda_cast<T>(scale_out * (scale * xi));
                     } else {
                         dstc[col] = ggml_cuda_cast<T>(scale * xi);
+                    } else {
                     }
                 }
             }
@@ -323,6 +327,9 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                 __syncthreads();
             }
         }
+    }
+}
+
     }
 }
 
@@ -556,6 +563,7 @@ static void group_norm_f32_cuda(
             add, add_stride_row, add_stride_channel, add_stride_sample, \
             add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, convert); \
     } while (0)
+
 
 // returns false (and launches nothing) only with T_convert when the row does not take the vec path
 template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, typename T>
@@ -886,6 +894,8 @@ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     group_norm_f32_cuda(src0_d, dst_d, num_groups * src0->ne[3], eps, group_size, ggml_nelements(src0), stream);
 }
 
+}
+
 void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     cudaStream_t stream = ctx.stream();
@@ -959,6 +969,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(mul_tensor->type == rms_norm_src->type);
     GGML_ASSERT(mul_src->type == GGML_TYPE_F32);
     GGML_ASSERT(eps >= 0.0f);
+
 
     const int64_t ne00 = rms_norm_src->ne[0];
     const int64_t ne01 = rms_norm_src->ne[1];

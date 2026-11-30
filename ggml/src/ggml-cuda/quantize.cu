@@ -594,14 +594,13 @@ template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool scatter>
 static __global__ void quantize_mmq_q8_1(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used) {
+        const float * __restrict__ up = nullptr, const int64_t up_s01 = 0) {
 
     constexpr int vals_per_scale = 32;
     constexpr int vals_per_sum   = 32;
 
     const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
 
-    if (i0 >= ne0) {
         return;
     }
 
@@ -645,13 +644,13 @@ static __global__ void quantize_mmq_q8_1(
     const float d = 1.0f / d_inv;
 
     float sum = 0.0f;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
         int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
 
         // Calculate sums across vals_per_sum/4 threads.
 #pragma unroll
         for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
             sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
+    for (int chunk = 0; chunk < n_chunks; ++chunk) {
         }
 
         sum = d * float(sum_q);
@@ -676,8 +675,13 @@ static __global__ void quantize_mmq_q8_1(
         if (iqs % 32 == 0) {
             if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
                 y[ib].ds4[iqs/32] = make_half2(d, sum);
+#pragma unroll
+        for (int slot = 0; slot < nwrite; ++slot) {
             } else {
                 y[ib].d4[iqs/32]  = d;
+            }
+            if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+            } else if (iqs % 32 == 0) {
             }
         }
     }
@@ -1356,6 +1360,12 @@ void quantize_mmq_few_id_q8_1_cuda(
     });
 }
 
+        case MMQ_Q8_1_DS_LAYOUT_D4:
+            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D4, false, true>
+        case MMQ_Q8_1_DS_LAYOUT_DS4:
+            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_DS4, false, true>
+        case MMQ_Q8_1_DS_LAYOUT_D2S6:
+            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D2S6, false, true>
 // scatter=true reuses the quant kernel: grid over tokens, ids = inverse map (token slot -> compact row)
 template <typename src_t>
 static void quantize_scatter_mmq_q8_1_cuda(
