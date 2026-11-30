@@ -210,12 +210,15 @@ option(GGML_CUDA_NO_PEER_COPY               "ggml: do not use peer to peer copie
 option(GGML_CUDA_NO_VMM                     "ggml: do not try to use CUDA VMM"                OFF)
 option(GGML_CUDA_FA                         "ggml: compile ggml FlashAttention CUDA kernels"  ON)
 option(GGML_CUDA_FA_ALL_QUANTS              "ggml: compile all quants for FlashAttention"     OFF)
-# The default K/V pair set: one pair per cache type a consumer can pass to -ctk/-ctv, EXCEPT q4_1 and
-# q5_0, which are measured to be dominated (q4_1 by iq4_nl: 11 % more KV for a 34 % higher KLD at depth;
-# q5_0 by q5_1: smaller, better quality and 2.4 % faster decode at d98304) -- see the delivery repo's
-# benchmarks/2026-12-05-kv-type-size-speed-quality.md.  Both pairs stay in the tree, so
-# -DGGML_CUDA_FA_QUANTS=... and "all" still reach them; an uncompiled pair takes the F16 staging
-# fallback with a warning (correct, slow -- the issue-#412 class).
+# The default K/V pair set: one pair per cache type a consumer can pass to -ctk/-ctv.  It is also the
+# MAXIMUM since r443 -- q4_1 and q5_0 are RETIRED, not merely left out of the default: both are measured
+# to be dominated by their neighbours (q4_1 by iq4_nl: 11 % more KV for a 34 % higher KLD at depth; q5_0
+# by q5_1: smaller, better quality and 2.4 % faster decode at d98304 -- see the delivery repo's
+# benchmarks/2026-12-05-kv-type-size-speed-quality.md) and r443 removed their instantiation files along
+# with the 36 off-diagonal tile pairs nothing could select.  Naming one here is now a configure error
+# (ggml/cmake/common.cmake's FA_TYPES); a -ctk q4_1 / -ctv q5_0 CACHE still runs, on the F16 staging
+# path with a warning (correct, slow -- the issue-#412 class), which is what it already did on any build
+# whose list omitted it.
 set   (GGML_CUDA_FA_QUANTS "q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3" CACHE STRING
                                             "ggml: FlashAttention K-V type combinations to compile, \"all\" or a list such as \"q8_0-q8_0;q8_0-q4_0\"")
 option(GGML_CUDA_GRAPHS                     "ggml: use CUDA graphs (llama.cpp only)"          ${GGML_CUDA_GRAPHS_DEFAULT})

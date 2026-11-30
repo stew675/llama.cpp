@@ -378,8 +378,15 @@ static __global__ void mul_mat_vec_f(
     if constexpr (batched_reduce) {
         __shared__ float buf_cols[ncols_dst][warp_size];
 #pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
             // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
             // capability, applied to the delivery's batched exchange), so one write per warp
+            sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
+            if (tid % warp_size == 0) {
+                buf_cols[j][tid/warp_size] = sumf[j];
+            }
+        }
+        __syncthreads();
         if (tid < warp_size) {
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
@@ -617,18 +624,22 @@ static void mul_mat_vec_f_switch_fusion(
     const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, nbytes_shared, stream};
 
     if (fusion.sma_dst != nullptr) {
+        if constexpr (!is_multi_token_id && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
             ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, false, false, true, float>, launch_params,
                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
             return;
+        }
         GGML_ABORT("fatal error");
     }
 
     if (fusion.gb_x2 != nullptr) {
+        if constexpr (!is_multi_token_id && (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, float>) && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
             ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, false, true, false, float>, launch_params,
                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
             return;
+        }
         GGML_ABORT("fatal error");
     }
 
@@ -1495,6 +1506,7 @@ int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggm
             ggml_cuda_op_mul_mat_use_fwht(alpha_w) || ggml_cuda_op_mul_mat_use_fwht(beta_w) ||
             // D105/T-33: the beta arm reads src1 as scalar floats
             y->type != GGML_TYPE_F32 ||
+            !ggml_cuda_should_use_mmvf(wa, y->type, cc, warp_size, y->ne[1], /*mul_mat_id =*/ false) ||
             !ggml_cuda_should_use_mmvf(wb, y->type, cc, warp_size, y->ne[1], /*mul_mat_id =*/ false)) {
         return 0;
     }

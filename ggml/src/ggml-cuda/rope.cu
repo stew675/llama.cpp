@@ -923,8 +923,12 @@ static void rms_norm_mul_rope_cuda(
     } else if (ncols <= 8 * WARP_SIZE) {
         if (nchannels == 1 && nsamples == 1) {
             launch_block(std::integral_constant<int, 256>{}, std::true_type{});
+                x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
+                mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
         } else {
             launch_block(std::integral_constant<int, 2 * WARP_SIZE>{}, std::true_type{});
+                x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
+                mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
         }
     } else if (ncols < 1024) {
         launch_block(std::integral_constant<int, 256>{}, std::true_type{});

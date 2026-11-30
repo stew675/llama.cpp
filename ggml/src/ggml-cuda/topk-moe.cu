@@ -542,4 +542,9 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+    if (dev.warp_size != 32 || ggml_cuda_mmb_supported_mm(x, y, router) ||
+            !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+        return false;
+    }
+    // RDNA4, 256 experts: the one launch is slower than the two (Qwen3.6-35B-A3B tg128 about -1 % on R9700)
                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)

@@ -62,6 +62,7 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 // llama_kv_cache
 //
 
+static uint32_t kv_n_pad_prefill_default(const llama_model & model) {
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -1324,7 +1325,10 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+    // upstream hardcodes the 256-cell floor now (#31200 removed the n_pad parameter); the delivery adds the
+    // LLAMA_KV_N_PAD_MIN dynamic floor and the LLAMA_KV_N_PAD_PREFILL prefill widening on top of it.
     const uint32_t n_pad = 256;
+    // so fewer captured graphs are invalidated as the context grows (-sm tensor splits each token into ~100 graphs)
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];

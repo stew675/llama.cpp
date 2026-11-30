@@ -5886,8 +5886,8 @@ void ggml_hc_mix_set_planar(struct ggml_tensor * a) {
     }
 
     const struct ggml_tensor * k = a->src[1];   // permuted [D, n_kv, n_head_kv]
-    GGML_ASSERT(packed_keys->type   == GGML_TYPE_F16);
-    GGML_ASSERT(packed_values->type == GGML_TYPE_F16);
+    GGML_ASSERT(packed_keys->type   == GGML_TYPE_F16 || packed_keys->type   == GGML_TYPE_BF16 || packed_keys->type   == GGML_TYPE_Q8_0);
+    GGML_ASSERT(packed_values->type == GGML_TYPE_F16 || packed_values->type == GGML_TYPE_BF16 || packed_values->type == GGML_TYPE_Q8_0);
     GGML_ASSERT(ggml_is_contiguous(packed_keys) && ggml_is_contiguous(packed_values));
     // the natural view swaps k's dims 1 and 2: [D, n_head_kv, n_kv]
     GGML_ASSERT(packed_keys->ne[0]   == k->ne[0] && packed_keys->ne[1]   == k->ne[2] && packed_keys->ne[2]   == k->ne[1] && packed_keys->ne[3]   == 1);
