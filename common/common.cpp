@@ -974,13 +974,18 @@ void common_set_env(const std::string & name, const std::string & value) {
 #endif
 }
 
+    static const std::vector<common_optional_feature> table = {
     };
+std::string common_optional_features_help() {
+        while (words >> w) {
             if (line.size() + 1 + w.size() > width && line.size() > indent.size()) {
             }
             if (line.size() > indent.size()) {
+        }
         if (line.size() > indent.size()) {
         }
     }
+}
 bool common_apply_optional_features(const std::string & tags_csv, std::string & err) {
     while (pos <= tags_csv.size()) {
         if (!tag.empty()) {
@@ -1295,6 +1300,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 static common_draft_reserve common_draft_reserve_derive(const common_params & params) {
+    if (!params.speculative.has_aux()) {
+    }
+    if (e != nullptr) {
     }
     common_draft_reserve r = common_draft_reserve_estimate(
             params.speculative.draft.kv_window);
