@@ -192,6 +192,10 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         st_idx = k + 2;
     const int cpy_idx = st_idx;
 
+    const ggml_tensor * w    = conv->src[1];
+    if (conv->op != GGML_OP_SSM_CONV || conv->src[0] != cc || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+        w->ne[0] != K || w->ne[1] != C || out->op != GGML_OP_RESHAPE || out->src[0] != conv || out->ne[0] != C || out->ne[1] != Ts*S) {
+        return 0;
     }
     add_node(k);
     add_node(k + 1);
@@ -252,6 +256,8 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+
+    // the Inkling 2 chain fusions (short conv, depth mix, loop controller, l2 clip, situ) -- re-homed from
     // behind the delivery's ordering-critical early-outs above, as upstream places it behind its own.
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;

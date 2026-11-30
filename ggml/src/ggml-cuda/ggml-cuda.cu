@@ -30,6 +30,8 @@
 #include "ggml-cuda/fattn-qsa.cuh"
 #include "ggml-cuda/kv-pool.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/gdn-conv.cuh"
+#include "ggml-cuda/gdn-conv-store.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
@@ -38,6 +40,7 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/ggml-cuda-gdn-arms.cuh"   // the GDN family's SSM fusion arms (patch-restructure T4: H-1)
 #include "ggml-cuda/mmvq-wmma.cuh"
 #include "ggml-cuda/mmf32.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -7117,6 +7120,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                     if (!deferrable && gdn_gather_index_mode != 0) {
                     if (!deferrable && gdn_gather_index_mode != 0) {
+                        deferrable = ggml_cuda_gdn_store_gather_deferrable(cgraph, i, gdn_gather_index);
+                    }
                     if (deferrable) {
                         cuda_ctx->gdn_deferred_gathers.push_back(node);
                         continue;
@@ -8038,6 +8043,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     if (j != pos) {
                         std::rotate(n + pos, n + j, n + j + 1);
                     }
+                    if (b_large && ggml_cuda_gdn_epi_enabled()) {
                         std::rotate(n + i, n + pos, n + pos + 1);
                     }
                     ++pos;
@@ -8064,10 +8070,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
                 // the one-kernel GDN conv step (gdn-conv-store.cu) reads x and the state until it writes the q / k norm outputs
                 ggml_cuda_gdn_store_match sm;
+                if (ggml_cuda_gdn_store_match_at_concat(cgraph, i, sm, false)) {
                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(sm.x), cgraph->nodes[sm.last]);
                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(sm.state), cgraph->nodes[sm.last]);
                 }
                 ggml_cuda_gdn_conv_match gm;
+                if (ggml_cuda_gdn_conv_pattern_at_concat(cgraph, i, gm)) {
                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x), cgraph->nodes[gm.conv_idx]);
                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), cgraph->nodes[gm.conv_idx]);
                 }

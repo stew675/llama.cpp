@@ -286,6 +286,7 @@ public:
     ggml_cgraph * graph_reserve(
     bool kq_mask_packed_reachable() const;
 
+    uint32_t verify_batch_width() const;
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
