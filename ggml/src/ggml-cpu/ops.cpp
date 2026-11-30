@@ -13245,6 +13245,7 @@ static void ggml_compute_forward_hc_mix_f32(
     GGML_ASSERT(w_norm->type   == GGML_TYPE_F32);
     GGML_ASSERT(w_down->type   == GGML_TYPE_Q8_0 || w_down->type == GGML_TYPE_BF16);
     // a Q8_0 down may come with a Q6_K up (the CUDA mixer takes it too; all backends must be able to run the op)
+    GGML_ASSERT(w_up->type     == w_down->type || (w_down->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q6_K));
     GGML_ASSERT(w_inject == nullptr || (w_down->type == GGML_TYPE_BF16
                                         ? w_inject->type == GGML_TYPE_BF16
                                         : (w_inject->type == GGML_TYPE_F32 || w_inject->type == GGML_TYPE_Q8_0)));
@@ -13337,6 +13338,7 @@ static void ggml_compute_forward_hc_mix_f32(
         }
 
         // gate = sigmoid(w_up^T lo)
+        if (w_up->type == GGML_TYPE_BF16) {
             const ggml_bf16_t * wu = (const ggml_bf16_t *) w_up->data;
             for (int64_t r = 0; r < hc_dim; ++r) {
                 const ggml_bf16_t * wu_r = wu + (int64_t) r*hc_lr;
@@ -13346,6 +13348,25 @@ static void ggml_compute_forward_hc_mix_f32(
                 }
                 gate[r] = 1.0f / (1.0f + expf(-sum));
             }
+        } else if (w_up->type == GGML_TYPE_Q6_K) {
+            // Q6_K up rows (Q8_0 down): dequantize each block to f32 and dot (the chain's arithmetic)
+            GGML_ASSERT(hc_lr % QK_K == 0);
+            const ggml_to_float_t to_float = ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float;
+            GGML_ASSERT(to_float != nullptr);
+            float wrow[QK_K];
+            for (int64_t r = 0; r < hc_dim; ++r) {
+                const char * wu_r = (const char *) w_up->data + (int64_t) r*w_up->nb[1];
+                float sum = 0.0f;
+                for (int64_t b = 0; b < hc_lr/QK_K; ++b) {
+                    to_float(wu_r + b*sizeof(block_q6_K), wrow, QK_K);
+                    const float * lb = lo + b*QK_K;
+                    for (int64_t k = 0; k < QK_K; ++k) {
+                        sum += wrow[k] * lb[k];
+                    }
+                }
+                gate[r] = 1.0f / (1.0f + expf(-sum));
+            }
+        } else {
             const block_q8_0 * wu = (const block_q8_0 *) w_up->data;
             for (int64_t r = 0; r < hc_dim; ++r) {
                 const block_q8_0 * wu_r = wu + r*(hc_lr/QK8_0);
@@ -13362,6 +13383,7 @@ static void ggml_compute_forward_hc_mix_f32(
                 }
                 gate[r] = 1.0f / (1.0f + expf(-sum));
             }
+        }
 
         // collapse the gated streams to the mean into the dst head
         for (int64_t j = 0; j < n_embd; ++j) {
@@ -13630,3 +13652,150 @@ void ggml_compute_forward_indexer_topk(
 //   get_rows(K, blk_cells) -> mean over r -> rms_norm(eps) * W -> IMROPE(blk_pos)
 // into rows [from_s, lim_s) of dst (a view of the per-layer F32 pool), leaving
 // rows outside [from_s, lim_s) untouched.
+static void ggml_compute_forward_indexer_fill_impl(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * K   = dst->src[0];
+    const ggml_tensor * BLK = dst->src[1];
+    const ggml_tensor * POS = dst->src[2];
+    const ggml_tensor * W   = dst->src[3];
+    const ggml_tensor * RNG = dst->src[4];
+
+    const int r          = ggml_get_op_params_i32(dst, 0);
+    const int n_dims     = ggml_get_op_params_i32(dst, 1);
+    const int mode       = ggml_get_op_params_i32(dst, 2);
+    const int n_ctx_orig = ggml_get_op_params_i32(dst, 3);
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    memcpy(&freq_base,   (const int32_t *) dst->op_params +  4, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) dst->op_params +  5, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) dst->op_params +  6, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) dst->op_params +  7, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) dst->op_params +  8, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) dst->op_params +  9, sizeof(float));
+    const int sections[4] = {
+        ggml_get_op_params_i32(dst, 10),
+        ggml_get_op_params_i32(dst, 11),
+        ggml_get_op_params_i32(dst, 12),
+        ggml_get_op_params_i32(dst, 13),
+    };
+    const float eps = ggml_get_op_params_f32(dst, 14);
+
+    const int64_t idx_dim  = K->ne[0];
+    const int64_t n_stream = K->ne[2];
+    const int64_t n_blocks = dst->ne[1];
+    const int64_t nrows    = n_blocks * n_stream;
+
+    GGML_ASSERT(r > 0 && n_dims <= idx_dim && (n_dims % 2) == 0);
+    GGML_ASSERT(BLK->type == GGML_TYPE_I32 && POS->type == GGML_TYPE_I32);
+    GGML_ASSERT(W->type == GGML_TYPE_F32 && RNG->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32);
+
+    const int32_t * rng_d = (const int32_t *) RNG->data;
+    const int32_t * pos_d = (const int32_t *) POS->data;
+    const float   * w_d   = (const float   *) W->data;
+
+    const auto to_float = ggml_get_type_traits(K->type)->to_float;
+    GGML_ASSERT(K->type == GGML_TYPE_F32 || to_float != nullptr);
+
+    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
+    float corr_dims[2];
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, /*truncate=*/true, corr_dims);
+
+    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    const int  sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+    const int  n_pairs   = n_dims / 2;
+    const float rinv     = 1.0f / (float) r;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    std::vector<float> tmp_row((size_t) idx_dim);
+    std::vector<float> vec((size_t) idx_dim);
+
+    for (int64_t r0 = ith; r0 < nrows; r0 += nth) {
+        const int64_t s = r0 / n_blocks;
+        const int64_t b = r0 - s * n_blocks;
+        const int32_t from = rng_d[s];
+        const int32_t lim  = rng_d[n_stream + s];
+        if (b < from || b >= lim) {
+            continue;
+        }
+
+        const char    * Ks      = (const char *) K->data + s * K->nb[2];
+        const int32_t * blk_row = (const int32_t *) ((const char *) BLK->data + s * BLK->nb[1]) + (int64_t) r * b;
+
+        // pass 1: gather & average r block members
+        std::fill(vec.begin(), vec.end(), 0.0f);
+        for (int i = 0; i < r; ++i) {
+            const char * src_row = Ks + (int64_t) blk_row[i] * K->nb[1];
+            if (K->type == GGML_TYPE_F32) {
+                memcpy(tmp_row.data(), src_row, (size_t) idx_dim * sizeof(float));
+            } else {
+                to_float(src_row, tmp_row.data(), idx_dim);
+            }
+            for (int64_t c = 0; c < idx_dim; ++c) {
+                vec[c] += tmp_row[c];
+            }
+        }
+        float sum_sq = 0.0f;
+        for (int64_t c = 0; c < idx_dim; ++c) {
+            vec[c] *= rinv;
+            sum_sq += vec[c] * vec[c];
+        }
+
+        // pass 2: RMS norm + weight multiply
+        const float scale = 1.0f / sqrtf(sum_sq / (float) idx_dim + eps);
+        for (int64_t c = 0; c < idx_dim; ++c) {
+            vec[c] = vec[c] * scale * w_d[c];
+        }
+
+        // pass 3: IMROPE / MROPE half-pair rotation on [0, n_dims)
+        const int32_t p0 = pos_d[r0];
+        const int32_t p1 = pos_d[r0 + nrows];
+        const int32_t p2 = pos_d[r0 + 2 * nrows];
+        const int32_t p3 = pos_d[r0 + 3 * nrows];
+        for (int j = 0; j < n_pairs; ++j) {
+            const int sector = j % sect_dims;
+            const int iw     = 2 * j;
+            int32_t p;
+            if (is_imrope) {
+                if (sector % 3 == 1 && sector < 3 * sections[1]) {
+                    p = p1;
+                } else if (sector % 3 == 2 && sector < 3 * sections[2]) {
+                    p = p2;
+                } else if (sector % 3 == 0 && sector < 3 * sections[0]) {
+                    p = p0;
+                } else {
+                    p = p3;
+                }
+            } else {
+                if (sector < sections[0]) {
+                    p = p0;
+                } else if (sector < sections[0] + sections[1]) {
+                    p = p1;
+                } else if (sector < sections[0] + sections[1] + sections[2]) {
+                    p = p2;
+                } else {
+                    p = p3;
+                }
+            }
+            const float theta_base = (float) p * powf(theta_scale, (float) j);
+            float cos_t, sin_t;
+            rope_yarn(theta_base, freq_scale, corr_dims, iw, ext_factor, attn_factor, &cos_t, &sin_t);
+            const float x0 = vec[j];
+            const float x1 = vec[j + n_pairs];
+            vec[j]           = x0 * cos_t - x1 * sin_t;
+            vec[j + n_pairs] = x0 * sin_t + x1 * cos_t;
+        }
+
+        char * prow = (char *) dst->data + s * dst->nb[2] + b * dst->nb[1];
+        for (int64_t c = 0; c < idx_dim; ++c) {
+            *(float *) (prow + c * dst->nb[0]) = vec[c];
+        }
+    }
+}
+
+void ggml_compute_forward_indexer_fill(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    ggml_compute_forward_indexer_fill_impl(params, dst);
+}

@@ -7483,9 +7483,11 @@ struct ggml_tensor * ggml_hc_mix(
     GGML_ASSERT(x->type        == GGML_TYPE_F32);
     GGML_ASSERT(w_norm->type   == GGML_TYPE_F32);
     // Q8_0 down/up (inject F32 or Q8_0), or BF16 down/up/inject (Flash-Next GSQ-RCO keeps the hc weights in BF16);
-    // a Q8_0 down may come with a Q6_K up (Unsloth UD-IQ4_XS; a numeric arm, DIAGNOSTIC.md section 59)
+    // a Q8_0 down may come with a Q6_K up (Unsloth UD-IQ4_XS); both Q8_0-up and Q6_K-up fused mixers are exact to
+    // the unfused chain (r566 A2 / r564 A1, DIAGNOSTIC.md section 59)
     const bool hc_bf16 = w_down->type == GGML_TYPE_BF16;
     GGML_ASSERT(w_down->type   == GGML_TYPE_Q8_0 || hc_bf16);
+    GGML_ASSERT(w_up->type     == w_down->type || (w_down->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q6_K));
     GGML_ASSERT(w_inject == NULL || (hc_bf16 ? w_inject->type == GGML_TYPE_BF16 :
                                      (w_inject->type == GGML_TYPE_F32 || w_inject->type == GGML_TYPE_Q8_0)));
     GGML_ASSERT(hc > 0);
