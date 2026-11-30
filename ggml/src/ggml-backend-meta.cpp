@@ -4,6 +4,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include "ggml-moe-weighted-reduction.h"
 
 #include <algorithm>
 #include <cassert>

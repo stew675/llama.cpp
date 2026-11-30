@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "mmb.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
@@ -875,6 +876,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                     return ne11 <= 128;
                 case GGML_TYPE_Q6_K:
                     // OPT-IN (GGML_CUDA_Q6K_MMQ=1, issue #374): on RDNA3_0 extend MMQ up to block 06's MMB dense floor
+                    // (mmb_min_t, 512) where upstream's 128 cap instead dequantises Q6_K and hands the GEMM to rocBLAS
                     // (297 ms against 161 ms of mul_mat_q<Q6_K> on a reporter's 7900 GRE, +6.2 % prefill).  At and
                     // above that floor MMB's dense tile already takes Q6_K (GGML_CUDA_GCDBG=1 at ub 512/1024 shows 0
                     // cublas GEMMs), so the switch reaches only the 129..511 band (or an MMB-off build).  On this
@@ -951,6 +953,7 @@ bool ggml_cuda_mmq_fusion_is_efficient(
 // the decode/prefill triple fusions (mmvq/mmq), and this shared-quantize pair, which is the fallback
 // for the shapes none of them takes.  Asking the *type-only* question here (the pair stood down for
 // any weight type MMB supports) made the pair stand down for shapes MMB does not claim at all
+// (T < mmb_min_t(), n_used > 64, a K that is not a whole super-block count, ...), which handed those
 // to the mmq triple instead of the pair; and it is also a correctness rule, not only a preference:
 // the graph optimizer may mark a shared activation BF16-only (so its F32 buffer is never written)
 // when *every* consumer is an MMB reader, and a fusion that preempts such a reader must read F32.
@@ -970,7 +973,11 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
     const bool mmb_pair_taken = both_muls &&
         (node->op == GGML_OP_MUL_MAT_ID
             ? (node->src[2] && node_next->src[2] &&
+               ggml_cuda_mmb_supported_mmid(node->src[0], node->src[1], node->src[2], node) &&
+               ggml_cuda_mmb_supported_mmid(node_next->src[0], node_next->src[1], node_next->src[2], node_next))
             : (node->op == GGML_OP_MUL_MAT &&
+               ggml_cuda_mmb_supported_mm(node->src[0], node->src[1], node) &&
+               ggml_cuda_mmb_supported_mm(node_next->src[0], node_next->src[1], node_next)));
     if (pair_off || mmb_pair_taken ||
             !(node->op == GGML_OP_MUL_MAT_ID ? !disable_pair_routed : (node->op == GGML_OP_MUL_MAT && !disable_pair_dense)) ||
             i + 1 >= cgraph->n_nodes) {
@@ -1040,10 +1047,16 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
     // an MMB reader, in which case folding this GLU into the mmq quantize would read a dead F32 row).
     const ggml_tensor * down = cgraph->nodes[i + 1];
     const bool mmb_glu_taken = down->op == GGML_OP_MUL_MAT_ID && down->src[0] && down->src[1] && down->src[2] &&
+        ggml_cuda_mmb_supported_mmid(down->src[0], down->src[1], down->src[2], down);
     if (mmb_glu_taken) {
         return 0;
     }
     ggml_tensor * next = cgraph->nodes[i + 1];
+    // the fused launch IS the down matmul's node, so a weight scale on the down has to be refused here: this fold
+    // applies none, and the graph node that would have (ggml_cuda_op_mul_mat_scale) is the one it elides (#405, T-47)
+    if (ggml_cuda_mm_scaled(next)) {
+        return 0;
+    }
     const bool has_ids = next->op == GGML_OP_MUL_MAT_ID;
     if (!(has_ids || next->op == GGML_OP_MUL_MAT)) {
         return 0;
@@ -1107,6 +1120,9 @@ int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, c
         return 0;
     }
     ggml_tensor * next = cgraph->nodes[i + 1];
+    if (ggml_cuda_mm_scaled(next)) {
+        return 0;   // ... and no weight scale is threaded into this fold either (#405, T-47)
+    }
     const ggml_tensor * a = node->src[0];
     const ggml_tensor * b = node->src[1];
     const auto rows_ok = [](const ggml_tensor * t) {

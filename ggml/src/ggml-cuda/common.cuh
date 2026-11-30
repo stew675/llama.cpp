@@ -1991,13 +1991,21 @@ struct ggml_backend_cuda_context {
         uint64_t            fb_capture = 0;       // the buffer does not exist and this is a graph capture
         uint64_t            fb_nomem   = 0;       // the 64 KiB buffer could not be allocated
     } fattn_kq;
+    // MoE down + weighted reduction fold (ggml_cuda_mwr_fold_mark): armed at the down MUL_MAT_ID for its mmvq launch, which
     // then also writes the reduction; the reduction fusion at (mwr_done_graph, mwr_done_idx) launches nothing.
     const ggml_tensor * mwr_fold_experts = nullptr;
     const ggml_tensor * mwr_fold_weights = nullptr;
     const ggml_tensor * mwr_fold_scale   = nullptr;
     ggml_tensor *       mwr_fold_dst     = nullptr;
+    // the down matmul's own weight scale (ggml_get_src_scale(dst, 0)): the graph applies it as a post-pass over the
+    // output the fold consumes in-register, so the fold applies it itself (issue #408).  per_expert indexes it through
+    // mwr_fold_ids; the per-channel x per-expert form is refused at ARM time.
+    const ggml_tensor * mwr_fold_wscale  = nullptr;
+    bool                mwr_fold_wscale_per_expert = false;
+    const ggml_tensor * mwr_fold_ids     = nullptr;
     int                 mwr_fold_idx     = -1;
     const ggml_cgraph * mwr_fold_graph   = nullptr;
+    // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
     // moe-weighted-reduction.cu) at ARM time and carried here so the mmvq launcher, in F2, never names a kernel-family
     // symbol (patch-restructure T4, LAYER-MAP.md §5.2).  Valid exactly when `mwr_fold_experts` is the launched node.
     bool                mwr_fold_contract = false;  // the reduction's arithmetic: contract the fold's MUL+ADD or not
@@ -3031,10 +3039,18 @@ struct ggml_cuda_mm_fusion_args_device {
     block_q8_1 * shared_glu_q8 = nullptr;
     uint32_t shared_glu_q8_stride = 0;
     // MoE down (1 token) + weighted reduction: the last expert lane of a row block writes
-    // red_dst[r] = sum_e (dst_e[r] * scale_e) * w_e in moe_weighted_reduction's order (red_dst = nullptr: off)
+    // red_dst[r] = sum_e ((dst_e[r] * wscale_e) * scale_e) * w_e (red_dst = nullptr: off).  `red_wscale` is the down
+    // matmul's own weight scale (ggml_get_src_scale(dst, 0)), which the graph applies as a post-pass kernel over the
+    // output this fold consumes in-register: the fold must apply it too, or the reduction silently runs without that
+    // operand (issue #408).  It is per-tensor (broadcast) or per-expert (indexed through red_ids, the RAW routing ids,
+    // not the expert-cache remap); a per-channel x per-expert scale is not foldable and is declined at ARM time.
     float * red_dst = nullptr;
     const float * red_w = nullptr;
     const float * red_scale = nullptr;
+    const float * red_wscale = nullptr;
+    const int32_t * red_ids = nullptr;
+    uint32_t red_ids_stride = 1;
+    bool red_wscale_per_expert = false;
     int * red_cnt = nullptr;
     // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
     bool red_contract = false;
