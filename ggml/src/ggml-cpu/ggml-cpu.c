@@ -2313,6 +2313,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
             } break;
+        case GGML_OP_LIGHTNING_INDEXER_TOPK:
+            {
+                ggml_compute_forward_lightning_indexer_topk(params, tensor);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
             {
                 ggml_compute_forward_dsv4_hc_comb(params, tensor);
@@ -2342,6 +2346,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_indexer_topk(params, tensor);
             } break;
         case GGML_OP_INDEXER_FILL:
+            {
+                ggml_compute_forward_indexer_fill(params, tensor);
+            } break;
+        case GGML_OP_INDEXER_SCORE:
         case GGML_OP_KV_POOL:
             {
                 // GPU-only fused indexer ops (no CPU forward): the CPU plan
@@ -2540,6 +2548,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_HC_MIX:
         case GGML_OP_HC_COMBINE:
         case GGML_OP_INDEXER_TOPK:
+        case GGML_OP_INDEXER_FILL:
             {
                 n_tasks = n_threads;
             } break;
@@ -2681,6 +2690,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
         case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_LIGHTNING_INDEXER_TOPK:
             {
                 n_tasks = n_threads;
             } break;
@@ -3299,6 +3309,7 @@ struct ggml_cplan ggml_graph_plan(
                         GGML_ABORT("fatal error");
                     }
                 case GGML_OP_LIGHTNING_INDEXER:
+                case GGML_OP_LIGHTNING_INDEXER_TOPK:
                     {
                         // temp buffer for dequantizing lightning indexer keys
                         const int64_t ne10 = node->src[1]->ne[0];
