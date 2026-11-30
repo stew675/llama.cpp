@@ -474,17 +474,95 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+// The runtime K/V type select, in upstream 94a1e4b72's typed-instance form (D104).  An mma instance
+// q8_0 or bf16 K/V cache reaches the instance whose arm reads it, and anything without a compiled
+// F32 is not a native type -- the launcher stages it -- so it selects f16.
+#define FATTN_MMA_CASE(TK, TV)                                                                          \
+
+#define FATTN_MMA_PAIRS_ROW(TK) \
+    FATTN_MMA_CASE(TK, F16)     \
+    FATTN_MMA_CASE(TK, Q4_0)    \
+    FATTN_MMA_CASE(TK, Q4_1)    \
+    FATTN_MMA_CASE(TK, Q5_0)    \
+    FATTN_MMA_CASE(TK, Q5_1)    \
+    FATTN_MMA_CASE(TK, Q8_0)    \
+    FATTN_MMA_CASE(TK, BF16)    \
+    FATTN_MMA_CASE(TK, IQ4_NL)  \
+    FATTN_MMA_CASE(TK, F8_E4M3) \
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
+#define is_K_type_F16     (type_K == GGML_TYPE_F16)
+#define is_K_type_Q4_0    (type_K == GGML_TYPE_Q4_0)
+#define is_K_type_Q4_1    (type_K == GGML_TYPE_Q4_1)
+#define is_K_type_Q5_0    (type_K == GGML_TYPE_Q5_0)
+#define is_K_type_Q5_1    (type_K == GGML_TYPE_Q5_1)
+#define is_K_type_Q8_0    (type_K == GGML_TYPE_Q8_0)
+#define is_K_type_BF16    (type_K == GGML_TYPE_BF16)
+#define is_K_type_IQ4_NL  (type_K == GGML_TYPE_IQ4_NL)
+#define is_K_type_F8_E4M3 (type_K == GGML_TYPE_F8_E4M3)
+#define is_V_type_F16     (type_V == GGML_TYPE_F16)
+#define is_V_type_Q4_0    (type_V == GGML_TYPE_Q4_0)
+#define is_V_type_Q4_1    (type_V == GGML_TYPE_Q4_1)
+#define is_V_type_Q5_0    (type_V == GGML_TYPE_Q5_0)
+#define is_V_type_Q5_1    (type_V == GGML_TYPE_Q5_1)
+#define is_V_type_Q8_0    (type_V == GGML_TYPE_Q8_0)
+#define is_V_type_BF16    (type_V == GGML_TYPE_BF16)
+#define is_V_type_IQ4_NL  (type_V == GGML_TYPE_IQ4_NL)
+#define is_V_type_F8_E4M3 (type_V == GGML_TYPE_F8_E4M3)
+
     // The diagonal pairs first: they are the ones a launcher-selected cache reaches.
+    FATTN_MMA_CASE(F16,   F16)
+    FATTN_MMA_CASE(Q4_0,  Q4_0)
+    FATTN_MMA_CASE(Q4_1,  Q4_1)
+    FATTN_MMA_CASE(Q5_0,  Q5_0)
+    FATTN_MMA_CASE(Q5_1,  Q5_1)
+    FATTN_MMA_CASE(Q8_0,  Q8_0)
+    FATTN_MMA_CASE(BF16,  BF16)
+    FATTN_MMA_CASE(IQ4_NL, IQ4_NL)
+    FATTN_MMA_CASE(F8_E4M3, F8_E4M3)
+
+    // takes the arm its own type compiled.
+    FATTN_MMA_PAIRS_ROW(F16)
+    FATTN_MMA_PAIRS_ROW(Q4_0)
+    FATTN_MMA_PAIRS_ROW(Q4_1)
+    FATTN_MMA_PAIRS_ROW(Q5_0)
+    FATTN_MMA_PAIRS_ROW(Q5_1)
+    FATTN_MMA_PAIRS_ROW(Q8_0)
+    FATTN_MMA_PAIRS_ROW(BF16)
+    FATTN_MMA_PAIRS_ROW(IQ4_NL)
+    FATTN_MMA_PAIRS_ROW(F8_E4M3)
+
+#undef is_K_type_F16
+#undef is_K_type_Q4_0
+#undef is_K_type_Q4_1
+#undef is_K_type_Q5_0
+#undef is_K_type_Q5_1
+#undef is_K_type_Q8_0
+#undef is_K_type_BF16
+#undef is_K_type_IQ4_NL
+#undef is_K_type_F8_E4M3
+#undef is_V_type_F16
+#undef is_V_type_Q4_0
+#undef is_V_type_Q4_1
+#undef is_V_type_Q5_0
+#undef is_V_type_Q5_1
+#undef is_V_type_Q8_0
+#undef is_V_type_BF16
+#undef is_V_type_IQ4_NL
+#undef is_V_type_F8_E4M3
+
         }
     }
 
     // Fallback: convert K and V to F16.
     ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
 }
+
+#undef FATTN_MMA_CASE
+#undef FATTN_MMA_PAIRS_ROW
 
 #define FATTN_VEC_CASE(D, type_K_case, type_V_case)                                                                                \
     if constexpr (GGML_CUDA_FA_##type_K_case##_##type_V_case) {                                                                    \
@@ -711,6 +789,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             }
             break;
         default:
+            return BEST_FATTN_KERNEL_NONE;
     }
 
     if (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type)) {
@@ -787,13 +866,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+    int gqa_ratio_eff = 1;
+        gqa_ratio_eff *= 2;
+    }
 
     // the tile kernel for DKQ=576 only has the ncols2 = 4 and 16 variants
     const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
 
     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+        if (can_use_vector_kernel && Q->ne[1] * gqa_ratio_eff <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }
+        if (Q->ne[1] * gqa_ratio_eff <= 16) {
             return tile_kernel; // On Volta tensor cores are only faster for sufficiently large matrices.
         }
         return BEST_FATTN_KERNEL_MMA_F16;
@@ -806,10 +890,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // AMD MFMA needs a certain minimum batch size to outscale the tile kernel for large head sizes.
     if (amd_mfma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+        if ((Q->ne[0] <= 64 && Q->ne[1] * gqa_ratio_eff > 8)) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
+        if ((Q->ne[0] <= 128 && Q->ne[1] * gqa_ratio_eff > 16)) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
+        if ((Q->ne[0] <= 256 && Q->ne[1] * gqa_ratio_eff > 64)) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
             return BEST_FATTN_KERNEL_MMA_F16;
@@ -841,6 +928,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     bool need_f16_V = false;
 
     switch (kernel) {
+            // reserved for both then.  ggml_cuda_fattn_type_pair_compiled is the same set the
+            need_f16_K = !tile_ok || K->type != tile_type;
+            need_f16_V = !tile_ok || V->type != tile_type;
+        } break;
             // is a write past the node's allocation: the sentinel clobber the 7581-case
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
@@ -875,3 +966,6 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
 }
+void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
+
+void ggml_cuda_fattn_kq_blocks_free(ggml_backend_cuda_context & ctx) {

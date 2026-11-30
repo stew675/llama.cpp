@@ -18,6 +18,7 @@
 
 // lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
+size_t host_experts_available_bytes();
 
 enum llama_fver {
     GGUF_FILE_VERSION_V1 = 1,
@@ -91,6 +92,8 @@ struct llama_model_loader {
         // decide whether this tensor is read lazily
         // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
+
+        void mlock_ranges(const llama_mmaps & mappings);
 
         bool any() const {
         }

@@ -162,6 +162,7 @@ extern "C" {
     // wip/flash-next-prefill: ONE transport buffer's bytes -- the largest host-weight split set the staged
     // pipeline carries (or the one-table floor for a model that reports no per-layer mapping).  The transport
     // region is `unit x the transport's DEPTH`, and the depth is NOT this layer's decision: it comes from the
+    // expert-cache residency rule (`ggml_backend_cuda_transport_bufs`, decided when the arena settles), so
     // `llama_context` publishes the unit and the backend derives the request.  No-op for a backend without a
     // slab / a transport region.
     GGML_API void                  ggml_backend_dev_slab_set_stage_unit(ggml_backend_dev_t dev, size_t bytes);
@@ -603,6 +604,7 @@ extern "C" {
         GGML_BACKEND_SPLIT_AXIS_PARTIAL  = 11, // each backend has a partial sum
         GGML_BACKEND_SPLIT_AXIS_NONE     = 98, // the entire data is on a single device, effectively running without parallelization
 
+        // check admits MIRRORED only, so a NONE + PER_DEVICE mix is a loud assert rather than a silent layout
         // for internal bookkeeping only:
         GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99,
     };

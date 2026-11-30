@@ -722,6 +722,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
 
                 const __align__(16) half2 zero[cpy_ne] = {{0.0f, 0.0f}};
+                GGML_UNUSED(zero);
 #pragma unroll
 
                     const half2 * src;
@@ -737,6 +738,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                         }
                     } else {
                         // read stays inside the KV cache (the unchecked read past k_VKQ_max faults at
+                        // a full 131k context).  The single global pointer also avoids the
+                        // kv=113), and the per-row branch plus zero array is what pushed the
                         // i_sup - 1 is deliberately allowed to be -1: a V chunk that lies wholly past
                         // this to max(i_sup - 1, 0): row 0 of that chunk is k_VKQ_max, one row past the
                         src = zero;
@@ -1440,6 +1443,9 @@ void launch_fattn(
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
+                (const float2 *) Q->data,
+                mask ? ((const half *) mask->data + k0) : nullptr,
+                (sinks && ci == 0) ? ((const float *) sinks->data) : nullptr,
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
         (const float2 *) Q->data,

@@ -70,6 +70,7 @@ def get_short_name(long_quant_name):
 for filename in glob("*.cu"):
     os.remove(filename)
 
+# 94a1e4b72's typed-instance grouping, with the delivery's type set (TYPES_KV, IQ4_NL included).
 
             f.write(SOURCE_FATTN_VEC.format(type_k=type_k, type_v=type_v))
 
@@ -88,6 +89,7 @@ for filename in glob("*.cu"):
                         if head_size_kq not in (192, 320, 576) and ncols2 in (16, 32):
                             continue
                         head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
+        # is dispatched for every K/V type, so every pair carries it.
         # q8_0-q8_0 pair: the variant exists for a q8_0 K/V cache, and the dispatch gates it on the pair.
 
 for type in TYPES_MMQ:

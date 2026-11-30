@@ -896,6 +896,10 @@ void llama_context::sched_reserve() {
     const int64_t t_end_us = ggml_time_us();
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
+
+void llama_context_drop_compute_buffers(struct llama_context * ctx) {
+    if (ctx == nullptr) {
+        return;
 }
 
 void llama_context::synchronize() {
@@ -1762,6 +1766,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
+        // `set_tensor_async` is the async-input ring, which orders the upload against the NEXT graph, never
 
         n_reused++;
     } else {
@@ -3592,6 +3597,7 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+    // upstream 679d8677b's shape (one host io, the ON_DEVICE switch inside the try, a throw instead of
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size, this);
 
     try {

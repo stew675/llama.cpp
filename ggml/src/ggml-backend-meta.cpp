@@ -4198,6 +4198,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         // consumer reading through its BF16 activation cache are always on the same device.
         {
             struct ggml_backend_graph_optimize_params mark_params = {
+                // asks anyway fails its own NULL check instead of silently reserving memory.  (The
                 /* .add_scratch       = */ nullptr,
                 /* .user_data         = */ nullptr,
                 /* .has_eval_callback = */ backend_ctx->opt_has_eval_callback,

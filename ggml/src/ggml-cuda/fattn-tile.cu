@@ -58,10 +58,15 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
     }
 }
 
+// The runtime K/V type select, in upstream 94a1e4b72's typed-instance form (D104).
+// the same host-side choice now selects a template argument.  That is why the launcher's need_f16_K /
+// the one function that says which type BOTH operands are converted to, so the instance it names is
+// always a DIAGONAL pair <type, type>.  (The instance set carries the whole 9x9 product -- the generator
 void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
+    if (tile_type != GGML_TYPE_F16) {
         }
     }
 

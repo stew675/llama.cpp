@@ -2607,6 +2607,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
         }
     }
     return ret;
+}
+
+size_t llama_model::max_host_weight_tensor_bytes() const {
 
 size_t llama_model::max_host_expert_slice_bytes() const {
 }
