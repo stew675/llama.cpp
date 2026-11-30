@@ -1,6 +1,8 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
+#include "topk-moe.cuh"
+
 #include <cstdlib>   // getenv / atoi: the GDN epilogue's kill switch (static inline below)
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
@@ -37,12 +39,51 @@ void ggml_cuda_op_ssm_gate_beta(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0_alpha, const ggml_tensor * src0_beta, const ggml_tensor * src1,
     const ggml_tensor * dt, const ggml_tensor * ssm_a,
+    ggml_tensor * dst_gate, ggml_tensor * dst_beta,
+    int64_t m_rows = 0,    // 0: src0_alpha's rows; else the rows of the merged weight the plain launch covers
     struct ggml_cuda_gate_beta_q8_rows * defer = nullptr);   // see ggml_cuda_gate_beta_q8_rows
 
 // The merged ssm_beta_alpha (qwen4exp) gate / beta chain in one launch; returns 7 when fused.
 // The BF16 arm of the merged gate / beta launch as rows another launch computes (gdn_conv_gate_beta_kernel): rows
 // [0, H) read x_alpha and write softplus(v + dt[r]) * a[r] to dst_alpha, rows [H, 2H) read x_beta and write sigmoid(v)
 // to dst_beta, each exactly as mul_mat_vec_f<nv_bfloat16, float, 1, 256, false, false, true> computes it.
+struct ggml_cuda_gate_beta_bf16_rows {
+    const void  * x_alpha    = nullptr;
+    const void  * x_beta     = nullptr;
+    const float * y          = nullptr;
+    float       * dst_alpha  = nullptr;
+    float       * dst_beta   = nullptr;
+    const float * dt         = nullptr;
+    const float * a          = nullptr;
+    int           H          = 0;
+    int           ncols2     = 0;
+    int64_t       stride_row = 0;   // elements (BF16) between weight rows
+};
+// The Q8_0 arm of the merged gate / beta launch as rows another launch computes (gdn_conv_front_q8gb_kernel): row r of
+// ssm_gate_beta_fused_q8_0<8, ncols> (ssm_gate_beta_q8_0_row), y the Q8_1 copy of the input, which is written (or found in
+// the quantize cache) when this is filled.
+struct ggml_cuda_gate_beta_q8_rows {
+    const void       * x_alpha      = nullptr;
+    const void       * x_beta       = nullptr;
+    const block_q8_1 * y            = nullptr;
+    const float      * dt           = nullptr;
+    const float      * a            = nullptr;
+    float            * dst_gate     = nullptr;
+    float            * dst_beta     = nullptr;
+    int                nrows        = 0;   // H
+    int                ncols_x      = 0;   // K
+    int                stride_col_y = 0;   // Q8_1 blocks per token
+    int                ncols        = 0;   // tokens
+};
+// defer != nullptr: one token, BF16 weights and a 256-thread mul_mat_vec_f block only; fills *defer and launches nothing
+// (returns the same node count), and returns 0 wherever the plain call would take another arm.
+// defer_q8 != nullptr: Q8_0 weights, 2..4 tokens, RDNA3_0 / RDNA4, the 8-warp block only; fills *defer_q8 the same way.
+int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                        ggml_cuda_gate_beta_bf16_rows * defer = nullptr,
+                                        ggml_cuda_gate_beta_q8_rows * defer_q8 = nullptr);
+// structure of that chain at i (graph_optimize keeps its input alive until the SIGMOID)
+bool ggml_cuda_gate_beta_merged_pattern(const ggml_cgraph * cgraph, int i);
+
 void ggml_cuda_op_ssm_conv_l2_gatebeta(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * conv_input, const ggml_tensor * conv_w,
@@ -74,6 +115,9 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool 
 bool ggml_cuda_glu_q8_1_mmid_ok(const ggml_tensor * mm);
 
 // the shexp-down co-launch request (mmvq.cu; armed by ggml_cuda_router_shexp_down_try_fuse)
+void ggml_cuda_router_shexp_arm(const ggml_tensor * down, const ggml_cuda_router_topk_launch * L);
+bool ggml_cuda_router_shexp_taken();
+
 int ggml_cuda_mul_mat_id_weighted_down_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 
 // GDN gate / beta epilogue kill switch (`GGML_CUDA_FUSE_GDN_EPI=0`).  It lives here, in F2, because F2 reads it too
