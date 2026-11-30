@@ -129,20 +129,25 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         # pair (upstream 94a1e4b72's form, carrying the delivery's whole type set).  D104's decision
         # (option 1, the maintainer's priority) is typed instances for both families, so the mma
         # family's runtime K/V dispatch is gone with its untyped names -- its files carry the
+        # combination like the others, and per-pair instances cost ~+50 % of the mma compile volume
+        file(GLOB TILE_SRCS "${DIR}/template-instances/fattn-tile-instance-${COMBINATION}*.cu")
         if (NOT TILE_SRCS)
             message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
         endif()
         list(APPEND SRCS ${TILE_SRCS})
+        file(GLOB MMA_SRCS "${DIR}/template-instances/fattn-mma-f16-instance-${COMBINATION}-ncols1_*.cu")
         if (NOT MMA_SRCS)
             message(FATAL_ERROR "FlashAttention: no mma instance TUs for ${COMBINATION}")
         endif()
         list(APPEND SRCS ${MMA_SRCS})
         # the delivery's RDNA4 band variants (the band's own 64-column block, and the q8_0
         # fetch-ahead kernels), each its own TU
+        file(GLOB BAND_SRCS "${DIR}/template-instances/fattn-mma-f16-band-${COMBINATION}-*.cu")
         list(APPEND SRCS ${BAND_SRCS})
     endforeach()
 
     # the padded GQA-6 fold: an INSTANTIATION of its own (T-35), not a copy of the tile kernel
+    file(GLOB GQA6_SRCS "${DIR}/template-instances/fattn-tile-gqa6-fold-*.cu")
     list(APPEND SRCS ${GQA6_SRCS})
 
     set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)

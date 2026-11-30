@@ -305,6 +305,7 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     // If the graph marked the gate producer BF16-only, the MMB dense kernel wrote the gate into its
     // pinned BF16 slot; read that copy instead of the (not-written) F32 tensor.  The lookup is null
+    // when no BF16 copy exists (MMB off, producer not taken, or threshold not met), so the F32 path
     // runs and the result is bit-identical to before.
     const ggml_tensor * w_root = weights->view_src ? weights->view_src : weights;
     const uint16_t * w16 = (gated && ggml_cuda_mmb_is_bf16_only(w_root)) ? ggml_cuda_mmb_cache_lookup(w_root) : nullptr;
@@ -334,11 +335,15 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     uint16_t * dst16 = nullptr;
     bool store_f32 = true;
     if (ggml_cuda_mmb_is_bf16_only(dst)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
         store_f32 = false;
     } else if (ggml_cuda_mmb_wants_bf16_copy(dst)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
+    }
     // no MMB copy: leave the mixed stream's BF16 copy for the cuBLAS BF16 GEMMs that read it (router, indexer, beta/alpha)
     if (dst16 == nullptr && store_f32 && ggml_cuda_bf16_producer_mode() != 0 && ggml_cuda_bf16_src1_cache_on() &&
             dst->view_src == nullptr && ggml_is_contiguous(dst) && n_tokens >= 64 &&
+            nbd0 == sizeof(float) && nbd1 == (size_t) n_embd*sizeof(float)) {
         dst16 = (uint16_t *) ctx.bf16_src1_cache_put(dst, ggml_nelements(dst));
     }
     ggml_cuda_kernel_launch(kernel, launch_params,

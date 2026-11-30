@@ -1,6 +1,7 @@
 // Deterministic sweep of the recurrent rollback snapshot machinery for the
 // speculative verify band.  For every (n_rs_seq, batch shape, rollback) it:
 //   ctx_roll: decode the full batch, partial-rollback r tokens through the
+//             snapshot path, then replay the removed tokens one at a time;
 //   ctx_ref : decode only the accepted prefix and then the same replay tokens.
 // A correct snapshot restore makes the replayed logits match bit-for-bit
 // (eps allows backend scheduling noise).
@@ -21,6 +22,7 @@
 #include <limits>
 #include <vector>
 
+static llama_context * make_ctx(
         const common_params & params, llama_model * model,
         uint32_t n_rs_seq, uint32_t n_rs_batch, uint32_t n_ubatch,
         uint32_t n_seq_max, uint32_t n_ctx) {
@@ -63,6 +65,7 @@ static std::vector<llama_token> make_tokens(
             toks0 = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
         }
         for (uint32_t i = 0; i < n_tokens; ++i) {
+            toks.push_back(toks0[i % toks0.size()] + (llama_token) ((i / toks0.size()) % 3));
         }
     }
     return toks;
@@ -78,6 +81,8 @@ static double run_case(
 
     std::vector<llama_token> toks = make_tokens(ctx_tok, vocab, n_tokens, (uint32_t) n_vocab);
 
+    llama_context * ctx_roll = make_ctx(params, model, n_rs_seq, n_rs_batch, n_ubatch, 1, 512);
+    llama_context * ctx_ref  = make_ctx(params, model, n_rs_seq, n_rs_batch, n_ubatch, 1, 512);
     if (ctx_roll == nullptr || ctx_ref == nullptr) {
         fprintf(stderr, "  [%s] failed to init contexts\n", __func__);
         if (ctx_roll) llama_free(ctx_roll);
@@ -198,6 +203,7 @@ static std::vector<float> run_moved_cell(
 
     // distinct token streams per sequence, drawn from the shared pool
     std::vector<llama_token> pool = make_tokens(ctx_tok, vocab, 64, (uint32_t) n_vocab);
+    auto tok = [&](uint32_t i, uint32_t s) { return pool[(i + 7u*s) % pool.size()]; };
 
     llama_context * ctx = make_ctx_seq(params, model, n_rs_seq, n_rs_seq + 1, 32);
     if (ctx == nullptr) {
@@ -284,6 +290,7 @@ int main(int argc, char ** argv) {
 
     // Phase A: verify-batch shape.  n_tokens = K = n_rs_seq + 1, rollback the
     // whole allowed range.  This is exactly the speculative verify + partial
+    // accept path for depth n_max = n_rs_seq.
     fprintf(stderr, "=== Phase A: verify-batch shape (n_tokens = n_rs_seq+1) ===\n");
     for (uint32_t n_rs_seq = 1; n_rs_seq <= 15; ++n_rs_seq) {
         const uint32_t n_rs_batch = n_rs_seq + 1;
@@ -341,12 +348,14 @@ int main(int argc, char ** argv) {
                 bool ok_a = false, ok_b = false;
                 std::vector<float> a = run_moved_cell(params, model, llama_init->context(), vocab, n_rs_seq, r, false, false, &ok_a);
                 std::vector<float> b = run_moved_cell(params, model, llama_init->context(), vocab, n_rs_seq, r, true,  false, &ok_b);
+                if (!ok_a || !ok_b || a.empty() || a.size() != b.size()) {
                     fprintf(stderr, "FAIL C: n_rs_seq=%u rollback=%u: arm did not run (ok_plain=%d ok_moved=%d)\n",
                             n_rs_seq, r, (int) ok_a, (int) ok_b);
                     ++fail_c;
                     continue;
                 }
                 double d = 0.0;
+                for (size_t t = 0; t < a.size(); ++t) {
                     d = std::max(d, std::fabs((double) a[t] - (double) b[t]));
                 }
                 if (d > eps) {

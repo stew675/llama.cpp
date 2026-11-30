@@ -1023,6 +1023,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     if constexpr (has_gate) {
         // fused gate+up: second weight stream, same activations. The gate
         // accumulation order per K-block is identical to the unfused gate
+        // run, so the GLU result is bit-identical to the separate path.
         for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
             load_tiles(x_gate, nullptr, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
             {
@@ -1095,6 +1096,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 // Two independent switches: has_gate is the delivery's RDNA fused gate/up arm (block 08), force_tiling is
 // upstream's "use the native tiled launch instead of Stream-K" case.  They compose (a gated launch never
+// takes Stream-K, so has_gate implies the tiling path).
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool has_gate = false, bool force_tiling = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
@@ -1547,6 +1549,7 @@ struct mmq_args {
     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
+    // Upstream #29948: gate != nullptr selects the interleaved fused gate/up/GLU path (MMA accumulator layouts).
     ggml_cuda_mm_fusion_args_device fusion = {};
     // The delivery's fused gate+up arm (RDNA): a second weight stream plus the GLU epilogue in registers.
     // When x_gate != nullptr the kernel computes both dots and writes glu(x_gate_dot, x_dot).
@@ -1568,6 +1571,7 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
 // sized to the total row count: for MoE every block used to enumerate ceil(ncols_max/J) mostly-empty
 // tiles per expert. The compact kernel runs only the real tiles, with the J width chosen per
 // rows-per-expert range (mmq_rdna3_5_id_get_J), measured on gfx1151 for the 2048x512 and 3072x1024
+// expert shapes. Numerics are bit-identical to the plain mul_mat_q path (same mul_mat_q_process_tile,
 // same per-tile accumulation order; only the tile enumeration differs). Gate: RDNA3_5 only, matching
 // the source-of-record B; enabled on RDNA4 after the 2026-09-06 gfx1201 validation (delivery flow,
 // wip/archive/qwen4exp/discovery/2026-09-06-gfx1201-rdna4-routed-moe-mmq.md): ub2048 tensor-split
@@ -1587,6 +1591,7 @@ static constexpr bool mmq_rdna3_5_id_n_experts_ok(const int64_t n_experts) {
 
 // Routed-compact arch set: RDNA3_5 (source-of-record B) + RDNA4 (2026-09-06 gfx1201 validation,
 // see the section comment above for numbers/coherence).  Arch-gated per-kernel; other archs keep
+// the plain path.
 static inline bool mmq_routed_compact_arch_ok(const int cc) {
     return GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
@@ -1600,6 +1605,9 @@ static constexpr int mmq_rdna3_5_id_get_J(const ggml_type type, const int64_t ro
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ2_XXS: // Qwen3.8-Flash-Next GSQ-RCO gate/up (IQ2_XXS, IQ2_S) and down (Q2_0) experts
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_Q2_0:
+            // the bands came from the gfx1151 source of record, which keeps the plain path for these:
+            // RDNA4 measured the routed-compact path faster there (bit-identical), RDNA3_5 was not re-measured
             if (!rdna4) {
                 return 0;
             }
@@ -1625,6 +1633,9 @@ static constexpr bool mmq_rdna3_5_id_use_compact(const ggml_type type, const int
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_Q2_0:
+            // see mmq_rdna3_5_id_get_J: RDNA4-only enablement, gfx1151 keeps its measured plain path
             if (!rdna4) {
                 return false;
             }
@@ -1658,6 +1669,7 @@ static_assert(mmq_rdna3_5_id_get_J(GGML_TYPE_Q4_0,  16) ==   0);
 static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_Q8_0, 48));
 static_assert(!mmq_rdna3_5_id_use_compact(GGML_TYPE_Q8_0, 32));
 static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_Q6_K, 32));
+static_assert(!mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ2_XS, 48, false)); // gfx1151 keeps the plain path (source of record)
 static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ4_XS, MMQ_IQ_ID_J_MID));
 static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ4_NL, MMQ_IQ_ID_J_MID));
 
@@ -1774,6 +1786,7 @@ static __global__ void mul_mat_q_routed_compact(
         const int offset_y = (col_low + jt * J) * (sizeof(block_q8_1_mmq) / sizeof(int));
         const int tile_x_max_i = nrows_x - it * I - 1;
         // Upstream #31047 renamed this parameter from `tile_y_max_j` (inclusive max index) to `tile_y_j_sup`
+        // (exclusive count) and changed the plain path to pass `col_high - col_low`; passing the old
         // max-index value here dropped the last column of every tile.  It went unnoticed only because the
         // compact dispatch was unreachable (see the nchannels_x gate in launch_mul_mat_q).
         const int tile_y_j_sup = col_diff - jt * J;
@@ -1833,6 +1846,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     // RDNA3.5/RDNA4 routed-compact MoE MMQ (port of halo-box/strix-llama.cpp): replaces the mostly-empty
     // (x-tile, expert) block grid with one descriptor per real (expert, J-tile) pair. Bit-identical to
+    // the plain path below (same process_tile). has_gate is excluded (the fused gate+up op keeps its
+    // own epilogue path); gfx1201 (RDNA4) validated 2026-09-06 (see the section comment above).
     // GGML_CUDA_DISABLE_MMQ_ROUTED=1 disables ONLY this compact dispatch (the per-expert J selection
     // in mul_mat_q_switch_J stays; both are part of the same port).
     static const bool routed_disabled = getenv("GGML_CUDA_DISABLE_MMQ_ROUTED") != nullptr;
@@ -1861,6 +1876,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              channel_ratio_fd, args.stride_channel_x, sample_ratio_fd, args.stride_sample_x, routed_src);
         return;
     }
+
+    // The fused arms: upstream's interleaved path (has_fusion) or the delivery's RDNA arm (has_gate).
     const char *    x_gate_arg    = has_gate ? args.x_gate    : (const char *) args.fusion.gate;
     const ggml_glu_op glu_op_arg  = has_gate ? args.glu_op    : args.fusion.glu_op;
     const float     glu_limit_arg = has_gate ? args.glu_limit : args.fusion.glu_limit;
@@ -1878,6 +1895,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              ntj_fd);
         return;
     }
+
+    GGML_ASSERT(!has_gate); // gate fusion is only implemented for the non-stream-k path
 
     // For the stream-k kernel it is possible to run it with tiling by setting the number of CUDA blocks equal to the number of tiles.
     // This is worthwhile if the efficiency of tiling is high and skipping the fixup kernel is more important.

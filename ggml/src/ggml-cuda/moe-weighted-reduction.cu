@@ -43,6 +43,7 @@ static __device__ __forceinline__ float mwr_acc(const float sum, const float x, 
 
 // float4 quad variant: only valid when every expert row starts 16B-aligned, i.e. when
 // n_embd % 4 == 0 (checked by the launcher). Real models have n_embd % 4 == 0, so the
+// aligned path below covers them unchanged; the scalar kernel is the fallback for
 // n_embd % 4 != 0, where a vectorized kernel could neither cover the trailing 1-3
 // columns nor assume per-row alignment.
 template <bool exact>

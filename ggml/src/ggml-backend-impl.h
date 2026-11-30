@@ -13,6 +13,8 @@ extern "C" {
     // The largest host-resident tensor a backend may upload ASYNCHRONOUSLY from the caller's live pointer: the
     // backend must snapshot such a copy through its own stable staging memory (the CUDA backend's pinned upload
     // ring) so the copy engine reads the snapshot, not memory the caller may rewrite as soon as the call returns.
+    // Above this size a backend copies in place, so a caller that does rewrite the source -- the scheduler with a
+    // CPU split's output, i.e. the token embeddings -- must not use the asynchronous path at all.  The CUDA
     // backend defines its ring limit from this value (ggml-cuda.cu, block 10), so the two cannot drift: a backend
     // that raises its ring limit raises the scheduler's gate with it.
     #define GGML_BACKEND_ASYNC_SNAPSHOT_MAX (1u << 20)
@@ -39,19 +41,24 @@ extern "C" {
         bool                  (*is_host)         (ggml_backend_buffer_type_t buft);
         // (optional) APPENDED, so the positional iface initializers elsewhere in the tree stay valid and
         // every backend that does not set it is zero-initialized: extra slack, in percent, added to each
+        // COMPUTE buffer allocation (defaults to 0 = no size change at all).  The graph allocator sizes
         // the compute buffer from a *measure* graph, but a runtime graph can have a different live-tensor
         // set and need a little more; growing it is a free-then-allocate-larger, so it needs a contiguous
         // block BIGGER than the one just released, which fails once free VRAM belongs to a low-priority
         // cache.  A backend that can be that tight opts in so the slack is taken while memory is plentiful.
+        size_t                (*get_compute_margin_pct)(ggml_backend_buffer_type_t buft);
         // (optional) APPENDED like the field above.  Allocate a buffer knowing how it will be used, so a
         // backend can pick a different allocator for the COMPUTE buffer than for model weights.  The
         // graph allocator is the only caller and it always knows the usage.  Defaults to alloc_buffer.
+        ggml_backend_buffer_t (*alloc_buffer_usage)(ggml_backend_buffer_type_t buft, size_t size, enum ggml_backend_buffer_usage usage);
+        // (optional) APPENDED.  Uniform chunk size, in bytes, for the COMPUTE buffer, 0 = unset.  When set
         // the graph allocator rounds each compute-buffer allocation up to whole chunks and adds ONE spare
         // chunk, so a later graph whose layout grows within that chunk does not trigger a
         // free-then-allocate-larger -- the re-alloc only fires when the layout crosses the next chunk
         // high-water mark.  That makes the dangerous free/alloc (and any arena yield it causes) rare
         // instead of per-ubatch, and the spare chunk doubles as the over-read guard at the buffer's end.
         // When 0, `get_compute_margin_pct` still applies.
+        size_t                (*get_compute_chunk_bytes)(ggml_backend_buffer_type_t buft);
     };
 
     struct ggml_backend_buffer_type {
@@ -100,9 +107,12 @@ extern "C" {
         // (optional) batched tensor copies: returns true if all copies were performed, false if unsupported and no copies were performed
         bool         (*cpy_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
         // (optional) the split plan of a window (see ggml_backend_buffer_get_tensor_split_plan in ggml-backend.h):
+        // the row-block copies this buffer issues for (tensor, offset, size), one piece per copy.  A buffer that
         // leaves it NULL is read as one whole-window copy, so this is append-only and every existing backend keeps
+        // its behaviour.  FIRST use: wip/state-stage-per-device, where the state path rewrites each piece's
         // destination into a region the issuing device owns (so the copy is tight) and splices afterwards.
         bool         (*get_tensor_split_plan)(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,
+                                              size_t offset, size_t size, struct ggml_backend_split_piece * pieces, size_t * n_pieces);
     };
 
     struct ggml_backend_buffer {
@@ -140,6 +150,7 @@ extern "C" {
     GGML_API size_t ggml_backend_buft_get_compute_margin_pct(ggml_backend_buffer_type_t buft);
     // Allocate a buffer for the given usage; falls back to alloc_buffer when the type does not care.
     GGML_API ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_usage(ggml_backend_buffer_type_t buft, size_t size, enum ggml_backend_buffer_usage usage);
+    // Optional uniform COMPUTE-buffer chunk size in bytes; 0 when the type does not opt in.
     GGML_API size_t ggml_backend_buft_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft);
 
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
@@ -148,6 +159,7 @@ extern "C" {
     // per-(tensor, device) container and stays valid while the tensor's split state does; callers outside the meta
     // backend must treat it as READ-ONLY (the meta backend itself writes through it).  It exists so a test can
     // address a device's slice directly and compare a split plan against the bytes that are really there
+    // (tests/test-backend-meta-plan.cpp); the state path reads slices through the plan, not through this.
     GGML_API struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct ggml_tensor * tensor, size_t index);
 
     //
@@ -198,6 +210,7 @@ extern "C" {
     #define GGML_BACKEND_MOE_MAX_SLICES 8
     struct ggml_backend_moe_slice {
         size_t src_off;   // byte offset inside one host expert blob
+        size_t len;       // byte length in the device expert slot (slices are concatenated in order)
     };
 
     struct ggml_backend_i {
@@ -235,17 +248,24 @@ extern "C" {
 
         // (optional) op-offload H2D staging (issue #50 WIP): overlap a whole-tensor host->device
         // weight upload with the previous split's compute.  `stage_buffer` returns a device buffer of
+        // at least `size` bytes for ring `slot` (NULL on allocation failure); `stage_upload` issues the
         // host->device copy into `dst` on the backend's auxiliary copy stream and records `ev` there;
         // `stage_wait` makes that copy stream wait for `ev` (recorded on the main stream); `stage_d2d`
         // copies the staged bytes to their destination on the main stream.  A backend that does not
+        // implement these leaves all four NULL and the scheduler keeps the in-order copy path.
+        void * (*stage_buffer)(ggml_backend_t backend, int slot, size_t size);
+        void   (*stage_upload)(ggml_backend_t backend, void * dst, const void * data, size_t size, ggml_backend_event_t ev);
         // (optional) like `stage_upload`, but for a split upload whose device slice is strided in the
         // source weight: the device owns `n_copies` blocks of `width` bytes, `stride_src` apart, starting
         // `offset` bytes into the contiguous host source `src`.  The implementation assembles the compacted
+        // slice into ring `slot` (a host gather for a small `n_copies`, else a whole-range H2D plus a device
         // 2-D compaction) and records `ev` on the copy stream.  Returns false if it cannot stage.
         // `src_pinned` is true when `src` is device-accessible pinned host memory (a GPU host buffer, not
         // the pageable model mmap), which lets a backend copy the strided slice directly with a 2-D H2D
         // instead of staging the whole contiguous range.
+        bool   (*stage_gather)(ggml_backend_t backend, int slot, const void * src, size_t offset, size_t width, size_t stride_src, size_t n_copies, ggml_backend_event_t ev, bool src_pinned);
         void   (*stage_wait)  (ggml_backend_t backend, ggml_backend_event_t ev);
+        void   (*stage_d2d)   (ggml_backend_t backend, void * dst, const void * src, size_t size);
         // (optional) measured H2D bandwidth in GB/s (one-off calibration, cached); 0 if unknown.  The
         // scheduler uses it to pick the staging gate (a narrow link needs a wider batch).
         float  (*stage_h2d_gbps)(ggml_backend_t backend);
@@ -257,6 +277,7 @@ extern "C" {
         // that pointer can never reach the op.  Such a backend stages the input itself instead: it is
         // called with the source `input` (a host weight) and the split input `input_cpy`, lands each
         // device's chunk in that device's own ring, and returns true; the scheduler then skips its own
+        // copy path for this input.  Only consulted when the staging gate is open (the backend must
         // implement `stage_h2d_gbps` so the gate is calibrated, and must advertise this hook so the
         // scheduler does not report staging as unsupported).
         bool   (*stage_input)(ggml_backend_t backend, struct ggml_tensor * input, struct ggml_tensor * input_cpy);
@@ -285,6 +306,9 @@ extern "C" {
         // `slices`/`n_slices` supersede that geometry for a FUSED table whose device slot is several
         // ranges of the host expert (see `ggml_backend_moe_slice`); `n_slices == 0` means "use
         // `slice_off`/`split_axis`".  The Meta backend builds the list per device.
+        bool (*moe_cache_update)(ggml_backend_t backend, const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, const int32_t * ids, int64_t n_used, int64_t n_tok, size_t ids_nb0, size_t ids_nb1, size_t slice_off, int split_axis, const struct ggml_backend_moe_slice * slices, int n_slices);
+
+        // wip/moe-expert-cache (session 7) identity fast path.  Return true iff this expert input is
         // cache-managed and the consumer can read the arena WITHOUT the host routing (an identity table:
         // slot == expert, raw ids).  The scheduler calls this BEFORE the ids readback; a true lets it
         // skip the readback, the full device synchronize it forces, the used-expert pruning and the
@@ -292,6 +316,7 @@ extern "C" {
         // took over.
         bool (*moe_cache_take_over)(ggml_backend_t backend, const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, int64_t n_tok);
 
+        // wip/moe-expert-cache (B2): device-side host-weight expert gather for an offloaded `MUL_MAT_ID`
         // prefill.  Copy only the routed experts from the host master (`weight`) into the device tensor
         // the op reads (`weight_cpy`), reading the routing (`ids`, device, strided) on the device.  Lets
         // the scheduler skip the per-op ids readback + full device synchronize it forces.  `slice_off`/
@@ -300,6 +325,7 @@ extern "C" {
         // MoE expert cache: the widest routed `MUL_MAT_ID` batch (in tokens) this backend's cache takes over
         // readback, the per-layer split grouping and rebalance) off it.  NULL = the historical 8.
         int64_t (*moe_cache_band)(ggml_backend_t backend);
+        bool (*moe_cache_gather)(ggml_backend_t backend, const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids, size_t slice_off, int split_axis);
         // Sync-free decode device remap (GGML_MOE_DEVREMAP): the backend turns the device routing `ids` into slot ids
         // itself, so the scheduler skips the ids readback and its synchronize.  The residency policy runs one call late
         // on the previous call's routing.  check_only: report, change nothing.  Like `moe_cache_update` the Meta backend
@@ -309,6 +335,10 @@ extern "C" {
         bool (*moe_cache_remap)(ggml_backend_t backend, const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids, bool check_only);
         // wip/host-pool-speed (#131): is this routed expert table served by the bounded pinned host POOL
         // (`--host-experts pool`) rather than by a pinned master?  A pool-backed table's whole-table
+        // STAGING is the slow path at every width (its source is the pageable model mapping plus the pool
+        // alias), while the device gather resolves it from the two pinned tiers on the device, so the
+        // scheduler sends a pool-backed table to the gather unconditionally.  A pinned master keeps the
+        // staging path (the gather costs it ~47 % prefill at two devices, `wip/host-pool-speed` §18.2).
         // Answers per (table, device); NULL = unknown/false.
         bool (*moe_cache_pool_backed)(ggml_backend_t backend, const struct ggml_tensor * weight);
 
@@ -342,6 +372,7 @@ extern "C" {
         // a tensor split registers each device's slice exactly as its update hook would.  The cache primes
         // the table and arms the arena as soon as the expected table set is complete.
         bool (*moe_cache_register)(ggml_backend_t backend, const struct ggml_tensor * weight,
+                                   const struct ggml_tensor * weight_cpy, size_t slice_off, int split_axis,
                                    const struct ggml_backend_moe_slice * slices, int n_slices);
 
         // the width now being copied (TODO #133)?  An identity (fully resident) table's arena holds every
@@ -368,6 +399,7 @@ extern "C" {
                                          const struct ggml_tensor * weight_cpy, const void * used,
                                          int64_t n_expert, int64_t n_tok);
 
+        // wip/flash-next-prefill: release a staging slot's memory back to where it came from (the slab's transient
         // wide band, the slab's reserved transport region, or the allocator).  The scheduler calls it at the
         // prefill -> decode transition -- a graph with no host-weight staging at all -- so the pipeline buffers hand
         // their VRAM back to the slab, and therefore to the ARENA, for decode-only operation.  APPENDED so the other
@@ -376,10 +408,14 @@ extern "C" {
 
         // (optional) wip/flash-next-prefill: how much of this backend's host-resident expert set the device could
         // actually KEEP (`covered` = slots the arena/cache can hold, `host` = one copy of the set), in bytes.  The
+        // transport selector needs one number: the bytes the device gather would have to pull over the link per
         // prefill ubatch, `(host - covered)`.  It is the same figure the MoE census prints as "resident <x> MiB
         // total" against the host set.  A backend that never caches reports covered = 0 (a pinned master: every
+        // byte is a host read, so the staging path wins).  NULL = unknown, and the selector keeps the gather.
         //
+        // `gather_read` (issue #368) is the CUMULATIVE host bytes the device gather has actually moved, so a caller
         // snapshots it and takes deltas for the per-ubatch read.  It is the MEASUREMENT the coverage model above can
+        // only guess at: coverage is the capacity the arena keeps, while what the gather moves is what the routing
         // misses, and on a shape whose routing is concentrated the two differ by an order of magnitude.
         // APPENDED (not grouped with the other `moe_cache_*` hooks, where it belongs by name) because this struct's
         // positional initializers are the ABI contract: a member inserted in the MIDDLE silently shifts every row
@@ -455,8 +491,12 @@ extern "C" {
         // context is created, with the bytes of host-resident expert weights on this device.  Lets a
         // backend make its auto-enable / floor decision before an auxiliary context is sized for a cache
         // that will never serve it (measured ~3.5x slower under MTP).
+        bool (*moe_cache_preflight)(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes);
+
         // (optional) MoE expert cache: hold `bytes` of the free VRAM for the post-prefill compute
         // WIP r42 (TODO #42).
+        void (*moe_cache_set_reserve)(ggml_backend_dev_t dev, size_t bytes);
+
         // (optional) MoE expert cache: aggregate the arena's cumulative hit/miss counters (WIP r42,
         // per-turn logging).  Returns false when the cache is disabled.
         bool (*moe_cache_stats)(ggml_backend_dev_t dev, int64_t * hits, int64_t * misses, int64_t * arena_bytes);
@@ -468,28 +508,40 @@ extern "C" {
         // fields above, so every backend that does not set it is zero-initialized.
         bool (*moe_cache_rearm)(ggml_backend_dev_t dev);
 
+        // (optional) OPEN 2 (TODO #42): the size of this device's movable-boundary slab WORK region
         // (0 when the device has no slab).  The reserve is sized for the WIDEST graph the parameters
         // allow and the work region holds it until a drop releases it; this lets the context tell whether
         // the live region is still wider than the narrow layout the workload actually settled on, so the
         // reserve can follow the workload instead of a worst case.  Appended like the fields above, so
         // every backend that does not set it is zero-initialized.
+        size_t (*slab_work_size)(ggml_backend_dev_t dev);
+
         // (optional) wip/fit-slab-accounting: the VRAM this device's allocator must keep free OUTSIDE the
         // movable-boundary slab (0 when there is nothing the slab cannot serve).  `--fit` reserves it as a
         // hard floor: a thin headroom corrupts, because hipBLASLt's Tensile code objects and workspace are
         // allocated from real free VRAM.  Appended like the fields above, so every backend that does not
         // set it is zero-initialized.
+        size_t (*slab_headroom_bytes)(ggml_backend_dev_t dev);
+
         // (optional) wip/slab-ring-region: arm/disarm the allocator's reserved transport region (the staging
         // pipeline's buffers).  Armed during prefill (the region is not the arena's), disarmed at the prefill ->
         // decode transition (returned to the arena, so a decode-only stretch gets the VRAM back).  Appended like
         // the fields above, so every backend that does not set it is zero-initialized.
         void (*slab_stage_set)(ggml_backend_dev_t dev, bool arm);
 
+        // (optional) wip/slab-ring-region: pin the always-resident narrow (decode/verify) work size, so
         // the allocator can place the transport region above it.  Appended like the fields above.
+        void (*slab_narrow_floor)(ggml_backend_dev_t dev, size_t bytes);
+
         // (optional) wip/first-prefill-latency: reserve the wide (prefill) work region before the MoE
         // Appended like the fields above, so backends that do not set it are zero-initialized.
+        void (*slab_reserve_wide)(ggml_backend_dev_t dev, size_t bytes);
+
         // (optional) wip/moe-verify-fusions (narrow-2): pin the MTP draft's COMPUTE region at the top of
         // the slab's reserved VA (idempotent), so it cannot alias the target's narrow verify buffer at
         // base 0.  Appended like the fields above, so backends that do not set it are zero-initialized.
+        void (*slab_narrow2_floor)(ggml_backend_dev_t dev, size_t bytes);
+
         // (optional) wip/moe-verify-fusions (narrow-2): route this context's COMPUTE allocations to the
         // pinned narrow-2 region (the MTP draft).  Appended like the fields above.
         void (*slab_compute_narrow2)(ggml_backend_dev_t dev, bool enable);
@@ -499,24 +551,35 @@ extern "C" {
         // does not forward-declare a ggml-cuda symbol (issue #130).  Appended like the fields above,
         // so every backend that does not set them is zero-initialized.
         void (*moe_cache_set_host_pool)(ggml_backend_dev_t dev, bool on);
+        void (*moe_cache_set_host_source)(ggml_backend_dev_t dev, const void * tensor_data, const char * path, size_t offs, int n_experts, size_t host_bytes, size_t total_bytes);
+
         // (optional) allocate this context's COMPUTE buffers outside the slab and without the chunk
         // quantization: for a buffer the slab never serves (the MTP draft's second scheduler).  Appended like
         // the fields above, so backends that do not set it are zero-initialized.
         void (*slab_compute_plain)(ggml_backend_dev_t dev, bool enable);
 
+        // (optional) wip/slab-ring-region (issue #164): the size of the reserved transport region (the staging
         // pipeline's buffers), or 0 when the slab has none carved.  `llama_context` uses it to skip the narrow ->
         // wide compute-buffer drop when there is no region to arm (the drop would only churn the layout).  Appended
         // like the fields above, so every backend that does not set it is zero-initialized.
+        size_t (*slab_stage_region)(ggml_backend_dev_t dev);
+
         // (optional) wip/slab-ring-region (issue #164): set the transport region's CAP (bytes), computed by
         // `llama_context` (1/4 of the smallest staging device's VRAM).  The caller must set it BEFORE the slab is
         // created.  Appended like the fields above.
+        void (*slab_set_stage_cap)(ggml_backend_dev_t dev, size_t bytes);
+        void (*slab_set_stage_unit)(ggml_backend_dev_t dev, size_t bytes);
+
         // (optional) issue #164: whether this device's movable-boundary slab is enabled.  `llama_context`
         // consults it before warning about a region that cannot serve a buffer.  Appended like the fields
         // above.
         bool (*slab_enabled)(ggml_backend_dev_t dev);
 
         // (optional) issue #164: the transport DEPTH (how many pipeline buffers the region is sized for), or 0
+        // when the backend has no staging transport.  `llama_context` needs it to size the region so one staged
         // host-weight set fits per buffer.  Appended like the fields above.
+        size_t (*slab_stage_slots)(ggml_backend_dev_t dev);
+
         // (optional) wip/host-expert-master-drop (TODO #55): the host buffer type a POOL-BACKED host
         // expert master should use (device-carrying but NOT pinned), or NULL when the backend keeps its
         // pinned host master.  With `--host-experts pool` the loader then backs host expert tensors with
@@ -545,10 +608,14 @@ extern "C" {
         // (optional) wip/host-expert-tier: the persisted per-expert heat prior, exposed so the model loader
         // can fill the pinned host-master tier in DESCENDING HOTNESS (the budget is usually smaller than the
         // host expert set, so which tensors get pinned decides whether the tier is worth its bytes).  `open`
+        // is called once, with the model path, before any placement decision; `score` returns the prior's
         // sum for one tensor, or -1 when the sidecar has no record of it.  APPENDED at the very end for the
         // positional-initializer reason above; zero-initialized for backends that do not set them, so a
         // backend that does not answer simply leaves the loader in its own tensor order.
+        void    (*moe_cache_set_host_pool_budget)(ggml_backend_dev_t dev, size_t bytes, bool explicit_abs);
         void    (*moe_heat_open)(ggml_backend_dev_t dev, const char * model_path);
+        int64_t (*moe_heat_score)(ggml_backend_dev_t dev, int layer, const char * name, int n_experts, size_t host_bytes);
+
         // means the model was loaded with O_DIRECT, so the pool must fill the same way; 0 means a mapped
         // bypassed the page cache contradicted it (measured on a 113 GB model at `-ncmoe 48 -lme 60`:
         // O_DIRECT chosen from a MemAvailable heuristic read 95.20 GiB off the drive at 2 785 MiB/s during
@@ -567,6 +634,9 @@ extern "C" {
         // the loader read from the GGUF into the GTT store.  APPENDED at the very end for the positional-initializer
         // reason above; zero-initialized for backends that do not set them, so a backend without a GTT store simply
         // never answers and the loader keeps today's placement.
+        ggml_backend_buffer_type_t (*gtt_store_open)(ggml_backend_dev_t dev, size_t extent_bytes, const char * source);
+        void (*gtt_store_report)(ggml_backend_dev_t dev, size_t filled_bytes, int n_tables, int64_t n_slots);
+
         // (optional) how many bytes the GTT store may LOCK in this process (`RLIMIT_MEMLOCK`), or SIZE_MAX for
         // unlimited.  Locking is what makes the tier a reservation: probe 16 (`wip/apu-expert-gtt`) measured
         // that a merely-registered region is reclaimable under memory pressure.  The model loader clamps the
@@ -575,6 +645,8 @@ extern "C" {
         // decides, never this backend.  SIZE_MAX also means "the store does not lock", which is what the
         // `MOE_EXPERT_GTT_MLOCK=0` kill switch must look like to the policy.  APPENDED at the very end for
         // the positional-initializer reason above; zero-initialized means "no answer" -> SIZE_MAX below.
+        size_t (*gtt_store_lockable)(ggml_backend_dev_t dev);
+
         // (optional) wip/apu-expert-gtt P3: make the GTT store this run's expert ARENA -- the slot storage the
         // expert cache's tables allocate from, with `extent_bytes` as the cache's budget.  Called instead of
         // `gtt_store_open` when the store cannot hold the whole expert set, because then the set is served by
@@ -585,12 +657,16 @@ extern "C" {
         // P3c: `pinned_layers` are the MTP/nextn HEAD's expert layers.  They are sized at their full slot count
         // and are NOT part of the `-lme` arithmetic (the head is read on every draft step, so the residency
         // policy must not trade it away, and its bytes must not eat the trunk's budget).
+        bool (*gtt_store_arena)(ggml_backend_dev_t dev, size_t extent_bytes,
                                 const int * pinned_layers, int n_pinned_layers);
 
         // (optional) wip/apu-expert-gtt P3c follow-up: SIZE_MAX when no GTT store is open on this device (the
         // caller sizes its own), otherwise the largest run the LIVE store can still hand out.  A second model in
+        // one process (a separate MTP drafter's head, or a reload) must place within that and must never size,
         // end for the positional-initializer reason above; zero-initialized = "no store", which is what a
         // backend without one must answer.
+        size_t (*gtt_store_free_bytes)(ggml_backend_dev_t dev);
+
         // (optional) TODO #319: the smallest store this device's ARENA can serve, in bytes (0 = no arena on
         // this device).  `gtt_store_arena` declines anything below it, so a store that small can never stream
         // an expert table -- and streaming is what makes a model that does not fit in RAM runnable.  The model
@@ -598,6 +674,7 @@ extern "C" {
         // floor are ONE number; without it a clamp in [one slot per table, floor) passed the loader's test,
         // declined in the cache, and was refused as if the device had no arena at all.  APPENDED at the very
         // end for the positional-initializer reason above; zero-initialized = no arena tier.
+        size_t (*gtt_store_arena_min)(ggml_backend_dev_t dev);
     };
 
     struct ggml_backend_device {

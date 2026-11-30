@@ -3,10 +3,16 @@
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
+#include "llama-lazy-reader.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
+#include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
+#include <memory>
+#include <mutex>
 
 class llama_memory_hybrid_idx_context;
 
@@ -482,6 +488,9 @@ struct llama_model_nanbeige : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+
+    // the loop slots after the physical layers reuse the physical layer's weights (issue #420)
+    int layer_weights(int il) const override { return n_layer_phys > 0 ? il % n_layer_phys : il; }
 
     int  n_loops = 1;
     int  n_layer_phys = 0;
@@ -1904,6 +1913,9 @@ struct llama_model_metis16 : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
+    // the virtual layers of the later passes reuse the physical layer's weights (issue #420)
+    int layer_weights(int il) const override { return n_layer_phys > 0 ? il % (int) n_layer_phys : il; }
+
     uint32_t n_pass       = 1;
     uint32_t n_stream     = 1;
     uint32_t n_mem        = 0;
@@ -2720,6 +2732,8 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
 
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;
+    // every pass after the first reuses the core layers' weights (issue #420)
+    int layer_weights(int il) const override { return layer_phys(il); }
 
     int      n_phys     = 0;
     uint32_t core_start = 0;
@@ -3096,6 +3110,48 @@ struct llama_model_clef : public llama_model_qwen35 {
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
+    // the pages of the host PLE table already given to madvise(MADV_WILLNEED), one bit per page (llm_graph_input_ple;
+    // filled in by the Linux arm of the gather only -- see the reclaim-counter note there)
+    mutable std::once_flag                           ple_advised_once;
+    mutable std::unique_ptr<std::atomic<uint64_t>[]> ple_advised;
+    mutable size_t                                   ple_advised_words = 0;
+    // the kernel's reclaim counter when the marks were last checked (ple_reclaim_count() in qwen4exp.cpp)
+    mutable std::atomic<uint64_t>                    ple_reclaim_seen{UINT64_MAX};
+    mutable std::atomic<uint64_t> ple_advise_resets{0};
+    // census (LLAMA_PLE_CENSUS=1 prints it when the model is freed): WILLNEED calls made and calls skipped because the
+    // page had been given already.  A call covers one page-aligned row group, so "skipped" counts groups, not rows.
+    mutable std::atomic<uint64_t> ple_advise_calls{0};
+    mutable std::atomic<uint64_t> ple_advise_skipped{0};
+
+    // env: LLAMA_LAZY_READER_STATS
+    ~llama_model_qwen4exp() override {
+        static const bool ple_census = []() {
+            const char * env = getenv("LLAMA_PLE_CENSUS");
+            return env ? atoi(env) : 0;
+        }();
+        if (ple_census) {
+            fprintf(stderr, "%s: PLE advise census: %llu madvise calls, %llu calls skipped (page given already), %llu resets after reclaim\n", __func__,
+                    (unsigned long long) ple_advise_calls.load(), (unsigned long long) ple_advise_skipped.load(),
+                    (unsigned long long) ple_advise_resets.load());
+        }
+        if (lazy_reader) {
+            static const bool stats = []() {
+                const char * env = getenv("LLAMA_LAZY_READER_STATS");
+                return env ? atoi(env) : 0;
+            }();
+            if (stats) {
+                fprintf(stderr, "%s: ngram cache: %llu hits, %llu misses, %llu bytes read, budget %zu bytes\n",
+                        __func__,
+                        (unsigned long long) lazy_reader->hits(),
+                        (unsigned long long) lazy_reader->misses(),
+                        (unsigned long long) lazy_reader->bytes_read(),
+                        lazy_reader->budget());
+            }
+        }
+    }
+
+    class llm_graph_input_qsa;
+    class llm_graph_input_qsa_k;
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -3104,15 +3160,21 @@ struct llama_model_qwen4exp : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     protected:
+        // tag-dispatched ctor for graph_mtp: binds the members without building the trunk
+        // (#31733: `model` is a member of llm_graph_context now, so no ctor argument and no local copy)
+        struct no_build_t {};
+        graph(const llm_graph_params & params, no_build_t) :
             llm_build_delta_net_base(params) {}
 
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
+        ggml_tensor * build_hc_mix(
                     ggml_tensor * x,
                     ggml_tensor * w_norm,
                     ggml_tensor * w_down,
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
                     ggml_tensor * w_down_inject, // [w_down | w_inject] in one weight, can be null
+                    ggml_tensor ** inject,
                             int   il);
 
         ggml_tensor * build_hc_combine(
@@ -3126,19 +3188,39 @@ struct llama_model_qwen4exp : public llama_model_base {
   const llama_memory_hybrid_idx_context * mctx_hyb,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                            int * sections,
                             int   il);
 
+        // dense self-attention restricted to the cells that top_k names
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
+                    ggml_tensor * top_k,
                           float   kq_scale,
                             int   il);
 
+        // the QSA cache layout inputs do not depend on the layer, only on its compress ratio,
+        // so the layers sharing a ratio share one input set
+        std::map<uint32_t, llm_graph_input_qsa *> qsa_inps;
+
+        // store-only input for the dense shortcut (below the selection width the indexer keys
+        // are still cached so scoring can start seamlessly when the context passes the budget)
+        llm_graph_input_qsa_k * qsa_k_inp = nullptr;
+
+        // QSA: token indices this layer's queries may attend to, or nullptr for dense
+        void build_qsa_store_k(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+                    ggml_tensor * cur,
+                            int   il);
+
+        ggml_tensor * build_qsa_top_k(
   const llama_memory_hybrid_idx_context * mctx_hyb,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                    ggml_tensor * kq_mask,
+                            int * sections,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
@@ -3146,8 +3228,13 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                             int   il);
 
+        // cur_full != nullptr (sequence parallelism): `cur` is this device's token slice of the FFN input and
+        // cur_full all tokens (the routed MoE input); the result is token-split
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
+                            int   il,
+                    ggml_tensor * cur_full = nullptr,
+                           bool   reduce_scatter = false);
 
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,
@@ -3182,11 +3269,17 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
     };
 
+    // LLM_GRAPH_TYPE_DECODER_MTP draft head: one trunk-shaped full-attention + MoE
+    // block (wrapped in hyper-connections) past the trunk, plus its own head mixer
     struct graph_mtp : public graph {
         graph_mtp(const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    // non-null in managed mode: the PLE n-gram table is cached on demand in a
+    // fixed-size host buffer instead of being mmap'd
+    std::shared_ptr<llama_lazy_reader> lazy_reader;
 };
 
 struct llama_model_qwen35moe : public llama_model_base {

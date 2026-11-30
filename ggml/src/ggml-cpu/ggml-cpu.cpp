@@ -177,6 +177,7 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
 // rates speculative decoding reaches: every parallel region re-arms the runtime's active
 // wait (KMP_BLOCKTIME), so the idle workers spin instead of sleeping and a spec-decode
 // workload (n_max + 1 back-to-back graphs per token) pins every core for the whole run.
+// Run such graphs inline on the calling thread instead; a real (prefill-sized) gather or
 // any larger graph keeps the configured thread count.  Disable the heuristic with
 // GGML_CPU_DISABLE_TINY_GRAPH_SINGLE_THREAD=1 for A/B and bisection.
 //
@@ -297,11 +298,16 @@ static int ggml_backend_cpu_graph_n_threads(const struct ggml_cgraph * cgraph, i
     }
 
     // bounds chosen so an ordinary model graph (CPU-only inference, or a large prefill
+    // gather on a CPU split) never qualifies; the split graphs this targets are 1-7 nodes
     // of a few hundred KiB each
     constexpr int    max_nodes = 32;
+    constexpr size_t max_bytes = 16ull*1024*1024;
+
     if (cgraph->n_nodes > max_nodes) {
         return n_threads;
     }
+
+    size_t total_bytes = 0;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const struct ggml_tensor * node = cgraph->nodes[i];
         if (!ggml_is_view(node)) {
@@ -318,6 +324,7 @@ static int ggml_backend_cpu_graph_n_threads(const struct ggml_cgraph * cgraph, i
             }
             // GET_ROWS only reads the gathered rows of its table (src0), which can be
             // orders of magnitude larger than the bytes it actually touches, so counting it
+            // would defeat the heuristic for exactly the gather case it exists for.  (An
             // *offloaded* MUL_MAT_ID never reaches this loop - case 2 above returns first.)
             if (node->op == GGML_OP_GET_ROWS && j == 0) {
                 continue;
@@ -685,6 +692,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             // the CPU reference implements the mask form only; the derived-visibility form
             // (cell_vis/q_vis, src[5]/src[6]) is CUDA-only and aborts here.  Refuse it so the
             // graph builder's supports_op probe (qsa_derived_vis_supported) and the scheduler
+            // keep it on a CUDA device, or the model takes the dense masked path instead.
             return op->src[5] == nullptr;
         default:
             return true;

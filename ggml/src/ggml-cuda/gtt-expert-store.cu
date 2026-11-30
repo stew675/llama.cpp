@@ -4,10 +4,12 @@
 // This file owns exactly three things:
 //   1. the region's lifetime -- `mmap` + `MADV_HUGEPAGE` + ONE `cudaHostRegister(Mapped[|ReadOnly])`, and at
 //      teardown `cudaHostUnregister` THEN `munmap` (probe 09: the registration is a hold that outlives the
+//      unregister while the VMA lives, so both are required to actually release the pages);
 //   2. the bump allocator the buffer type carves from;
 //   3. the census.
 //
 // It deliberately contains no policy: `-lme` -> bytes, the heat ranking and which tensors are resident are
+// the model loader's (`plan_host_expert_placement`), so the discrete path and this one share one decision.
 
 #include "gtt-expert-store.cuh"
 
@@ -28,6 +30,8 @@
 #endif
 
 struct gtt_block_t {
+    size_t off;
+    size_t len;
 };
 
 // One GTT store per device.  A `-sm tensor` split over several APUs would open one per device; gfx1151 is one
@@ -35,14 +39,22 @@ struct gtt_block_t {
 struct gtt_store_t {
     int      device    = -1;
     bool     opened    = false;   // a budget was accepted (the region may not exist yet: `no_alloc`/`--fit`)
+    size_t   extent    = 0;       // the planned extent (the budget), page rounded down
     void *   base      = nullptr; // the region: host VA == device VA (asserted)
+    size_t   created   = 0;       // the extent actually mapped and registered
     bool     ro        = false;   // registered ReadOnly
+    size_t   used      = 0;       // bytes currently reserved (sum of live allocations)
     // The free list: sorted, coalesced byte ranges of the region nobody holds.  Created as one range when the
+    // region is made; a reserve splits it, a release merges back.  The expert cache makes ~n_tables allocations
     // of 100-450 MiB each, so a first-fit linear scan over a handful of ranges is the whole data structure.
     std::vector<gtt_block_t> free_ranges;
+    size_t   carve_min = 0;
+    size_t   carve_max = 0;
     double   create_ms = 0.0;     // mmap + MADV_HUGEPAGE + the ONE registration + the mlock
     bool     want_lock = false;   // MOE_EXPERT_GTT_MLOCK
+    size_t   locked    = 0;       // bytes mlock() actually took (0 = reclaimable tier)
     int      n_carves  = 0;
+    size_t   fill      = 0;       // bytes the loader read from the GGUF into the GTT store
     int      n_tables  = 0;
     int64_t  n_slots   = 0;
     char     source[192] = {0};   // the budget's source, verbatim from the plan
@@ -95,6 +107,7 @@ size_t ggml_cuda_gtt_store_lockable() {
     if (rl.rlim_cur == RLIM_INFINITY) {
         return SIZE_MAX;
     }
+    return (size_t) rl.rlim_cur;
 #endif
 }
 
@@ -112,8 +125,11 @@ static size_t gtt_meminfo_kib(const char * key) {
         return 0;
     }
     char line[256];
+    const size_t klen = strlen(key);
+    size_t out = 0;
     while (fgets(line, sizeof(line), f) != nullptr) {
         if (strncmp(line, key, klen) == 0 && line[klen] == ':') {
+            out = (size_t) strtoull(line + klen + 1, nullptr, 10);
             break;
         }
     }
@@ -155,7 +171,9 @@ static void gtt_smaps_of(const void * base, size_t * huge_kib, size_t * rss_kib)
             continue;
         }
         if (strncmp(line, "AnonHugePages:", 14) == 0) {
+            *huge_kib = (size_t) strtoull(line + 14, nullptr, 10);
         } else if (strncmp(line, "Rss:", 4) == 0) {
+            *rss_kib = (size_t) strtoull(line + 4, nullptr, 10);
         }
     }
     fclose(f);
@@ -217,6 +235,8 @@ static bool gtt_store_create_locked(gtt_store_t & s, char * err, size_t errn) {
     struct timespec t0 = {0, 0}, t1 = {0, 0};
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    size_t extent = s.extent & ~(page - 1);
     if (extent < page) {
         snprintf(err, errn, "the %.2f MiB budget rounds to nothing at this page size", (double) s.extent / 1048576.0);
         return false;
@@ -307,6 +327,7 @@ static bool gtt_store_create_locked(gtt_store_t & s, char * err, size_t errn) {
     static std::once_flag once_exit;
     std::call_once(once_exit, [] {
         // The registration is a HOLD (probe 09) and the hold outlives `cudaHostUnregister` while the VMA
+        // lives, so release both explicitly rather than relying on process teardown order.
         atexit(ggml_cuda_gtt_store_free);
     });
     return true;
@@ -333,6 +354,7 @@ bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * sour
         // already capped its budget by `ggml_cuda_gtt_store_free_bytes()`, so this is a share, not a grow: the
         // region, its extent, its registration and its source string all stay the first model's.
         if (extent_bytes < s.extent) {
+            size_t best = 0;
             for (const auto & r : s.free_ranges) {
                 best = r.len > best ? r.len : best;
             }
@@ -383,12 +405,19 @@ bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * sour
 // First fit over the free list.  `align` is a page: a GGUF expert slab is 0.45-0.92 MiB, so the padding costs
 // well under 1 %.  Caller holds the lock.
 static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t align) {
+    if (size == 0 || s.base == nullptr) {
         return nullptr;
     }
+    for (size_t i = 0; i < s.free_ranges.size(); i++) {
         const gtt_block_t r = s.free_ranges[i];
+        const size_t off = (r.off + align - 1) & ~(align - 1);
+        const size_t pad = off - r.off;
+        if (r.len < pad || size > r.len - pad) {
             continue;
         }
+        // Take [off, off + size): the head (if any) stays free, the tail (if any) stays free.
         gtt_block_t head{r.off, pad};
+        gtt_block_t tail{off + size, r.len - pad - size};
         s.free_ranges.erase(s.free_ranges.begin() + (long) i);
         if (tail.len > 0) {
             s.free_ranges.insert(s.free_ranges.begin() + (long) i, tail);
@@ -396,6 +425,9 @@ static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t alig
         if (head.len > 0) {
             s.free_ranges.insert(s.free_ranges.begin() + (long) i, head);
         }
+        s.used += size;
+        s.carve_min = s.carve_min == 0 ? size : (size < s.carve_min ? size : s.carve_min);
+        s.carve_max = size > s.carve_max ? size : s.carve_max;
         s.n_carves += 1;
         return (char *) s.base + off;
     }
@@ -403,6 +435,7 @@ static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t alig
 }
 
 void * ggml_cuda_gtt_store_reserve(int device, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || size == 0) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(g_store_mutex);
@@ -410,17 +443,21 @@ void * ggml_cuda_gtt_store_reserve(int device, size_t size) {
     if (!s.opened || s.base == nullptr) {
         return nullptr;
     }
+    void * p = gtt_store_reserve_locked(s, size, 4096);
     if (p == nullptr && s.base != nullptr) {
+        size_t best = 0;   // NOT `ggml_cuda_gtt_store_largest_free()`: that takes this same lock
         for (const auto & r : s.free_ranges) {
             best = r.len > best ? r.len : best;
         }
         GGML_LOG_ERROR("%s: device %d: a %.2f MiB reserve does not fit the %.2f MiB GTT store (%.2f MiB held, "
+                       "largest free run %.2f MiB)\n", __func__, device, (double) size / 1048576.0,
                        (double) s.created / 1048576.0, (double) s.used / 1048576.0, (double) best / 1048576.0);
     }
     return p;
 }
 
 void ggml_cuda_gtt_store_release(int device, void * p, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || p == nullptr || size == 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_store_mutex);
@@ -428,18 +465,29 @@ void ggml_cuda_gtt_store_release(int device, void * p, size_t size) {
     if (!s.opened || s.base == nullptr) {
         return;
     }
+    const size_t off = (size_t) ((char *) p - (char *) s.base);
+    if (off >= s.created || size > s.created - off) {
         GGML_LOG_ERROR("%s: device %d: release of %p + %.2f MiB is outside the GTT store\n", __func__, device,
+                       p, (double) size / 1048576.0);
         return;
     }
     // Insert in offset order and coalesce with both neighbours (the list is sorted and disjoint by invariant).
+    size_t i = 0;
+    while (i < s.free_ranges.size() && s.free_ranges[i].off < off) {
         i++;
     }
+    // a double release would corrupt the list: refuse an overlap instead of coalescing garbage.
+    const bool overlaps = (i < s.free_ranges.size() && off + size > s.free_ranges[i].off) ||
                           (i > 0 && s.free_ranges[i - 1].off + s.free_ranges[i - 1].len > off);
     if (overlaps) {
         GGML_LOG_ERROR("%s: device %d: release of %p + %.2f MiB overlaps a free range (double release?)\n",
+                       __func__, device, p, (double) size / 1048576.0);
         return;
     }
+    s.free_ranges.insert(s.free_ranges.begin() + (long) i, gtt_block_t{off, size});
+    s.used = s.used >= size ? s.used - size : 0;
     i = 0;
+    while (i + 1 < s.free_ranges.size()) {
         if (s.free_ranges[i].off + s.free_ranges[i].len == s.free_ranges[i + 1].off) {
             s.free_ranges[i].len += s.free_ranges[i + 1].len;
             s.free_ranges.erase(s.free_ranges.begin() + (long) (i + 1));
@@ -450,6 +498,7 @@ void ggml_cuda_gtt_store_release(int device, void * p, size_t size) {
 }
 
 // device (the caller sizes its own), otherwise the largest free run.  A second model in one process (a separate
+// MTP drafter's head, or llama-bench reloading the same model) must not size or grow the region: its extent is
 // the FIRST model's budget, and the arena tier reserves its slots out of the same free list.
 size_t ggml_cuda_gtt_store_free_bytes(int device) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
@@ -460,6 +509,7 @@ size_t ggml_cuda_gtt_store_free_bytes(int device) {
     if (!s.opened || s.base == nullptr) {
         return SIZE_MAX;
     }
+    size_t best = 0;
     for (const auto & r : s.free_ranges) {
         best = r.len > best ? r.len : best;
     }
@@ -472,6 +522,7 @@ size_t ggml_cuda_gtt_store_largest_free(int device) {
     }
     std::lock_guard<std::mutex> lock(g_store_mutex);
     const gtt_store_t & s = g_stores[device];
+    size_t best = 0;
     for (const auto & r : s.free_ranges) {
         best = r.len > best ? r.len : best;
     }
@@ -479,6 +530,7 @@ size_t ggml_cuda_gtt_store_largest_free(int device) {
 }
 
 void * ggml_cuda_gtt_store_carve(int device, size_t size) {
+    return ggml_cuda_gtt_store_reserve(device, size);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -493,9 +545,12 @@ void ggml_cuda_gtt_store_report(int device, size_t filled_bytes, int n_tables, i
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return;
     }
+    size_t extent = 0, created = 0, used = 0, carve_min = 0, carve_max = 0;
     int    n_carves = 0;
     double create_ms = 0.0;
     bool   locked_any = false;
+    size_t locked = 0;
+    size_t lockable = ggml_cuda_gtt_store_lockable();
     bool ro = false;
     char source[192] = {0};
     void * base = nullptr;
@@ -523,11 +578,15 @@ void ggml_cuda_gtt_store_report(int device, size_t filled_bytes, int n_tables, i
     }
 
     const double mib = 1024.0 * 1024.0;
+    size_t huge_kib = 0;
+    size_t rss_kib  = 0;
     gtt_smaps_of(base, &huge_kib, &rss_kib);
 
     // The budget assertion (P1.2): the GTT store is registered, non-swappable host memory, so it must stay under
     // the machine's own memory -- the measured over-commit this replaces (2026-10-19: a 123 GiB box went to
     // 121 GiB resident + 13 GiB swap) is exactly what an unchecked GTT store would repeat.
+    const size_t avail_kib = gtt_meminfo_kib("MemAvailable");
+    const size_t total_kib = gtt_meminfo_kib("MemTotal");
     const double thp = created > 0 ? 100.0 * (double) huge_kib / ((double) created / 1024.0) : 0.0;
     // The reservation's own line: what we asked to lock, what we got, and the limit that decides it.
     char lim[32];

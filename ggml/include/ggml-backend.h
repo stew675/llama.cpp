@@ -81,6 +81,7 @@ extern "C" {
     GGML_API void                  ggml_backend_dev_moe_cache_forget(ggml_backend_dev_t dev);
 
     // wip/host-expert-tier: the persisted per-expert heat prior, so the model loader can fill the pinned
+    // host-master tier in descending hotness.  `open` once (with the GGUF path) before any placement
     // decision; `score` per candidate host expert tensor, or -1 when the prior has no record of it (the
     // caller then keeps its own tensor order).  No-op / -1 for a backend that does not answer.
     // r273: `explicit_abs` = the operator typed this number (`-lme N`, `MOE_HOST_POOL_MIB`).  An explicit
@@ -110,6 +111,7 @@ extern "C" {
     // `extent_bytes` as its budget) instead of a whole-tensor placement.  Used when the store cannot hold the
     // whole set -- the set is then served by residency.  False = declined, fall back to placement.
     // `pinned_layers` (P3c) are the MTP/nextn head's expert layers: full residency, outside the budget.
+    GGML_API bool                  ggml_backend_dev_gtt_store_arena(ggml_backend_dev_t dev, size_t extent_bytes,
                                                                   const int * pinned_layers, int n_pinned_layers);
 
     // wip/apu-expert-gtt P3c: SIZE_MAX when no GTT store is open on `dev` (the caller sizes its own), otherwise
@@ -127,6 +129,7 @@ extern "C" {
     // No-op for a backend without a slab or with no stage region.
     GGML_API void                  ggml_backend_dev_slab_stage_set(ggml_backend_dev_t dev, bool arm);
 
+    // wip/slab-ring-region: pin the always-resident narrow (decode/verify) work size, so the allocator can
     // place the staging ring above it.  No-op for a backend without a slab.
     GGML_API void                  ggml_backend_dev_slab_narrow_floor(ggml_backend_dev_t dev, size_t bytes);
 
@@ -148,8 +151,11 @@ extern "C" {
     // slab never serves, e.g. the MTP draft's second scheduler).  No-op for a backend without a slab.
     GGML_API void                  ggml_backend_dev_slab_compute_plain(ggml_backend_dev_t dev, bool enable);
 
+    // OPEN 2 (TODO #42): the size of the device's movable-boundary slab WORK region, or 0 when it has no
+    // slab.  `llama_context` uses it to right-size the compute reserve to the observed workload.
     GGML_API size_t                ggml_backend_dev_slab_work_size(ggml_backend_dev_t dev);
 
+    // wip/slab-ring-region (issue #164): the size of the device's reserved transport region (the staging
     // pipeline's buffers), or 0 when the slab has none carved right now.  `llama_context` uses it to skip the
     // narrow -> wide compute-buffer drop when there is no region to arm.  No-op (0) for a backend without a slab.
     GGML_API size_t                ggml_backend_dev_slab_stage_region(ggml_backend_dev_t dev);
@@ -235,7 +241,10 @@ extern "C" {
     GGML_API void ggml_backend_tensor_set_n (      struct ggml_tensor * const * tensors, const void * data, const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors);
     GGML_API void ggml_backend_tensor_get_n (const struct ggml_tensor * const * tensors,       void * data, const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors);
     GGML_API void ggml_backend_tensor_memset(      struct ggml_tensor * tensor,     uint8_t value, size_t offset, size_t size);
+
+    // The SPLIT PLAN of a window: the row-block copies a split (meta) buffer has to issue to read `size` bytes of
     // `tensor` from `offset` into the caller's destination, which is the geometry only the buffer knows.  ONE piece
+    // is ONE row-block copy of `size` bytes per row for `n_rows` rows: it reads `src_off` in the READING device's own
     // slice of the tensor and writes `dst_off` in the caller's window, with the given row pitches.  `device` is the
     // index of the simple device that issues the copy.  Offsets are absolute in the tensor for the source and
     // window-relative for the destination (the convention every getter here uses).
@@ -261,11 +270,15 @@ extern "C" {
     };
 
     // `pieces == NULL` asks only for the count (`*n_pieces` out); otherwise `*n_pieces` is the array's CAPACITY in
+    // and the number written out.  Returns false only if the pieces do not fit, so size it with the counting call.
     GGML_API bool ggml_backend_buffer_get_tensor_split_plan(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,
+            size_t offset, size_t size, struct ggml_backend_split_piece * pieces, size_t * n_pieces);
+
     // The READER of one device's slice of a split tensor: the simple backend and the simple tensor a piece's `device`
     // names, so a caller can issue that piece itself (with its own destination) instead of going through the split
     // buffer.  Returns false when the tensor is not in a meta buffer or the index is out of range -- the caller then
     // keeps its own read.  `meta_backend` must be the backend that serves the tensor (ggml_backend_is_meta()).
+    GGML_API bool ggml_backend_meta_split_reader(ggml_backend_t meta_backend, const struct ggml_tensor * tensor, size_t index,
             ggml_backend_t * simple_backend, const struct ggml_tensor ** simple_tensor);
 
     GGML_API void ggml_backend_synchronize(ggml_backend_t backend);
@@ -413,6 +426,7 @@ extern "C" {
     //   reduce_scatter: src[i] = backend i's partial sum (whole tensor), dst[i] = its slice of the sum
     //                   (elements [offsets[i], offsets[i] + nelements(dst[i]))).
     //   all_gather    : src[i] = backend i's slice, dst[i] = the whole tensor, slice r lands at offsets[r].
+    // false = not available on this communicator (the meta backend then uses its generic path).
     typedef bool   (*ggml_backend_comm_reduce_scatter_tensor_t)(void * comm_ctx, struct ggml_tensor ** src,
                                                                 struct ggml_tensor ** dst, const int64_t * offsets);
     typedef bool   (*ggml_backend_comm_all_gather_tensor_t)(void * comm_ctx, struct ggml_tensor ** src,
@@ -550,6 +564,7 @@ extern "C" {
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
 
     // WIP r42 (TODO #42): free the compute buffers so the next alloc_graph sizes them from that graph
+    // instead of the (grow-only) previous peak.  Used to release a wide-prefill compute layout before
     // the MoE expert cache arena is sized, so a big -ub and a big arena can coexist.
     GGML_API void                 ggml_backend_sched_drop_buffers(ggml_backend_sched_t sched);
 
@@ -606,8 +621,10 @@ extern "C" {
         GGML_BACKEND_SPLIT_AXIS_PARTIAL  = 11, // each backend has a partial sum
         GGML_BACKEND_SPLIT_AXIS_NONE     = 98, // the entire data is on a single device, effectively running without parallelization
 
+        // Its consumer is elementwise with a MIRRORED, PARTIAL or axis-split other operand -- never with a
         // single-device (`GGML_BACKEND_SPLIT_AXIS_NONE`) tensor: the meta backend's single-device compatibility
         // check admits MIRRORED only, so a NONE + PER_DEVICE mix is a loud assert rather than a silent layout
+        // guess.  Measured on `flint` (2 devices, the mode's own model): 374 PER_DEVICE nodes, 0 such mixes.
         // for internal bookkeeping only:
         GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99,
     };
@@ -657,6 +674,7 @@ extern "C" {
 
     // Scratch container for views created *between* graph evals (KV parking, issue #232).  Their simple tensors are not
     // tied to a graph, so the per-generation rotation never reclaims them, and a caller that creates one view pair per
+    // chunk of a moved run can register hundreds of thousands: `llama_kv_cache::park_move` moves a long run in chunks no
     // larger than the gap to its destination, so a nearly-full cache makes the chunk count explode.  With the scratch
     // container enabled the views' simple tensors live there instead; the caller resets it once the copies that read
     // them have completed (a meta buffer has no `.cpy_tensor`, so `ggml_backend_tensor_copy` on one is synchronous).
@@ -669,9 +687,14 @@ extern "C" {
     // the index-th "simple" device wrapped by a meta device
     GGML_API ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t dev, size_t index);
 
+    // issue #164: the byte size of device `dev`'s slice of `tensor` under `split_state`.  This is the
+    // single definition of the meta split size -- `ggml_backend_meta_stage_input` sizes the H2D ring slot
     // with it, and the host-expert stage region is sized from the same value, so the hole always holds the
     // largest upload the staging will ask for.  Returns the whole tensor for a mirrored split.
+    GGML_API size_t ggml_backend_meta_split_dev_bytes(
         const struct ggml_tensor * tensor, const struct ggml_backend_meta_split_state * split_state,
+        size_t n_devs, size_t dev);
+
     // TODO #124: the backend's KV-REGION proc addresses, resolved for a Meta (tensor-split) device.  A Meta
     // device carries no backend reg of its own, so a per-device VMM region reaches the KV cache and `--fit`
     // only through these.  Each is a "does every child answer?" query: a child that does not provide the
@@ -681,6 +704,8 @@ extern "C" {
     //   - `cells = 0`: the buffer type of a growable region with NO window (the `--fit` probe), the same
     //     distinction `ggml_backend_cuda_kv_region_buft` / `..._buft_split` makes per device.
     GGML_API struct ggml_backend_buffer_type * ggml_backend_meta_kv_region_buft(
+        ggml_backend_dev_t meta_dev, size_t cells);
+
     // 1 = this Meta buffer type is a KV region (every child answers the backend's own predicate), 0 = no.
     GGML_API int ggml_backend_meta_kv_region_is_kv_buft(ggml_backend_buffer_type_t buft);
 

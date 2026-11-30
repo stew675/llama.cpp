@@ -28,6 +28,7 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
         return;
     }
 
+    const size_t gran = llama_mlock::granularity();
     if (gran == 0) {
         LLAMA_LOG_WARN("%s: page size is unknown, cannot pin the tables\n", __func__);
         return;
@@ -37,17 +38,22 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
     // host expert pool and the arena reserve are already committed.  A table larger than what is left turns
     // that populate into a reclaim storm and, for `mlock`, into unevictable memory the run can never give back
     // (measured shape: `MemAvailable` bottoming at 1.0 GiB with VmRSS 76.1 GiB, and a 13 t/s rep in one run).
+    // Declining is NOT a silent no-op: the tensors keep the on-demand path (`lazy.has()` is already true), i.e.
     // exactly the `--lazy-mode auto` behaviour, which is the safe arm when the residency cannot be afforded.
     // `LLAMA_LAZY_MLOCK_RESERVE_MIB` (default 1024) is what the populate keeps free.
     {
+        size_t want = 0;
         for (const auto & it : pin) {
             for (const auto & r : it.second) {
                 want += r.second > r.first ? r.second - r.first : 0;
             }
         }
+        static const size_t reserve = [] {
             const char * e = getenv("LLAMA_LAZY_MLOCK_RESERVE_MIB");
             const long long v = e == nullptr ? 1024 : atoll(e);
+            return (size_t) (v > 0 ? v : 0) * 1024 * 1024;
         }();
+        const size_t avail = host_experts_available_bytes();
         if (avail > 0 && want + reserve > avail) {
             LLAMA_LOG_WARN("%s: --lazy-mode %s DECLINED: the marked tables are %.1f MiB and only %.1f MiB is "
                     "available (%.1f MiB kept back, LLAMA_LAZY_MLOCK_RESERVE_MIB).  Populating them now would "
@@ -61,17 +67,23 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
         }
     }
 
+    size_t n_pinned  = 0;
+    size_t sz_pinned = 0;
 
     for (const auto & it : pin) {
         const uint32_t idx = it.first;
 
+        if (idx >= mappings.size() || mappings[idx] == nullptr) {
             LLAMA_LOG_WARN("%s: no mapping for file %u, its tables are left on the page-cache path\n", __func__, idx);
             continue;
         }
 
         auto * const base     = (uint8_t *) mappings[idx]->addr();
+        const size_t map_size = (mappings[idx]->size() + gran - 1) & ~(gran - 1);
 
         for (const auto & r : it.second) {
+            const size_t first = r.first & ~(gran - 1);
+            const size_t last  = std::min((r.second + gran - 1) & ~(gran - 1), map_size);
             if (last <= first) {
                 continue;
             }
@@ -79,12 +91,14 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
             // Pull the WHOLE table into the page cache and pin it.  mlock() is specified to leave
             // every page of the range resident, so this call is the populate (nothing else is
             // needed, and nothing is copied); the madvise first is a bulk readahead hint so the
+            // pages arrive by the sequential path instead of one fault at a time.
             llama_prefetch({{ base + first, last - first }});
 
             auto lock = std::make_unique<llama_mlock>();
             lock->init(base + first);
             lock->grow_to(last - first);
 
+            const size_t locked = lock->size();
             if (locked < last - first) {
                 LLAMA_LOG_WARN("%s: could not pin the %zu MiB table at file %u offset %zu (%zu MiB locked): "
                         "it stays on the on-demand page-cache path and may be reclaimed.  "
@@ -108,7 +122,10 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
     // 76.1 GiB); `mlockr` 1250-1286 t/s flat, every rep.  `-lzm off` is the other stable arm (1263-1296).
     const bool release_pin = mode == LLAMA_LAZY_MODE_MLOCKR;
     if (release_pin && !locks.empty()) {
+        size_t sz_released = 0;
         for (auto & l : locks) {
+            sz_released += l->size();
+            l->release();
         }
         locks.clear();
         GGML_UNUSED(sz_released);

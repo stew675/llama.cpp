@@ -22,6 +22,7 @@ float  ggml_backend_cuda_stage_h2d_gbps(ggml_backend_t backend);
 // scheduler has calibrated; 0.0 when it has not run yet (callers must treat 0 as "unknown", not "slow").
 float  ggml_cuda_device_h2d_gbps(int device);
 
+// issue #388/#389: what the STAGED FILL's copy actually costs, as an effective rate at the granularity the fill
 // moves (`piece` bytes, pinned host -> device, median of a few copies).  `ggml_cuda_device_h2d_gbps` answers
 // "how fast is one 512 MiB copy" and that is the wrong number for a fill that issues one ~2 MiB DMA per host run
 // of experts: two boxes whose 512 MiB rates differ by 20 % can differ 2x here because of per-copy latency, and
@@ -67,13 +68,16 @@ size_t ggml_backend_cuda_h2d_stage_bound(ggml_backend_t backend, size_t max_tabl
 // `fattn_kv_pair_native_host` NULL would restore the flat staging reserve of issue #367 (eight layers of
 // offload on a 12 GiB card).
 //
+// Every consumer owns its "producer absent" answer, and it is the answer its pre-engine path gave: the
 // pageability probes answer `false`, `serves_in_place`/`residency` answer `false`, `evict_slab_range` and
 // `resident_bytes` answer `0`, and `ggml_backend_cuda_fattn_stage_bound` answers `0` (no FA family -- no
 // staging arena to reserve -- and 0 is also the native-pair answer).  Writers run before `main`; a reader takes
 // the (never-NULL) table once per call, so no lock is needed.
 struct ggml_cuda_moe_cache_ops {
     bool    (* source_pageable)          (const void * p);
+    bool    (* upload_pageable)          (void * dst, const void * src_host, size_t size, void * stream, int device);
     bool    (* serves_in_place)          (const struct ggml_tensor * weight, int64_t n_tok, int device);
+    size_t  (* evict_slab_range)         (int device, void * lo, void * hi);
     int64_t (* resident_bytes)           (int device);
     bool    (* residency)                (int device, int64_t * covered, int64_t * host, int64_t * gather_read);
     bool    (* fattn_kv_pair_native_host)(int cc, ggml_type type_k, ggml_type type_v);

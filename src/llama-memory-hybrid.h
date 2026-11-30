@@ -35,10 +35,15 @@ public:
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
+                 uint32_t   n_rs_batch,
+                 bool       rs_replay,
                      bool   offload,
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
+    const layer_filter_cb & filter_recr = nullptr,
+                     bool   kv_pool     = false,
+                     int32_t kv_pool_cells = 0);
 
     ~llama_memory_hybrid() = default;
 
@@ -69,6 +74,12 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    // wip/kv-residency (TODO #118) B-A: the attendance pool lives on the attention cache
+    void kv_pool_bytes(size_t & vram, size_t & ram) const override;
+
+    // llama_memory_i: the attention cache's Hadamard rotation entries
+    uint32_t graph_extra_entries() const override;
 
     // state write/load
 

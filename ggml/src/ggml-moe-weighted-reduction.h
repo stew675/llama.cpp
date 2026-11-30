@@ -24,6 +24,7 @@ struct ggml_moe_weighted_reduction_match {
 };
 
 // The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most
+// 31 nodes, so k <= 15; larger values use the per-operation path.
 static constexpr int GGML_MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 15;
 
 static inline bool ggml_match_moe_weighted_reduction(
@@ -118,12 +119,14 @@ static inline bool ggml_match_moe_weighted_reduction(
                     candidate->type != GGML_TYPE_F32 || candidate->ne[0] != weighted->ne[0] ||
                     candidate->ne[1] != n_tokens || candidate->ne[2] != 1 || candidate->ne[3] != 1 ||
                     candidate->nb[0] != weighted->nb[0] || candidate->nb[1] != weighted->nb[2] ||
+                    candidate->view_offs != (size_t) expert * weighted->nb[1]) {
                 return false;
             }
             views.push_back(candidate);
             continue;
         }
 
+        if (candidate->op != GGML_OP_ADD || views.size() < 2 || n_adds + 1 >= (int) views.size()) {
             return false;
         }
         const ggml_tensor * lhs = n_adds == 0 ? views[0] : previous;
@@ -135,6 +138,7 @@ static inline bool ggml_match_moe_weighted_reduction(
         ++n_adds;
     }
 
+    if ((int) views.size() != n_expert_used || n_adds != n_expert_used - 1 || previous == nullptr) {
         return false;
     }
     if (!ggml_is_contiguous(previous) || previous->ne[0] != weighted->ne[0] ||

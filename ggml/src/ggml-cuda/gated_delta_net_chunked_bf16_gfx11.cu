@@ -7,7 +7,9 @@
 
 // ---------------------------------------------------------------------------------------------
 // Fused chunked GGML_OP_GATED_DELTA_NET prefill on the gfx1100 first-gen WMMA units.
+// RDNA3/RDNA3.5 (gfx11) ONLY: first-gen WMMA path (16 bf16/lane fragments, layouts probed
 // on gfx1100, 256/256 reference-matmul validated; acc[lane][j] = C[2j+(lane>>4)][lane&15]
+// interleaved rows). SEGREGATED from the gfx12 (RDNA4) kernel: the RDNA4 path lives in
 // gated_delta_net_chunked_bf16.cu (the fork's validated RDNA4-only file, restored after
 // the in-place dual-arch refactor regressed gfx12 - NaN/inf on the bf16 chunked GDN). The
 // two architectures share no kernel code and cannot cross-regress; the runtime-cc dispatch
@@ -16,6 +18,7 @@
 // first-gen wmma intrinsic needs the gfx11 target features - issue #1 class).
 //
 // This is the tensor-core half of the chunked-GDN lever: the SAME chunked algorithm as the
+// fp32 path (gated_delta_net_chunked.cu), but every GEMM runs on the WMMA instruction
 // with bf16 operands and fp32 accumulation, and the recurrent state lives in WMMA
 // accumulators across the whole chunk loop. Ported from libr4d's r4d_gdn_kkt_solve_k128_c64
 // and r4d_gdn_chunk_scan_k128_v128_c64 (validated on gfx1201 against FLA), adapted
@@ -27,6 +30,7 @@
 // operands, fp32 accumulation, fp32 prefix sums, fp32 H-state carried across chunks, bf16
 // only for the staged WMMA operands. Near-lossless, NOT bit-exact -- the dispatch in
 // gated_delta_net.cu makes bf16 the S_v == 128 default on RDNA3 and RDNA4 (opt out with
+// GGML_CUDA_GDN_CHUNKED_BF16=0); the fp32 chunked path stays the fallback.  r30 fixed the
 // n_seqs > 1 `A_sc` stride aliasing that had forced the r29 default-off.
 //
 // Decay is carried on a per-chunk reference c = (g_first + g_last)/2 so the (i,j) factor
@@ -174,6 +178,7 @@ __device__ __forceinline__ gdn_v8bf gdn_fragT(const unsigned short * src, int pi
     union { unsigned short h[16]; gdn_v8bf f; } u;
 #pragma unroll
     for (int e = 0; e < 16; ++e)
+        u.h[e] = src[(size_t) (kbase + e) * pitch + idx];
     return u.f;
 }
 
@@ -411,8 +416,10 @@ gdn_bf16_kkt_cuda(
         {
             unsigned short * op = A_sc + ((int64_t) (c * n_seqs * GDN_BF16_BT) * H + hv) * GDN_BF16_BT
                                       + (int64_t) nq * (GDN_BF16_BT * GDN_BF16_BT * H);
+            const size_t orow = (size_t) H * GDN_BF16_BT;
             for (int r = tid / 8; r < rows; r += GDN_BF16_KKT_NTHR / 8) {
                 const int c8 = (tid & 7) * 8;
+                *(uint4 *) (op + (size_t) r * orow + c8) = *(const uint4 *) (&s.A[r][c8]);
             }
         }
         if (hh + 1 < HG_RATIO) GDN_BAR();
@@ -564,7 +571,9 @@ gdn_bf16_scan_cuda(
         const int lim = nval - 1;
         const unsigned short * ag = A_sc + ((int64_t) c0 * n_seqs * H + h) * GDN_BF16_BT
                                         + (int64_t) nq * (GDN_BF16_BT * GDN_BF16_BT * H);
+        const size_t ars = (size_t) H * GDN_BF16_BT;
         const float * qg = q + (int64_t) iq3 * sq3 + (int64_t) c0 * sq2 + hq * sq1;
+        const size_t qrs = (size_t) sq2;   // token stride of q (permuted-safe)
         const float * gbase = g + ((int64_t) nq * n_tokens + c0) * H + h;
         const float * bbase = beta + ((int64_t) nq * n_tokens + c0) * H + h;
         float * obase = attn_out + ((int64_t) nq * n_tokens + c0) * H * GDN_BF16_VD + (int64_t) h * GDN_BF16_VD;
@@ -594,6 +603,8 @@ gdn_bf16_scan_cuda(
             // DIRECT decay (no chunk-midpoint split, no clamp): el = e^{g_last - g_t} and
             // rs = scale*e^{g_t - g_last} are provably <= 1 for every t (gates are negative,
             // padding keeps the cumsum flat), so they can never overflow or attenuate -- the
+            // same form the fp32 chunked path uses. r4d's split form (e^{g-c}, e^{c-g} with an
+            // 80-clamp) is exact for real-model spans (<= 200) but attenuates the state path
             // catastrophically for the test harness's pathological gates (spans ~ 640+): the
             // last token's own e^{g_last-g_t} ~ 1 weight becomes e^{80-(c-g_t)} ~ e^-240.
             s.gv[tid] = ok ? __expf(s.gcs[nval - 1] - gcs_t) : 0.0f;
@@ -915,7 +926,8 @@ static bool launch_gdn_bf16_scan(
         neqk1_magic, rq3_magic, scale, state_seq_stride, dbg);
 }
 
-bool ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_d_ext, int64_t n_tokens_limit) {
+bool ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_d_ext, int64_t n_tokens_limit,
+                                                     const float * state_in) {
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
     ggml_tensor * src_v     = dst->src[2];
@@ -924,8 +936,11 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ggml_backend_cuda_context &
     ggml_tensor * src_state = dst->src[5];
 
     GGML_TENSOR_LOCALS(int64_t, neq, src_q, ne);
+    GGML_TENSOR_LOCALS(size_t , nbq, src_q, nb);
     GGML_TENSOR_LOCALS(int64_t, nek, src_k, ne);
+    GGML_TENSOR_LOCALS(size_t , nbk, src_k, nb);
     GGML_TENSOR_LOCALS(int64_t, nev, src_v, ne);
+    GGML_TENSOR_LOCALS(size_t,  nbv, src_v, nb);
 
     const int64_t S_v      = nev0;
     const int64_t H        = nev1;
@@ -941,7 +956,8 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ggml_backend_cuda_context &
     const float * v_d = (const float *) src_v->data;
     const float * g_d = (const float *) src_g->data;
     const float * b_d = (const float *) src_beta->data;
-    const float * s_d = (const float *) src_state->data;
+    // state_in: a replay op passes the state its pending tokens just replayed into (its own output slot)
+    const float * s_d = state_in != nullptr ? state_in : (const float *) src_state->data;
 
     float * dst_d     = (float *) dst->data;
     // state_d_ext: fused-cache slot base when the GDN->cpy is fused (K == 1: single slot)
@@ -964,6 +980,7 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ggml_backend_cuda_context &
 
     const int64_t n_chunks = (n_tokens + GDN_BF16_BT - 1) / GDN_BF16_BT;
     ggml_cuda_pool_alloc<unsigned short> A_sc(ctx.pool(),
+        (size_t) n_chunks * H * n_seqs * GDN_BF16_BT * GDN_BF16_BT);
 
     const int64_t hg_ratio = H / neqk1;
     static const int dbg = getenv("GDN_DBG_P") != nullptr ? 1 : (getenv("GDN_DBG_ONES") != nullptr ? 2 : 0);
@@ -979,6 +996,7 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ggml_backend_cuda_context &
     static const bool dbg_a = getenv("GDN_DBG_A") != nullptr;
     if (dbg_a) {
         // temp debug: dump the first A matrix per (chunk, head) for the first seq
+        const size_t m = (size_t) std::min((int64_t) 2, n_chunks) * n_seqs * H * GDN_BF16_BT * GDN_BF16_BT;
         std::vector<unsigned short> dump(m);
         GGML_ASSERT(hipStreamSynchronize(stream) == hipSuccess);
         GGML_ASSERT(hipMemcpy(dump.data(), A_sc.get(), m * 2, hipMemcpyDeviceToHost) == hipSuccess);
@@ -989,6 +1007,7 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ggml_backend_cuda_context &
             for (int64_t hh = 0; hh < H; ++hh) {
                 // layout: A_sc[(((chunk*n_seqs + nq)*64 + r)*H + h)*64 + c]
                 const auto at = [&](int r, int c) -> float {
+                    return h2f(dump[(((size_t) ((cc * n_seqs + 0) * GDN_BF16_BT + r) * H + hh)) * GDN_BF16_BT + c]);
                 };
                 if (hh < 4 || hh % 8 == 0)
                     printf("  A[c=%lld][h=%lld]: a00=%f a10=%f a11=%f a63=%f\n",

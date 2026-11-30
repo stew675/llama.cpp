@@ -39,6 +39,9 @@ static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne
 
     ggml_cuda_pdl_sync();
     cpy_1(cx + x_offset, cdst + dst_offset);
+}
+
+// Vectorised strided row copy -- the fallback for the 2-D memcpy path when `ggml_cuda_cpy_as_memcpy_2d`'s
 // conservative guard refuses it (a padded block copy the driver would reject).  One thread copies one 16-byte
 // unit, and the row index comes from the grid, so there is no integer division at all; `cpy_scalar` above does
 // three divisions and three modulos per ELEMENT.  Bit-identical (same type, whole F32 elements per unit).
@@ -70,13 +73,19 @@ static __global__ void cpy_2d_rows_bytes(const char * GGML_CUDA_RESTRICT cx, cha
         d[c] = s[c];
     }
 }
+
+void ggml_cuda_cpy_2d_rows(char * dst, const char * src, size_t width, size_t height,
+                           size_t spitch, size_t dpitch, cudaStream_t stream) {
     if (width == 0 || height == 0) {
         return;
     }
     // grid.y is 16-bit, so the rows are walked in chunks
+    constexpr size_t rows_max = 65535;
     const bool vec16 = width % 16 == 0 && spitch % 16 == 0 && dpitch % 16 == 0 &&
                        (uintptr_t) src % 16 == 0 && (uintptr_t) dst % 16 == 0 &&
                        (width/16 + 31)/32 <= 65535;
+    for (size_t r0 = 0; r0 < height; r0 += rows_max) {
+        const size_t n = std::min(rows_max, height - r0);
         const char * s = src + r0*spitch;
         char *       d = dst + r0*dpitch;
         if (vec16) {
@@ -86,6 +95,7 @@ static __global__ void cpy_2d_rows_bytes(const char * GGML_CUDA_RESTRICT cx, cha
                     (int64_t) (width/16), (int64_t) n, (int64_t) spitch, (int64_t) dpitch);
         } else {
             const dim3 cpy_block(256, 1, 1);
+            const dim3 cpy_grid((unsigned) std::min<size_t>(65535, (width + 255)/256), (unsigned) n, 1);
             cpy_2d_rows_bytes<<<cpy_grid, cpy_block, 0, stream>>>(s, d, (int64_t) width, (int64_t) spitch, (int64_t) dpitch);
         }
     }
@@ -443,6 +453,7 @@ static void ggml_cpy_f32_iq4_nl_cuda(
 // that case from "not a 2-D copy at all", and a flat (self-overlapping) geometry must
 // NOT reach a row-per-row copy.
 static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
+        size_t & width, size_t & height, size_t & spitch, size_t & dpitch, bool & guard_refused) {
     guard_refused = false;
     // require matching shape: a reshaped copy maps elements by flat order, which the
     // prefix walk below does not handle
@@ -480,6 +491,7 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     if (spitch < width || dpitch < width) {
         return false;   // the rows overlap: a flat element mapping, not a block copy
     }
+    // Conservative guard for a driver refusal that is characterised empirically: leave the 2D path only while
     // the padded span (height*pitch, i.e. including the last row's padding) fits the tensor's own allocation.
     // A 2D copy of a *view of a mirrored model weight* then fails with "invalid argument" when the weight sits
     // in the movable-boundary slab -- measured on gfx1201 with Flash-Next `-sm tensor -ncmoe 48`: the
@@ -488,6 +500,7 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     // The scalar kernels below are the bit-identical fallback -- but on a *large* padded block copy that fallback
     // is an element-per-thread kernel with three divisions and three modulos per element, so r189 (a follow-up to
     // this guard, not a relaxation of it) gives the refused case a vectorised fallback (cpy_2d_vec16).  The reach
+    // r183 claimed not to exist does exist: the fused INDEXER_SCORE/FILL path is F32/BF16/F16 only, so a quantized
     // indexer key cache (-ctk q8_0, the delivery's own large-context KV type) takes qwen4exp's per-op chain, which
     // makes one refused copy per layer per prefill chunk (h = the index-block count: 26 304 rows of 512 B at a
     // 105k context, 48 layers -- 1010 -> 637 ms of a deep prefill) and, on the campaign's sparse/pool decode

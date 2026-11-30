@@ -454,12 +454,14 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
 // this fail, and why freeing arena tables fixes it.
 //
 // Padding the allocation (not the layout) is what makes the difference: the realloc trigger is
+// `new_chunk_size > cur_chunk_size`, and `cur_chunk_size` is the *allocated* size, so a growth inside
 // the slack simply does not trigger.  Note this is NOT the same as reserving more tokens -- a token
 // slack adds tensors to the layout and moves the peak with it, whereas this only enlarges the buffer
 // underneath the layout's existing offsets.  (An earlier session tested the token slack, concluded
 // "a headroom does not help", and that conclusion does not apply here.)
 //
 // The slack is **opt-in per buffer type** (`get_compute_margin_pct`), so a backend that does not set it
+// gets byte-for-byte the allocation size it always got: the default is 0 and only the RDNA/ROCm path
 // opts in (see the note in `common.cuh`).  It is also compute-only by construction -- `ggml_vbuffer_alloc`
 // has a single call site and it always passes `GGML_BACKEND_BUFFER_USAGE_COMPUTE`; model weights go
 // through `ggml_backend_buft_alloc_buffer_n_plan` instead, so they are untouched.
@@ -469,13 +471,19 @@ static size_t ggml_vbuffer_chunk_alloc_size(ggml_backend_buffer_type_t buft, siz
     }
     // OPEN 2: chunk-quantized allocation.  Round the chunk up to whole `chunk` units and add ONE spare
     // unit, so the grow-in-place realloc only fires when the layout crosses the next high-water mark
+    // instead of on every few-percent growth.  The allocated size is what the realloc trigger compares
     // against (`new_chunk_size > cur_chunk_size`), so growth inside the spare costs nothing, and the
     // spare unit is also the mapped over-read guard at the end of the buffer.  Uniform units are what
     // lets the VMM pool treat workspace and arena memory as interchangeable.
+    const size_t chunk = ggml_backend_buft_get_compute_chunk_bytes(buft);
     if (chunk > 0) {
+        const size_t n_units = (chunk_size + chunk - 1) / chunk + 1;
         return n_units * chunk;
     }
+    const size_t margin_pct = ggml_backend_buft_get_compute_margin_pct(buft);
     if (margin_pct == 0) {
+        return chunk_size;   // no opt-in (the default): exactly the size that has always been used
+    }
     return chunk_size + chunk_size / 100 * margin_pct;
 }
 
@@ -486,7 +494,9 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
     }
 
     for (int n = 0; n < talloc->n_chunks; n++) {
+        // Reserve the layout's size plus the compute-buffer margin, so a later, slightly larger layout
         // reuses this buffer instead of freeing it and asking for a bigger contiguous block.
+        const size_t chunk_size = ggml_vbuffer_chunk_alloc_size(buft, talloc->chunks[n]->max_size, usage);
         buf->chunks[n] = ggml_backend_buft_alloc_buffer_usage(buft, chunk_size, usage);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
@@ -559,6 +569,7 @@ struct ggml_gallocr {
     // true when node_allocs/leaf_allocs describe a layout that the currently allocated buffers can
     // actually hold.  Cleared when a reserve fails to allocate one of the buffers, because the
     // layout has already been rewritten for the (larger) new graph while some of the buffers are
+    // still the old size or gone entirely -- reusing it would point tensors outside their buffer
     // (ggml_backend_tensor_alloc's bounds assert) or at a NULL vbuffer.  Whenever it is false,
     // ggml_gallocr_needs_realloc() forces the next allocation to go through a fresh reserve.
     bool layout_valid;
@@ -738,6 +749,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
             // operands before they write, so either would be safe there, but the gate and the up are symmetric
             // in an FFN and a backend whose gated GLU is a chain must not see the up aliased: CANN runs
             // `aclnn Silu` into dst and then `aclnnInplaceMul(dst, src1)`, which would multiply the destroyed
+            // up operand by itself and lose the gate.  dst == src0 there is the in-place UNARY path CANN
             // already runs for GGML_OP_UNARY.  See ggml_glu_inplace() above.
             const int n_src_inplace = node->op == GGML_OP_GLU ? 1 : GGML_MAX_SRC;
             for (int i = 0; i < n_src_inplace; i++) {
@@ -874,6 +886,7 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     // forever: the free pass below only decrements that count when the view itself is released, which
     // never happens for a node with no consumers (e.g. a ggml_cpy expanded into the graph purely for
     // its side effect - the "copy into a view of preallocated memory" idiom). The inflated count
+    // blocks both the view source's release and its in-place reuse, so the buffer grows by the size of
     // every such view source. Fold those contributions in here, while the child counts are final.
     // Graph outputs are exempt: they are never freed and may alias the view source, which must stay
     // allocated for the application to read it.
@@ -1074,14 +1087,17 @@ static bool ggml_gallocr_reserve_n_impl(
             if (buffers_grown != NULL) {
                 *buffers_grown = true;
             }
+            const size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
             if (!no_alloc && cur_size > 0) {
                 // Growing an already-reserved compute buffer is rare (the reserve sizes for the
                 // worst-case graph) and is exactly what runs a nearly-full device out of memory, so
+                // keep the old size in the log at INFO level: this used to be a GGML_LOG_DEBUG inside
                 // `#ifndef NDEBUG`, so in a Release build a failed growth was unattributable.
                 GGML_LOG_INFO("%s: reallocating %s buffer from size %.02f MiB to %.02f MiB\n",
                     __func__, ggml_backend_buft_name(galloc->bufts[i]), cur_size / 1024.0 / 1024.0, new_size / 1024.0 / 1024.0);
             }
             if (no_alloc) {
+                // sizing/probe path: leave the existing buffers untouched so that the layout can be
                 // computed (and whether a reallocation would be needed) without disturbing the memory
                 // of any in-flight graph
             } else {
@@ -1093,6 +1109,7 @@ static bool ggml_gallocr_reserve_n_impl(
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     // the layout was rewritten for this (larger) graph above, but this buffer is now
+                    // gone and the not-yet-processed ones still have their old size; invalidate it so
                     // that a later ggml_gallocr_alloc_graph() cannot hand a tensor an address that
                     // does not even fit its buffer (or a NULL vbuffer) -- it must reserve again.
                     galloc->layout_valid = false;
@@ -1102,6 +1119,7 @@ static bool ggml_gallocr_reserve_n_impl(
         }
     }
 
+    // the layout matches the buffers that are now allocated (for the no_alloc/probe path this is
     // only true when nothing had to grow, which is what *buffers_grown reports)
     galloc->layout_valid = !(buffers_grown != NULL && *buffers_grown);
 
@@ -1138,6 +1156,8 @@ bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
 }
 
 void ggml_gallocr_drop_buffers(ggml_gallocr_t galloc) {
+    // WIP r42 (TODO #42): release every compute buffer so a later reserve can size the layout DOWN,
+    // not just up (the buffers are otherwise grow-only).  Used to release a wide-prefill layout before
     // the MoE expert cache arena is sized, so a big -ub and a big arena can coexist.  Buffer ids can
     // alias one buffer (same pointer), so free each distinct pointer once: NULL the later aliases
     // first, then free the first.

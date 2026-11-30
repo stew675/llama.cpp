@@ -146,7 +146,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         devs.push_back(llama_model_get_device(model, i));
     }
 
-    hp_ngl         = llama_model_n_layer(model);
+    // `n_gpu_layers` counts the layers that carry their own weights, not the cache slots: a model that
+    // repeats a set of layers has more slots than weight layers, and the loader places a slot with the
+    // weights it reads (issue #420).  For every model that visits each layer once the two counts are equal.
+    hp_ngl         = llama_model_n_layer_weights(model) - llama_model_n_layer_nextn(model);
     if (mparams->load_mtp) {
         hp_ngl    += llama_model_n_layer_nextn(model);
     }

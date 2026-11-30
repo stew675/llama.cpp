@@ -78,6 +78,7 @@ static __device__ __forceinline__ void mm_ids_write_tile_spec(
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int expert, const int nex_prev, const int n_dumped,
         const uint3 tile_width, const int n_tokens, const int n_expert_used) {
     if (tile_spec == nullptr) {
+        // callers that only want the per-expert bounds (the MMB routed path, the delivery's pair fusion)
         // pass no tile_spec
         return;
     }
@@ -265,6 +266,7 @@ static __global__ void mm_ids_helper(
 // 512-experts / 10-used shape (RDNA3_5 source of record + RDNA4): one bucket-sort pass over
 // n_tokens*n_expert_used slots with per-expert counters in shared memory, then the same tile_spec writer.
 // Measured gfx1201: prefill +4.5 % pp16384 / +5.2 % pp2048, decode unaffected (the helper feeds the mmq
+// prefill path only), same-seed text byte-identical.  Kill switch: GGML_CUDA_DISABLE_MMID_512.
 //
 // An expert id may repeat within a token's row: every occurrence is an independent destination column and
 // gets its own compact row, which is why the scatter is per (token, iex) slot and not per token.
@@ -365,6 +367,7 @@ void ggml_cuda_launch_mm_ids_helper(
         int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+    // The 512-expert / 10-used fast path (block 00): one 1024-thread block instead of 512 one-warp expert
     // blocks.  RDNA3_5 (source of record) + RDNA4 only -- the shape is a qwen4exp host-expert model's.
     {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -416,6 +419,7 @@ void ggml_cuda_launch_mm_ids_helper(
 
 // Re-seam a tile_spec for a second tile width without repeating the compaction.  `expert_bounds` is what the
 // single helper launch already wrote (expert -> first compact column, with the total at [n_experts]), so one
+// trivial block per expert reproduces exactly the layout the helper's own write path would have produced for
 // this width -- the two-pass walk over `ids` is the only thing skipped (TODO #301).
 static __global__ void mm_id_retile_kernel(
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int32_t * __restrict__ expert_bounds,

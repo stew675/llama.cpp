@@ -40,6 +40,7 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
         const bool active = !use_limit || (idx < limit);
         if (active) {
             max_val = max(max_val, vals[i]);
+        }
     }
 
     max_val = warp_reduce_max<warp_size>(max_val);
@@ -204,6 +205,7 @@ static __device__ __forceinline__ void topk_moe_argmax_stage_bias(float & max_va
 // inverted expert index (unique, so no two keys are equal), and each lane sorts its keys once (bitonic network, E a
 // power of 2).  A round is then a 5-stage max over the lane heads and a shift on the winning lane, with one unsigned
 // compare per step instead of the float/index tie logic.  The keys order exactly as the float compare does for any
+// non-NaN value except -0.0 vs +0.0, so the path is limited to the gating outputs (softmax, sigmoid, sqrt-softplus:
 // never -0.0; NaN is already sanitized), and recovers the float bit-exactly from the key.
 static __device__ __forceinline__ uint64_t topk_moe_key(const float v, const int expert) {
     const uint32_t u = __float_as_uint(v);
@@ -543,6 +545,7 @@ __global__ void topk_moe_cuda(const float *         logits,
         } else {
             wt_sum = warp_reduce_sum(wt_sum);
         }
+        // upstream's additive norm bias (SCALE(sum, 1, bias) instead of CLAMP).  The delivery's
         // reduction order and its division below are unchanged: the bias arm makes the denominator
         // sum + bias, which is what the unfused chain computes (0.0f on the CLAMP arm, so exact)
         wt_sum = max(wt_sum, clamp_val) + config.norm_bias;
@@ -657,8 +660,11 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     }
 // from below, op param 0) or, since upstream 51ab45e3c, SCALE with scale 1 whose bias is ADDED
 // (DeepSeek-V4.1 / Inkling 2).  Both are read here, so the fused kernel's denominator is the unfused
+// chain's.
 static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
     float norm_bias = 0.0f;
+    if (denom) {
+        if (denom->op == GGML_OP_SCALE) {
             norm_bias = ggml_get_op_params_f32(denom, 1);
         } else {
             clamp_val = ggml_get_op_params_f32(denom, 0);
@@ -766,6 +772,7 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 // 1-token router MUL_MAT + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused router is
 // mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed softmax.
 // The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
+// the FWHT path there and a compute-buffer src0 with padding is cleared through cuBLAS, so neither may fold here.
 // GGML_CUDA_ROUTER_TOPK=0: off.
 bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * router, const ggml_tensor * logits,
                                   const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args) {
@@ -791,6 +798,8 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
     // RDNA4, 256 experts: the one launch is slower than the two (Qwen3.6-35B-A3B tg128 about -1 % on R9700)
     if (GGML_CUDA_CC_IS_RDNA4(dev.cc) && x->ne[1] > 128) {
         return false;
+    }
+    // mul_mat_vec_f's block size choice (mmvf.cu): the fewest K iterations, the smallest block on a tie
     const int64_t max_block_size = dev.cc > GGML_CUDA_CC_OFFSET_AMD && dev.cc < GGML_CUDA_CC_RDNA1 ? 128 : 256;
     int64_t block_size_best = dev.warp_size;
     int64_t niter_best      = (x->ne[0] + 2*dev.warp_size - 1) / (2*dev.warp_size);

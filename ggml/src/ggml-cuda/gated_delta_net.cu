@@ -89,6 +89,7 @@ gated_delta_net_cuda(const float * q,
 
     ggml_cuda_pdl_sync();
     // s_ids: the input state is read straight from the cache rows a deferred GET_ROWS would have gathered
+    // (row s_ids[sequence], s_row_stride floats apart); the gather is a plain copy, so the values are the same
     if (s_ids != nullptr) {
         curr_state += (int64_t) s_ids[sequence] * s_row_stride + h_idx * S_v * S_v + col * S_v;
     } else {
@@ -422,6 +423,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const float * g_d = (const float *) src_g->data;
     // beta_presig: the input of a fused UNARY(sigmoid) beta node (contiguous, same element order as the contiguous beta,
     // so beta's strides index it); the sequential kernel applies the
+    // sigmoid.  Only the decode/verify band uses it (n_seqs == 1, n_tokens <= 16 never takes the chunked path below).
     const int     beta_sigmoid = beta_presig != nullptr;
     const float * b_d = (const float *) (beta_presig ? beta_presig->data : src_beta->data);
     GGML_ASSERT(!beta_sigmoid || (n_seqs == 1 && n_tokens <= 16 && ggml_is_contiguous(beta_presig) &&
@@ -475,12 +477,6 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const int K = ggml_get_op_params_i32(dst, 0);
     const bool keep_rs = K > 1;
 
-    // op param 1 is the widest per-seq batch the CALLER may roll back into (0 = unset).  It is NOT part
-    // of the kernel-selection rule below: see the note on GDN_CHUNKED_MIN_TOKENS.  It is kept as the
-    // census/diagnostic value and as a defensive floor for the whole-batch multi-seq path.
-    // op param 3 since the 261130 re-base (D102): upstream's replay owns 1 = n_pend and 2 = keep.
-    const int64_t n_rs_batch = keep_rs ? std::max<int64_t>(1, ggml_get_op_params_i32(dst, 3)) : 0;
-
     // The replay form (upstream's `_ext`, op params 1 = n_pend and 2 = keep): the pending tokens of
     // the previous ubatch run before this batch's, so no snapshots are written and no snapshot is
     // restored.  Built here, above the chunked dispatch, because the chunked kernel neither replays
@@ -519,6 +515,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
 
     // Chunked prefill with a FIXED-D sequential tail.  The chunked kernel is not bit-exact with
+    // the sequential kernel (the fp32 path differs only in rounding order; the bf16/WMMA path is
     // materially lossy -- issue #113) and computes NO per-token states, so a rollback into a batch
     // it served would restore a slot it never wrote (measured: logit NMSE 0.09-0.72).  One rule
     // handles both: a single-sequence batch always finishes with D = GDN_CHUNKED_MIN_TOKENS tokens
@@ -541,6 +538,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     // kernel-selection input.
     //
     // WHY THE FLOOR AT `n_rs_batch` WAS THERE AND WHY IT IS GONE (issue #309).  The 2026-09-12
+    // amendment that introduced `n_rs_batch` did so when the chunked path had NO sequential tail:
     // a whole-batch chunked run wrote no snapshots, so any rollback restored an unwritten plane
     // (test-recurrent-state-rollback: max diff 6.5366).  The fix of the day was to push every
     // possible verify batch onto the sequential kernel by flooring the threshold with n_rs_batch.
@@ -556,9 +554,10 @@ static void ggml_cuda_op_gated_delta_net_impl(
     // length is a function of the snapshot set only, and it is the same for a plain decode, an MTP
     // verify and an n-gram verify.
     //
-    // `n_rs_batch` keeps its real jobs: it is op param 1 here for the census, the invariant the
-    // llama_memory_recurrent seq_rm guard checks, and the value the slab's narrow (decode/verify)
+    // The rollback bound is the memory module's pending count (`seq_rm`), i.e. n_rs_seq + 1 per-seq
+    // tokens; the deleted snapshot engine's separate `n_rs_batch` op param went with it (TODO #401).
     //
+    // What this does NOT claim: a verify batch WIDER than the threshold takes the chunked path, so
     // its rows are computed with a different reduction order than a W = 1 decode and a greedy
     // near-tie can flip inside that band.  That is the same documented trade as a verify above 8
     // rows (`GREEDY-PURITY.md` 11/19) and it is bounded by the draft width the user configured,
@@ -578,6 +577,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     //
     // The fused GDN->cpy (cache != nullptr) is still honoured: the chunked kernel writes the new
     // state (slot 0) straight into the cache slot, so the cpy node can be skipped.  n_seqs > 1
+    // keeps the whole-ubatch chunked path for K == 1 -- the chunked n_tokens override is also the
     // sequence stride, so only n_seqs == 1 may choose per-batch.  GGML_CUDA_GDN_CHUNKED=0 forces
     // the sequential kernel everywhere (the A/B switch, and the fully-snapshot-safe fallback).
     // The chunked ops report a synchronous launch rejection (ROCm: AQL dispatch refused, e.g. a
@@ -614,9 +614,16 @@ static void ggml_cuda_op_gated_delta_net_impl(
             chunked_on = (H * n_seqs <= 4 && n_tokens > 256);
         }
 #endif
-        // a replay op takes the sequential kernel: the chunked kernel neither replays the pending
-        // tokens nor writes the per-token states a snapshot rollback needs
-        if (chunked_on && src_pend == nullptr) {
+        // A replay op chunks too, now that the pending tokens are replayed INTO the state first: the
+        // sequential kernel runs with n_tokens = 0 and keep = true (the pending loop only, which writes
+        // the state after the replay), and the chunked kernel then reads that state
+        // (state_in == state_d_ext, in place -- the same in-place contract the snapshot tail already
+        // uses).  Only the plain replay form qualifies: a `keep` op must write its own inputs as
+        // pending, and the fused-store form (rep.st[0]) has its inputs written by the sequential
+        // kernel's pending loop only, so both stay on the sequential kernel (and both are bounded by
+        // n_pend <= 17, i.e. at or below the chunk threshold anyway).
+        const bool replay_chunk = src_pend != nullptr && !rep.keep && rep.st[0] == nullptr;
+        if (chunked_on && (src_pend == nullptr || replay_chunk)) {
             // Threshold for the chunked path: a batch above it is chunked on its first
             // n_tokens - D tokens and finished by the sequential tail.  D is the snapshot-set
             // bound only (a constant 16 for K <= 16) -- see the note above for why n_rs_batch is
@@ -630,6 +637,17 @@ static void ggml_cuda_op_gated_delta_net_impl(
             // opt-out and the non-RDNA fallback.  n_tokens_limit > 0 truncates to a single-seq
             // prefix.
             auto launch_chunked = [&](float * state_d_ext, int64_t n_tokens_limit) -> bool {
+                // a replay op: run the pending tokens of the previous ubatch into the state output first,
+                // then let the chunked kernel start from that state instead of the cache rows
+                if (replay_chunk && state_d_ext != nullptr) {
+                    gdn_replay_args rep_only = rep;
+                    rep_only.keep = true;
+                    // the pending loop only (n_tokens = 0), writing the state after the replay into the
+                    // state output; the GDN_LAUNCH_N macro is defined further down, so name the launcher
+                    launch_gated_delta_net<false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d_ext,
+                        S_v, H, /*n_tokens=*/0, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                        scale, /*state_slot_stride=*/0, /*K=*/1, beta_sigmoid, s_ids, s_row_stride, rep_only, stream);
+                }
 #if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
                 const int cc_c = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
                 const bool bf16_rdna_c = GGML_CUDA_CC_IS_RDNA4(cc_c) || GGML_CUDA_CC_IS_RDNA3(cc_c);
@@ -640,12 +658,15 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 const bool want_bf16_c = bf16_rdna_c && S_v == 128 && bf16_env_on;
                 if (want_bf16_c) {
                     if (GGML_CUDA_CC_IS_RDNA4(cc_c)) {
-                        return ggml_cuda_op_gated_delta_net_chunked_bf16(ctx, dst, state_d_ext, n_tokens_limit);
+                        return ggml_cuda_op_gated_delta_net_chunked_bf16(ctx, dst, state_d_ext, n_tokens_limit,
+                                replay_chunk ? state_d_ext : nullptr);
                     }
-                    return ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ctx, dst, state_d_ext, n_tokens_limit);
+                    return ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ctx, dst, state_d_ext, n_tokens_limit,
+                            replay_chunk ? state_d_ext : nullptr);
                 }
 #endif
-                return ggml_cuda_op_gated_delta_net_chunked(ctx, dst, state_d_ext, n_tokens_limit);
+                return ggml_cuda_op_gated_delta_net_chunked(ctx, dst, state_d_ext, n_tokens_limit,
+                        replay_chunk ? state_d_ext : nullptr);
             };
 
             if (n_seqs == 1) {
@@ -653,6 +674,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
                     // The snapshot tail (see the long note above): chunk the PREFIX and run the
                     // sequential kernel on the last `D = GDN_CHUNKED_MIN_TOKENS` tokens, in the SAME
                     // launch.  The chunked kernel takes that prefix length directly
+                    // (`n_tokens_limit`), and D is the batch size the sequential kernel is anyway used
                     // for, so slots 0..D-1 are written and a rollback of up to D tokens is always a
                     // restore of state this batch produced.  D is fixed (not K-dependent) so plain
                     // decode and MTP chunk a prefill identically -- `none == draft-mtp` needs that.
@@ -694,12 +716,11 @@ static void ggml_cuda_op_gated_delta_net_impl(
                         }
                         static bool logged_free = false;
                         if (!logged_free) {
-                            GGML_LOG_INFO("%s: chunked GDN prefill n=%ld K=%d n_seqs=%ld (chunked %ld + "
-                                          "sequential tail %ld, snapshots written; rollback bound n_rs_batch=%ld is "
-                                          "NOT a selection input, see the note above; GGML_CUDA_GDN_TAIL=0 "
-                                          "restores whole-batch chunking)\n",
+                            GGML_LOG_INFO("%s: chunked GDN prefill n=%ld K=%d n_seqs=%ld%s (chunked %ld + "
+                                          "sequential tail %ld; GGML_CUDA_GDN_TAIL=0 restores whole-batch chunking)\n",
                                           __func__, (long) n_tokens, K, (long) n_seqs,
-                                          (long) n_head, (long) (n_head > 0 ? D : 0), (long) n_rs_batch);
+                                          src_pend != nullptr ? " replay" : "",
+                                          (long) n_head, (long) (n_head > 0 ? D : 0));
                             logged_free = true;
                         }
                         return;
@@ -710,8 +731,12 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 // Multi-sequence ubatch: the kernel choice must not depend on how many sequences
                 // share the ubatch, or a sequence's logits depend on its neighbours.  Use the same
                 // per-token threshold as the single-sequence branch above; the whole-batch chunked
+                // path is then only taken for batches a solo decode would also chunk.
+                // A replay op needs the state output named (the replay step writes it, the chunk reads
+                // it); the output's default tail is exactly that address.
+                float * const state_out = cache ? cache->data : dst_d + S_v * H * n_tokens * n_seqs;
                 if (n_tokens > GDN_CHUNKED_MIN_TOKENS) {
-                    if (launch_chunked(cache ? cache->data : nullptr, 0)) {
+                    if (launch_chunked(state_out, 0)) {
                         return;
                     }
                     GGML_LOG_WARN("%s: chunked GDN launch rejected by the driver; falling back to the sequential kernel (GGML_CUDA_GDN_CHUNKED=0 equivalent)\n", __func__);
@@ -813,6 +838,8 @@ int ggml_cuda_try_gdn_cache_fusion(
     const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
 
     // snapshot tail starts right after the attention scores
+    const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+
     // snapshot cpy is the first real node after the gdn (skip views/no-ops)
     const ggml_tensor * cpy  = nullptr;
     int                 skip = 0;
@@ -845,6 +872,7 @@ int ggml_cuda_try_gdn_cache_fusion(
     const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, n_seqs, n_written, 1 };
     if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
         !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) ||
+        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) || dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
         return 0;
     }
 

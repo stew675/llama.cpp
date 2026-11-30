@@ -204,8 +204,11 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     uint16_t * dst16 = nullptr;
     bool store_f32 = true;
     if (ggml_cuda_mmb_is_bf16_only(dst)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
         store_f32 = false;
     } else if (ggml_cuda_mmb_wants_bf16_copy(dst)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
+    }
     if (ggml_is_contiguous(src0)) {
         if (src0->type == GGML_TYPE_F16) {
             unary_cuda<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), stream, dst16, store_f32);
@@ -556,6 +559,8 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
                                              const ggml_tensor * norm = nullptr) {
     const ggml_tensor * src1 = mm->src[1]; // the activation the matmul quantizes
     cudaStream_t stream = ctx.stream();
+    const size_t ts_src1 = ggml_type_size(src1->type);
+
     const int64_t ne10 = src1->ne[0];
     const int64_t ne11 = src1->ne[1];
     const int64_t ne12 = src1->ne[2];
@@ -571,6 +576,7 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     bool cached = false;
     void * y = ctx.q8_1_cache_get(src1_key, ctx.curr_stream_no, q8_1_size,
                                   ne10, ne11, ne12, ne13, s11, s12, s13, cached);
@@ -714,12 +720,14 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 a_key = a_key->view_src;
             }
             const int64_t ne10_padded = GGML_PAD(a->ne[0], MATRIX_ROW_PADDING);
+            const size_t q8_1_size = a->ne[3]*a->ne[2] * a->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
             bool cached = false;
             void * y = ctx.q8_1_cache_get(a_key, ctx.curr_stream_no, q8_1_size, a->ne[0], a->ne[1], a->ne[2], a->ne[3],
                                           a->nb[1]/sizeof(float), a->nb[2]/sizeof(float), a->nb[3]/sizeof(float), cached);
             if (!cached) {
                 // Stale-source guard (see q8_1_src_range_ok): the fused launch reads this op's own two
                 // inputs (the second is the first when the GLU is a single input), so validate them
+                // exactly as the unfused quantize path does.
                 if (!ctx.q8_1_src_range_ok(src0, src0->data) || (src1 && !ctx.q8_1_src_range_ok(src1, src1->data))) {
                     GGML_ABORT("fatal error");
                 }
@@ -1099,8 +1107,11 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     uint16_t * dst16 = nullptr;
     bool store_f32 = true;
     if (ggml_cuda_mmb_is_bf16_only(mul_node)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, mul_node, (size_t) ggml_nelements(mul_node));
         store_f32 = false;
     } else if (ggml_cuda_mmb_wants_bf16_copy(mul_node)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, mul_node, (size_t) ggml_nelements(mul_node));
+    }
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
             ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node, dst16, store_f32);
@@ -1183,8 +1194,12 @@ void ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * sca
     uint16_t * dst16 = nullptr;
     bool store_f32 = true;
     if (ggml_cuda_mmb_is_bf16_only(unary_node)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, unary_node, (size_t) ggml_nelements(unary_node));
         store_f32 = false;
     } else if (ggml_cuda_mmb_wants_bf16_copy(unary_node)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, unary_node, (size_t) ggml_nelements(unary_node));
+    }
+
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
             scale_unary_cuda<op_silu>((const float *) src->data, (float *) unary_node->data, scale, bias, k, stream, dst16, store_f32);
@@ -1212,6 +1227,7 @@ int ggml_cuda_add_softplus_mul_try_fuse(ggml_backend_cuda_context & ctx, const g
 }
 
 // scale -> silu/sigmoid unary (qwen4exp hyper-connection low-rank gate, e.g. silu(x / hc) in
+// build_hc_mix's prefill path): apply the activation while scaling.  Numerically identical
 // (same per-element expression).  Opt-out: GGML_CUDA_SCALE_UNARY=0.
 int ggml_cuda_scale_unary_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const bool disable_scale_unary = [] { const char * e = getenv("GGML_CUDA_SCALE_UNARY"); return e != nullptr && std::atoi(e) == 0; }();

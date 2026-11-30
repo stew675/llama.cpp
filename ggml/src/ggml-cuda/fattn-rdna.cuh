@@ -36,8 +36,10 @@ static constexpr int GGML_CUDA_FA_Q8_CHUNK = 8; // elements staged per 16-byte s
 // below) is now default-ON for the same class of reason: it removes the MMA scratch, and since r5's
 // band coverage the native arm is what puts bf16 on the RDNA4 GQA-6 decode/verify band (+14 %
 // `draft-mtp n3` at ~30k on gfx1201), so it has the equivalent decode win the original opt-in note
+// was waiting for.  The prefill cost it pays (0.2-2.4 % on the MMA path) is the trade.
 //   GGML_CUDA_FA_KV_NATIVE unset -> auto: q8_0/q4_0/q4_1/q5_0/q5_1/iq4_nl native ON, bf16 native ON
 //   GGML_CUDA_FA_KV_NATIVE=1     -> force all ON
+//   GGML_CUDA_FA_KV_NATIVE=0     -> force all OFF (the pre-2026-09-14 behavior; the F16 scratch path)
 enum fattn_kv_native_policy : int {
     FATTN_KV_NATIVE_AUTO = -1,
     FATTN_KV_NATIVE_OFF  =  0,
@@ -84,6 +86,7 @@ static inline bool ggml_cuda_fattn_kv_native_supported(const ggml_tensor * t) {
     if (t->ne[0] % GGML_CUDA_FA_Q8_CHUNK != 0) {
         return false;
     }
+    if (t->nb[0] != (size_t) ggml_type_size(GGML_TYPE_Q8_0)) {
         return false;
     }
     return true;
@@ -113,6 +116,7 @@ static inline bool ggml_cuda_fattn_kv_q4_0_supported(const ggml_tensor * t) {
     if (t->ne[0] % GGML_CUDA_FA_Q8_CHUNK != 0) {
         return false;
     }
+    if (t->nb[0] != (size_t) ggml_type_size(GGML_TYPE_Q4_0)) {
         return false;
     }
     return true;
@@ -134,6 +138,7 @@ static inline bool ggml_cuda_fattn_tile_kv_native_q4_0(const ggml_tensor * K, co
 static inline bool ggml_cuda_fattn_kv_layout_ok(const ggml_tensor * t, const ggml_type type) {
     return t != nullptr && t->type == type &&
         t->ne[0] % GGML_CUDA_FA_Q8_CHUNK == 0 &&
+        t->nb[0] == (size_t) ggml_type_size(type);
 }
 
 #define GGML_CUDA_FATTN_KV_NATIVE_ARM(NAME, TYPE)                                                       \
@@ -171,6 +176,8 @@ GGML_CUDA_FATTN_KV_NATIVE_ARM(iq4_nl, GGML_TYPE_IQ4_NL)
 // gemma-4-31B 2068.9 -> 716.9 at ctx 204800).  The conversion itself is free - native bf16 staging
 // measures within 0.2 % of an F16 cache - but dropping the scratch costs ~0.8-2.4 % prefill, growing
 // with the prompt length: the launcher's F16 staging copy is a *dense, normalized* copy of the cache
+// view (nb[1] is 4x the row size for a 4-KV-head model, because the GQA heads are interleaved), and
+// the FA nodes then stage from it, whereas the native path re-reads the interleaved view on every
 // staging pass.  Same trade-off and same decision as V4 (see the block-15 notes in patches/README.md);
 // decode is unaffected (~0.1 %).
 //
@@ -188,6 +195,7 @@ static inline bool ggml_cuda_fattn_kv_bf16_supported(const ggml_tensor * t) {
     if (t->ne[0] % GGML_CUDA_FA_Q8_CHUNK != 0) {
         return false;
     }
+    if (t->nb[0] != (size_t) ggml_type_size(GGML_TYPE_BF16)) {
         return false;
     }
     return true;
@@ -200,6 +208,7 @@ static inline bool ggml_cuda_fattn_kv_bf16_supported(const ggml_tensor * t) {
 // The staging source of one K/V operand, as the launcher and the kernel agree on it: either the
 // launcher staged an F16 copy in the node's scratch, or the kernel reads the raw cache itself.
 enum fattn_kv_native_type : int {
+    FATTN_KV_NATIVE_NONE = 0, // F16-staged data (the usual path)
     FATTN_KV_NATIVE_Q8_0 = 1, // raw q8_0 rows, dequantized while staging the tiles (V4, default)
     FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
     FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)
@@ -265,6 +274,7 @@ constexpr int ggml_cuda_fattn_native_type_from_kernel() {
 
 // Is the DIAGONAL typed instance for this K/V type compiled?  Since D104 a tile/mma instance is a
 // (type_K, type_V) pair, and a dispatcher whose pair was not compiled falls back to f16-f16 WITH the
+// classic F16 conversion -- i.e. both operands need the node's staging scratch.  The scratch sizing
 // guards are the same set, so the two cannot disagree about whether the scratch exists.
 static inline bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
     switch (type) {
@@ -311,6 +321,7 @@ static inline ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const g
 // Upstream's biased launch stages BOTH operands (need_f16 = true) and applies the bias at the KQ level,
 // reason: the native q8_0/q4_0/bf16 tile read (block 15/16's mechanism) does not work with the bias --
 // hs=128 nh=2 gqa=3 kv=768 nb=7 n_stream=2 sinks=1 q8_0 and q4_0, exact-size K/V; forcing the F16 pair,
+// or `GGML_CUDA_FA_KV_NATIVE=0`, reads the CPU result).  The F16 staging path is the one upstream's
 // biased kernels were validated on, and no delivery model is an indexed-bias op, so the native win is
 // The two call sites (the dispatcher and the node's scratch sizing) share this one function, which is
 // what keeps `need_f16_K/V` and the scratch honest (TODO 71).
@@ -514,6 +525,7 @@ static inline int ggml_cuda_fattn_band_passes_band(const int gqa_ratio) {
 // reservation context sets n_kv = kv->get_size()).  It is the right attribute for the crossover -- the cost the
 // band adds is per launch and per KV iteration -- and it is never a function of the query width.  A verify
 // batch can straddle a 256-cell padding boundary and then select a different kernel family for that ONE step
+// (GREEDY-PURITY.md 96/97); the alternative, keying on the cache size, would band a shallow context on a large
 // `-c` and reintroduce the losses this gate exists to remove.  A sliding-window / hybrid model's windowed
 // layers hold n_swa + n_ubatch cells for the whole run, so they are declined at every depth: measured on
 // ricursive 65B (64 of 80 layers windowed at 1024) the unconditional band cost 4.5-5.8 % of decode at d0..d32K.
@@ -595,6 +607,7 @@ static inline bool ggml_cuda_fattn_band_wmma_h256_applies(const ggml_tensor * K,
 
 // Self-contained band predicate shared by the kernel chooser, the ncols dispatcher and launch_fattn,
 // so the three can never disagree (a disagreement would launch the WMMA kernel with ncols2 != 8,
+// whose band fast path is compiled out and whose stream-k split is query-width dependent).
 static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst) {
     if (!ggml_cuda_fattn_band_wmma_enabled()) {
         return false;
@@ -605,6 +618,7 @@ static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_te
     // The band's 2-D launch (gridDim.y = P) has no kv_rows arm: its process_tile calls pass no index
     // list, so the round-robin blocks would stage the wrong K/V rows.  It is RDNA4-only, so this costs
     // nothing anywhere the form was ever validated (NVIDIA, where kv_rows is upstream's); the rows form
+    // falls through to the ordinary stream-k MMA path instead.  See ggml_cuda_get_best_fattn_kernel.
     if (dst->src[5] != nullptr) {
         return false;
     }
@@ -627,6 +641,7 @@ static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_te
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
         }
+        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
             if (t->nb[i] % 16 != 0) {
                 gqa_opt = false;
                 break;

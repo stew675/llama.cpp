@@ -141,6 +141,7 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_pr
 // Q3_K/Q4_K/Q5_K/Q8_0/Q6_K, none of which are FP4, so the activation precision is always Q8_1.
 // Keep that explicit: if an FP4 gate type is ever added, its Q4 (W4A4) arm must be threaded here
 // like ggml_cuda_mul_mat_q_switch_type does for MXFP4/NVFP4 - a hardcoded Q8 would silently
+// disable the Blackwell W4A4 path.  (wip/mmq-prec-gate-fp4.)
 static void ggml_cuda_mul_mat_q_switch_type_gate(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     GGML_ASSERT(prec_src1 == GGML_PREC_Q8);
     switch (args.type_x) {
@@ -164,6 +165,9 @@ static void ggml_cuda_mul_mat_q_switch_type_gate(ggml_backend_cuda_context & ctx
             GGML_ABORT("fatal error: fused gate MMQ not implemented for this type");
             break;
     }
+}
+
+static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, const int cc, const size_t smpbo,
         const ggml_prec prec_src1, const int64_t ncols_opt,
         const bool has_ids, const int64_t nchannels_y, const int64_t ncols_dst, const bool has_gate,
         int & J_best, int & nthreads_best);
@@ -188,6 +192,8 @@ static int ggml_cuda_mmq_get_J_best(
 // mul_mat_q_switch_J into the callers; this is the delivery's shared implementation, carrying
 // block 04's GGML_CUDA_MMQ_J_MAX cap, block 13's RDNA3.5 routed-compact widths and the
 // fused-gate register cap.  `has_ids`/`nchannels_y`/`ncols_dst` drive the routed selection;
+// `has_gate` (the fused gate+up single-kernel path) applies the per-type J cap.
+static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, const int cc, const size_t smpbo,
         const ggml_prec prec_src1, const int64_t ncols_opt,
         const bool has_ids, const int64_t nchannels_y, const int64_t ncols_dst, const bool has_gate,
         int & J_best, int & nthreads_best) {
@@ -292,6 +298,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(mmq_get_q8_1_ds_layout(src0->type) == mmq_get_q8_1_ds_layout(src0s[1]->type));
     // The dispatch (ggml_cuda_try_fuse) excludes the native-FP4 types, so this function always
     // quantizes to Q8_1 and the per-tensor prec handed to ggml_cuda_mul_mat_q_switch_type is Q8.
+    // An FP4 weight here would need the fp4 quantize + scale path this function does not implement;
     // keep the exclusion explicit.  (wip/mmq-prec-gate-fp4.)
     GGML_ASSERT(src0->type    != GGML_TYPE_NVFP4 && src0->type    != GGML_TYPE_MXFP4);
     GGML_ASSERT(src0s[1]->type != GGML_TYPE_NVFP4 && src0s[1]->type != GGML_TYPE_MXFP4);
@@ -313,6 +320,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     if (ids == nullptr) {
         // dense pair (e.g. shared-expert up+gate): one quantize of the shared activation
+        size_t nbytes_src1_q8_1 = ne13*ne12*ne11*ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ;
         int J_best_i[2]        = {0, 0};
         int nthreads_best_i[2] = {0, 0};
         for (int i = 0; i < 2; ++i) {
@@ -324,6 +332,8 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 /*has_ids=*/false, /*nchannels_y=*/1, /*ncols_dst=*/ne11, /*has_gate=*/false,
                 J_best_i[i], nthreads_best_i[i]);
             GGML_ASSERT(J_best_i[i] > 0);
+            const size_t chunk = (size_t) nthreads_best_i[i] * sizeof(int);
+            const size_t pad   = ((size_t) J_best_i[i]*sizeof(block_q8_1_mmq) + chunk - 1)/chunk*chunk;
             nbytes_src1_q8_1 = std::max(nbytes_src1_q8_1,
                 ne13*ne12*ne11*ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ + pad);
         }
@@ -339,6 +349,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         for (int i = 0; i < 2; ++i) {
             const ggml_tensor * src0_i = src0s[i];
             ggml_tensor * dst_i = dsts[i];
+            const size_t ts_src0 = ggml_type_size(src0_i->type);
             const int64_t s01 = src0_i->nb[1] / ts_src0;
             const int64_t s02 = src0_i->nb[2] / ts_src0;
             const int64_t s03 = src0_i->nb[3] / ts_src0;
@@ -367,6 +378,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
     GGML_ASSERT(src0s[0]->ne[2] == src0s[1]->ne[2]);
 
+    // ISOLATION HOOK: run the two muls through the ORIGINAL single-node path (no merge)
     static const bool pair_2x = getenv("GGML_PAIR_2X") != nullptr;
     if (pair_2x) {
         ggml_cuda_mul_mat_q(ctx, src0s[0], src1, ids, dst0, nullptr, nullptr);
@@ -383,6 +395,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), src0s[0]->ne[2] + 1);
 
+    size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ;
     int J_best_i[2]        = {0, 0};
     int nthreads_best_i[2] = {0, 0};
     for (int i = 0; i < 2; ++i) {
@@ -397,6 +410,8 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             /*has_ids=*/true, /*nchannels_y=*/src0_i->ne[2], /*ncols_dst=*/ne_get_rows, /*has_gate=*/false,
             J_best_i[i], nthreads_best_i[i]);
         GGML_ASSERT(J_best_i[i] > 0);
+        const size_t chunk = (size_t) nthreads_best_i[i] * sizeof(int);
+        const size_t pad   = ((size_t) J_best_i[i]*sizeof(block_q8_1_mmq) + chunk - 1)/chunk*chunk;
         nbytes_src1_q8_1 = std::max(nbytes_src1_q8_1,
             ne12*n_expert_used*ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ + pad);
     }
@@ -446,12 +461,14 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     for (int i = 0; i < 2; ++i) {
         const ggml_tensor * src0_i = src0s[i];
         ggml_tensor * dst_i = dsts[i];
+        const size_t ts_src0 = ggml_type_size(src0_i->type);
         const int64_t s01 = src0_i->nb[1] / ts_src0;
         const int64_t s02 = src0_i->nb[2] / ts_src0;
         const int64_t s03 = src0_i->nb[3] / ts_src0;
         const int64_t s1 = dst_i->nb[1] / sizeof(float);
         const int64_t s2 = dst_i->nb[2] / sizeof(float);
         const int64_t s3 = dst_i->nb[3] / sizeof(float);
+        // ncols_opt drives the MMQ tile-size heuristic (smaller ntiles_x wins, the loop stops at
         // the first J that covers the row).  It must be set like ggml_cuda_mul_mat_q does; leaving
         // it 0 made every J give ntiles_x == 0, so the loop picked J=8 (the slowest tile).
         int64_t ncols_opt = ne12;
@@ -1029,6 +1046,7 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
         }
         // TODO #327: the pair reads BOTH expert tables directly, so hand it the arena copies (and the remapped
         // routing) when the cache serves these tables in place.  A mixed/declined answer keeps the graph's
+        // staged copies, i.e. exactly the pre-#327 path.
         ggml_tensor src0_c0, ids_c, src0_c1;
         const moe_cache_serve_status serve = moe_cache_fusion_serve(node, src0, src0_next, node->src[2],
                                                                     ctx.device, ctx.stream(),

@@ -3041,6 +3041,8 @@ private:
                         break; // drop the task
                     }
 
+
+                    // the lazy arm parks above; every other arm saves (and clears) the idle slots here.
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {

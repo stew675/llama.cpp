@@ -64,6 +64,7 @@ file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
 # NOTE (re-base, D104): the delivery's build-order block (hoist the 512-head mma instances to the front
 # of the source list) has no target here any more -- upstream 94a1e4b72 folds every head size into the
 # per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
+# runtime behaviour was carried by it.
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
@@ -218,6 +219,7 @@ endif()
 # Silence the "loop not unrolled" flood from the FlashAttention kernels.
 # AMDGPU clang's loop-unroll pass reports every bare `#pragma unroll` it cannot
 # honour, and `fattn-mma-f16.cuh` has several on runtime-bounded loops (the
+# K/V staging loop and the sparse combine path).  That is upstream noise, but
 # the delivery's native-KV arms instantiate the whole WMMA kernel once per KV
 # type per instance TU, which multiplies it into ~10k warning lines per clean
 # build.  The pragmas are advisory hints, the pass already failed, and the code

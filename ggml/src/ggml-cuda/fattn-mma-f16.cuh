@@ -556,6 +556,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_native(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int el_off, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // The minimum granularity is 16 bytes, i.e. GGML_CUDA_FA_Q8_CHUNK elements.
     constexpr int h2_per_chunk = 16/sizeof(half2);
     static_assert(2*h2_per_chunk == GGML_CUDA_FA_Q8_CHUNK, "bad chunk size");
     const int chunks_per_row = D2 / h2_per_chunk;
@@ -572,6 +573,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_native(
                 break;
             int64_t i_KV;
             if constexpr (use_sparse) {
+                // padded slots gather row 0, the -inf mask removes their contribution
                 const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
                 i_KV = index;
             } else if constexpr (use_indices) {
@@ -585,6 +587,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_native(
 
                 __align__(16) half2 tmp[h2_per_chunk];
                 if ((use_sparse ? i_KV >= 0 : true) && (!oob_check || i < i_sup)) {
+                    const char * const __restrict__ row = KV + (size_t) i_KV*stride_KV;
                     const int el = el_off + k*h2_per_chunk*2;
                     if constexpr (type_KV == GGML_TYPE_Q8_0) {
                         ggml_cuda_fattn_dequantize_q8_0_chunk(row, el, tmp);
@@ -620,6 +623,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_bf16(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int el_off, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // The minimum granularity is 16 bytes, i.e. GGML_CUDA_FA_Q8_CHUNK 2-byte elements.
     constexpr int h2_per_chunk = 16/sizeof(half2);
     static_assert(2*h2_per_chunk == GGML_CUDA_FA_Q8_CHUNK, "bad chunk size");
     const int chunks_per_row = D2 / h2_per_chunk;
@@ -635,6 +639,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_bf16(
                 break;
             int64_t i_KV;
             if constexpr (use_sparse) {
+                // padded slots gather row 0, the -inf mask removes their contribution
                 const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
                 i_KV = index;
             } else if constexpr (use_indices) {
@@ -653,6 +658,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_bf16(
                 if ((use_sparse ? i_KV >= 0 : true) && (!oob_check || i < i_sup)) {
                     // el_off counts elements within the row and a bf16 element is 2 bytes, so the
                     // chunk at (el_off + k*h2_per_chunk*2) starts at 2*el_off + 16*k bytes.
+                    ggml_cuda_memcpy_1<16>(tmp_bf, KV + (size_t) i_KV*stride_KV + (el_off + k*h2_per_chunk*2)*2);
+#pragma unroll
                     for (int l = 0; l < h2_per_chunk; ++l) {
                         tmp[l] = __float22half2_rn(ggml_cuda_cast<float2>(tmp_bf[l]));
                     }
@@ -675,6 +682,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_bf16(
 // `type_KV` is the INSTANCE's K/V type for this operand (D104: the type is compile-time, the arm choice
 // is not).  `kv_native_type` still says whether the launcher handed the raw cache (decode/verify) or an
 // F16 staging copy (prefill) -- that is a per-launch decision, and both arms stay compiled.
+template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse,
          bool use_indices>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_impl(
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
@@ -682,10 +690,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_impl(
         const int kv_native_type) {
     // The launcher's per-operand decision is WHETHER this operand is native; the instance's own type
     // says WHICH arm reads it.  For every pair the host dispatch compiles, the two agree -- the launch
+    // passes the instance's native code as kv_native_kernel, so a mismatched operand reads NONE here
+    // and takes the F16 path below (with the classic conversion the launcher then performs).
     // T-30's structure is untouched: this whole function is the DENSE arm (inlined, `use_indices`
     // false, so `k_VKQ_0 + i` stays affine) and flash_attn_ext_f16_load_tile_rows is the __noinline__
     if (kv_native_type != FATTN_KV_NATIVE_NONE) {
         if constexpr (ggml_cuda_fattn_native_type_from_kernel<type_KV>() != FATTN_KV_NATIVE_NONE) {
+            // V4 / issue #30 item 2: dequantize the raw quantized source instead of reading the F16
             flash_attn_ext_f16_load_tile_native<type_KV, stride_tile, swz, nwarps, nbatch_fa, oob_check, use_sparse, use_indices>
                 (KV_native, tile_KV, D2, stride_KV_native, el_off, k_VKQ_0, i_sup, indices);
             return;
@@ -770,9 +781,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_impl(
         // 4: max  4*16= 64 bytes,  32 half
         // 5: max  2*16= 32 bytes,  16 half
         // 6: max  1*16= 16 bytes,   8 half
+
+// The K/V-rows variant of the tile loader.  `__noinline__` on purpose: it is the rare path (upstream #29510's
 // multi-sequence unified KV, mutually exclusive with sparse -- see the assert in fattn-common.cuh) and letting
 // the compiler inline BOTH specialisations into one loop costs 16 B/thread of scratch and 25 % of the kernel on
 // the shapes that do not use it (TODO #302: 19.6 -> 14.6 ms on 30B-A3B pp512 with the indirection gone).
+template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
 static __device__ __noinline__ void flash_attn_ext_f16_load_tile_rows(
         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
@@ -781,6 +795,7 @@ static __device__ __noinline__ void flash_attn_ext_f16_load_tile_rows(
     flash_attn_ext_f16_load_tile_impl<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, true>
         (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type);
 }
+template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
@@ -802,11 +817,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
         const int32_t * const __restrict__ indices, const kq_derived_t derived) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // branch and must precede the if constexpr chain below: the derived path cannot use cp_async.
+    // The i_sup handling mirrors the packed path exactly (the oob case holds 0.0f out of bounds).
     //
     // Shape mirrors the packed fallback below (two cells per thread step, one half2 store): the first
     // cut of this loop did one cell per step with a scalar half store -- twice the iterations and
+    // unvectorised shared stores for strictly *less* global traffic than the packed path -- and that
     // was a net loss wherever the saved mask bandwidth did not cover it (issue #30: -3.5% PP512 @
     // d98k on gfx1100, -6.0% on a 27B 2-GPU layer split on gfx1201).  The per-cell position does not
+    // depend on the query row, so it is also hoisted out of the j1 loop: the packed path re-reads the
+    // mask for every row, the derived path must not re-read cell_pos for every row.
     // nbatch_fa is a multiple of 32 and <= 256 (static_assert on the config table), so the even `i`
     // never makes `i + 1` leave the tile and no tail handling is needed.
     if (derived.cell_pos != nullptr) {
@@ -956,6 +976,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_band_fetch(
         const int k = c % batch_t::chunks_per_row;
         batch.ok[j] = !oob_check || i < i_sup;
         if (batch.ok[j]) {
+            ggml_cuda_fattn_load_q8_0_chunk(KV + (size_t) (k_VKQ_0 + i)*stride_KV, el_off + k*GGML_CUDA_FA_Q8_CHUNK, batch.raw[j]);
+        }
+    }
 }
 
 template<int stride_tile, int nwarps, int nbatch_fa, int D2>
@@ -1033,6 +1056,8 @@ static constexpr __device__ int flash_attn_ext_f16_band_depth() {
     return 0;
 #endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
 }
+
+template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, ggml_type type_K, ggml_type type_V,
     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
     bool band_fetch_ahead = false, bool band_wide = false>
@@ -1801,6 +1826,7 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 };
 #endif // defined(TURING_MMA_AVAILABLE)
 
+template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, ggml_type type_K, ggml_type type_V,
     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup,
     bool band_fetch_ahead = false, bool band_wide = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
@@ -2617,6 +2643,8 @@ static __global__ void flash_attn_ext_f16(
 
     // V3 derived kq mask: the mask tensor is absent when the host published these instead.
     const kq_derived_t derived = { cell_pos_ptr, tok_lo_ptr, tok_hi_ptr };
+    // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
+    // per (stream, query tile) on the packed path.  See launch_fattn.
     const uint32_t * GGML_CUDA_RESTRICT kq_blocks = kq_blocks_ptr;
     const int  * GGML_CUDA_RESTRICT KV_max        = KV_max_ptr;
     float      * GGML_CUDA_RESTRICT dst            = dst_ptr;
@@ -2676,6 +2704,7 @@ static __global__ void flash_attn_ext_f16(
 
     // The strides arrive divided by the instance's element size (upstream's typed contract).  An mma
     // instance stages half2 tiles for EVERY K/V type (its native arms convert while staging), so the
+    // launch passes half2 as T_K_stride/T_V_stride and these ARE the kernel's own units.
     // half2 (head 96 is 54 bytes), so the native arm addresses rows by byte and the staged tile
     const int stride_K    = s11 / int(sizeof(half2));
     const int stride_V = V_is_K_view ? stride_K : s21 / int(sizeof(half2));
@@ -2717,6 +2746,7 @@ static __global__ void flash_attn_ext_f16(
             const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
             // The packed fully-masked group bitmap of this (Q stream, query tile), when the launcher
             // built one (GGML_CUDA_FA_BAND_SKIP): the round-robin split stays, the masked iterations
+            // in it are skipped.  Same layout the prefill path reads below.
             const uint32_t * kq_blocks_tile = kq_blocks != nullptr && mask != nullptr ?
                 kq_blocks + int64_t(sequence*iter_j + jt)*(((ne11/FATTN_KQ_STRIDE) + 31)/32) : nullptr;
 
@@ -2724,6 +2754,7 @@ static __global__ void flash_attn_ext_f16(
             const int kb0_stop  = iter_k;
             const int kb0_step  = gridDim.y;
 
+            // wip/fa-stage-chunking: the band is a decode/verify path and is never launched with the
             // partial contract (the launcher only sets it for a wide, staged prefill); a device-side
             // assert would not be compiled there, so the band simply ignores it (see the call sites).
 
@@ -2898,6 +2929,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 // translation unit of its own (template-instances/fattn-mma-f16-band-fetch-ahead-*.cu): next to the kernel without it,
 // it changes how the compiler optimizes the code the two share, and with it the compiled code of that kernel (not its
 // results).
+template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool band_wide = false>
 fattn_kernel_t ggml_cuda_flash_attn_ext_mma_f16_band_fetch_ahead_kernel() {
     return flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, false, false, true, band_wide, type_K, type_V>;
 }
@@ -2918,6 +2950,7 @@ extern DECL_FATTN_MMA_F16_BAND_FETCH_AHEAD(256, 256, 8, 8, GGML_TYPE_Q8_0, GGML_
 // same-seed gate and no CPU-referenced op test sees it (the difference is a reordered reduction, ~1e-3
 // relative), so a regression here is made a build error instead of a test failure.  r126's table row for
 // ncols 64 (8 warps, np 2) against the band's ncols 32 row (8 warps, np 4) fails this.
+// 16 = cols_per_warp for the RDNA4 256-dim WMMA tiles (T_B_KQ::I), 32 = the physical wavefront size.
 static_assert([]() constexpr {
     constexpr fattn_mma_config band32 = ggml_cuda_fattn_mma_get_config_rdna(256, 256, 32, false, true, 8, false);
     constexpr fattn_mma_config band64 = ggml_cuda_fattn_mma_get_config_rdna(256, 256, 64, false, true, 8, true);
@@ -2935,6 +2968,7 @@ static_assert([]() constexpr {
 // ggml_cuda_fattn_mma_get_config_rdna) and is dispatched from the band branch in fattn.cu.  It is a
 // separate instantiation because a prefill that shares the instantiation would be compiled with the
 // band's __launch_bounds__ (r126).
+template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool band_wide = false>
 void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * KQV = dst;
     const int id = ggml_cuda_get_device();

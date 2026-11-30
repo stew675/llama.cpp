@@ -25,19 +25,23 @@ size_t ggml_backend_cuda_buffer_type_get_compute_margin_pct(ggml_backend_buffer_
             margin_pct = 0;
         }
     }
+    return (size_t) margin_pct;
 #else
     return 0;
 #endif
 }
 
+// OPEN 2: uniform COMPUTE-buffer chunk size (bytes).  Chunk-quantizing the allocation (+ one spare chunk)
 // absorbs a later graph's growth without a free-then-allocate-larger, and makes workspace and arena memory
 // interchangeable units for the VMM pool.  HIP-only, like the margin above.  `GGML_COMPUTE_BUFFER_CHUNK_MIB`
 // (MiB, default 256) sets it; 0 falls back to the percentage margin.
 size_t ggml_backend_cuda_buffer_type_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
 #if defined(GGML_USE_HIP)
+    static size_t chunk_mib = SIZE_MAX;
     if (chunk_mib == SIZE_MAX) {
         const char * env = getenv("GGML_COMPUTE_BUFFER_CHUNK_MIB");
+        chunk_mib = env != NULL ? (size_t) atoll(env) : 256;
     }
     // Chunk-quantizing the compute buffer (`(ceil(need/C)+1)*C`) exists to keep the SLAB's work region in
     // whole units, so it makes sense only when the slab is in use.  With no slab (a dense model) it just
@@ -47,6 +51,7 @@ size_t ggml_backend_cuda_buffer_type_get_compute_chunk_bytes(ggml_backend_buffer
         return 0;
     }
     // The slab is ARMED before it is attempted: `g_slab_armed` is set by the MoE preflight, and the slab
+    // is created (or declines) at the first compute-buffer allocation.  That allocation's size has to be
     // chosen BEFORE the answer exists, so the chunk applies only once a slab is actually live on this
     // device: the allocation that creates the slab keeps the pre-slab percentage margin, and so does
     // every allocation on a device whose slab declined.  Without this, a decline leaves the armed flag

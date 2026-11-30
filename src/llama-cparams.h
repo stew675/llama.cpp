@@ -14,13 +14,27 @@ struct llama_cparams {
     uint32_t n_ubatch;
     uint32_t n_seq_max;
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
+    uint32_t n_rs_batch;      // largest per-seq batch that can be rolled back into (0 = n_rs_seq + 1)
     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
+                              // (off by default in this delivery: D102 option 1 keeps the snapshot engine live,
+                              //  the replay engine is reachable through LLAMA_RS_REPLAY=1, TODO #401)
     uint32_t n_outputs_max;   // max outputs supported by the context
     uint32_t n_outputs_max_per_seq;
     int32_t  n_threads;       // number of threads to use for generation
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+
+    int32_t  mtp_draft_vocab = 0; // MTP draft vocabulary subset in use by this context (0 = full vocabulary)
+
+    // The delivery's KV-placement options, from `llama_context_params` (first-class since r246, default OFF
+    // since r247):
+    //   spec_draft_kv_window  the MTP draft cache's TRUNCATING window (-1 = auto, 0 = off, N = N cells)
+    //   kv_region_pool        the attendance pool: 0 = off, non-zero = on (size is derived, not a knob)
+    //   kv_resident_cells     the LOSSLESS resident window: -1 = auto (fit), 0 = off, N = N cells
+    int32_t  spec_draft_kv_window = 0;
+    int32_t  kv_region_pool       = 0;
+    int32_t  kv_resident_cells    = 0;
 
     float rope_freq_base;
     float rope_freq_scale;
@@ -40,6 +54,8 @@ struct llama_cparams {
     bool offload_kqv;
     bool flash_attn;
     bool auto_fa;
+    bool kq_mask_derived;      // V3: derive the kq mask in the FA kernel instead of materializing it
+    bool auto_kq_mask_derived; // the derived kq mask still has to be confirmed by the backend probe
     bool kq_mask_pos_2d;       // the caller can submit 2-D (M-RoPE) positions (a multimodal projector)
     int  kq_mask_packed_reserve; // LLAMA_KQ_MASK_PACKED_RESERVE: -1 auto, 0 never, 1 always (issue #238)
     bool fused_lid;          // use fused lightning indexer
@@ -52,9 +68,15 @@ struct llama_cparams {
     bool auto_ftkm;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;
+    bool fused_hc_mix;       // use the fused hyper-connection mixer (qwen4exp decode)
+    bool fused_hc_combine;   // use the fused hyper-connection combine (qwen4exp decode)
     bool no_perf;
     bool op_offload;
     bool kv_unified;
+    bool drop_compute_buffers; // release the wide-prefill compute layout at the prefill->decode transition
+
+    ggml_type type_k;          // KV cache types, as handed to the memory module (the qwen4exp
+    ggml_type type_v;          // QSA arm selection needs to know what the sparse kernel can read)
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs

@@ -658,6 +658,7 @@ static void mul_mat_f_switch_cols_per_block(
 
     // With a compact id list the kernel's column tile is fixed by the seam grid (MMF_IDS_COLS), not by
     // ncols_dst: the list holds one row per (token, slot) occurrence, so an expert's range can be much
+    // wider than the token count.  Upstream (#32065's rework) tiles the whole ids path with the fixed
     // 16-column case; MMF_IDS_COLS is 16, so the two agree and the compact branch is kept explicit.
     const bool compact_ids = ids_data != nullptr && ids_data->ids_src_compact != nullptr;
     const int ncols_case = compact_ids ? MMF_IDS_COLS : (ids ? 16 : ncols_dst);

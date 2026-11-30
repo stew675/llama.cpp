@@ -901,6 +901,7 @@ struct llama_moe_cache::impl {
 
         // upstream relaxation (#33133): `sel` may be a scheduler copy with no source to read the shape from.  When
         // it IS the RESHAPE build_lookup made, cross-check the per-layer record against it, so a stale `n_used`
+        // cannot silently re-interpret the layout: the old assertion pinned [n_used, n_tokens], this keeps the
         if (sel->op == GGML_OP_RESHAPE && sel->src[0] != nullptr) {
             GGML_ASSERT(sel->src[0]->ne[0] == n_used && sel->src[0]->ne[1] == n_tokens);
         }

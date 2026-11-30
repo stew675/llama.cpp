@@ -72,9 +72,11 @@ struct ggml_cuda_graph {
     //                  that is what the guard compares, and it is why a null/non-null source layout can
     //                  be taken for granted when the src run is walked.
     //   `prop_srcs`    the data pointer and geometry of every non-null source, in source index order.
+    //   `prop_src_off` prop_nodes.size() + 1 entries delimiting each node's run in `prop_srcs`.
     struct src_properties {
         const void * data;
         int64_t      ne[GGML_MAX_DIMS];
+        size_t       nb[GGML_MAX_DIMS];
     };
     std::vector<ggml_tensor>    prop_nodes;
     std::vector<uint32_t>       prop_src_off;

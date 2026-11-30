@@ -10,6 +10,7 @@
 // OPT-IN and width-split by design: 1 column keeps the K-split kernel.  With it enabled the delivery's
 // byte-identical greedy contract no longer holds (the accumulation order differs, ~3e-7 relative), which is
 // why the default is off.  Returns false for every case it does not cover (type, shape, GPU, floor); the
+// caller then takes the usual path.
 bool ggml_cuda_mmvq_wmma(ggml_type type, const void * vx, const void * vy, float * dst,
                          int64_t ncols_x, int64_t nrows_x, int64_t stride_row_x, int ncols_dst,
                          int64_t stride_col_y, int64_t stride_col_dst, cudaStream_t stream);

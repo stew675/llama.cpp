@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-region.h"   // the region/pool providers (patch-restructure T5)
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -62,6 +63,29 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 // llama_kv_cache
 //
 
+// LLAMA_KV_N_PAD_PREFILL: a coarser pad for prompt-sized ubatches (see get_n_kv).  The env value is rounded
+// up to a power of two (GGML_PAD is a bit mask); 0 (or an unset value on a single device) turns it off.
+// Default-on only when more than one GPU is in use: a single GPU rebuilds its graph cheaply and the
+// coarser pad only adds masked attention work there (-0.35 % measured on a dense 27B), so the default
+// stays inactive for that shape.  Under -sm tensor the model can be a single Meta device, hence the
+// split-state count as well as the device list.
+static uint32_t kv_n_pad_prefill_default(const llama_model & model) {
+    if (const char * env = getenv("LLAMA_KV_N_PAD_PREFILL")) {
+        const int e = atoi(env);
+        if (e <= 0 || e > (1 << 24)) {
+            return 0;
+        }
+        uint32_t p2 = 1;
+        while (p2 < (uint32_t) e) {
+            p2 <<= 1;
+        }
+        return p2;
+    }
+
+    const bool multi_device = model.get_split_state_ud.n_devices > 1 || model.n_devices() > 1;
+    return multi_device ? 8192u : 0u;
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -79,7 +103,15 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
+             const char *   name_tag,
+                     bool   is_indexer,
+                     bool   v_enabled,
+                     bool   kv_pool_capable,
+                    int32_t kv_pool_cells,
+                     bool   swa_ring) :
     model(model), hparams(hparams), v_trans(v_trans),
+    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max),
+    n_pad_prefill(kv_n_pad_prefill_default(model)), n_swa(n_swa), swa_ring(swa_ring), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -159,6 +191,9 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // patch-restructure T5: the window / attendance-pool placement lives in llama-kv-region.cpp.
+    kv_window_setup(kv_size, type_k, type_v, no_alloc, offload, n_layer, filter, v_enabled,
+                    kv_pool_capable, kv_pool_cells);
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -215,6 +250,9 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            // patch-restructure T5: the windowed KV's buffer type is picked in llama-kv-region.cpp
+            kv_region_buft_pick(dev, buft, __func__);
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -224,7 +262,15 @@ llama_kv_cache::llama_kv_cache(
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
 
+        // patch-restructure T5: the pool's pinned host mirror lives in llama-kv-region.cpp
+        ggml_backend_dev_t dev_layer = nullptr;
+        ggml_context * ctx_kv = kv_pool_mirror_setup(il, ctx, ctx_for_buft, dev_layer);
+
         const bool has_k = true;
+        const bool has_v = !is_mla && v_enabled;
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx_kv, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx_kv, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -233,11 +279,20 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
+            // the views must live in the SAME context as their source (the mirror, in pool mode): a context's
+            // buffers are allocated one buft at a time, and a view of a tensor whose buffer is not allocated
+            // yet is refused by ggml_backend_view_init
+            k_stream.push_back(has_k ? ggml_view_2d(ctx_kv, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx_kv, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+
+        // patch-restructure T5: the compact pool + page table for this layer live in llama-kv-region.cpp
+        kv_pool_layer_tables(ctx, il, type_k, type_v, n_embd_k_gqa, n_embd_v_gqa, dev_layer, has_v,
+                             name_tag);
     }
 
     if (reuse) {
@@ -270,6 +325,9 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
+
+    // patch-restructure T5: the pool's table/counter initialisation and its census live in
+    // llama-kv-region.cpp
 
     {
         const size_t memory_size_k = size_k_bytes();
@@ -418,10 +476,15 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    parked.clear();
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
+        // wip/kv-residency (TODO #118) B-A: the buffer clear zeroes the page table, and 0 is a VALID slot --
+        // so a pooled cache has to put its "not resident" marker back (-1).
+        kv_pool_invalidate();
     }
 }
 
@@ -446,10 +509,16 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
 
+        // patch-restructure T5: the parked-aware scan lives in llama-kv-region.cpp
+        const uint32_t new_head = seq_rm_scan(cells, seq_id, p0, p1);
 
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cells.size() && new_head < head) {
             head = new_head;
+        }
+
+        if (parked.count(seq_id) > 0) {
+            park_refresh();
         }
     } else {
         // match any sequence
@@ -459,6 +528,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
             uint32_t new_head = cells.size();
 
+            const uint32_t i_end = cells.used_max_p1();
+            for (uint32_t i = cells.used_min(); i < i_end; ++i) {
                 if (!cells.pos_in(i, p0, p1)) {
                     continue;
                 }
@@ -475,6 +546,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 head = new_head;
             }
         }
+
+        park_refresh_if_any();
     }
 
     return true;
@@ -488,6 +561,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
     GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
+
+    park_give_up_copy(seq_id_src, seq_id_dst);
 
     const auto s0 = seq_to_stream[seq_id_src];
     const auto s1 = seq_to_stream[seq_id_dst];
@@ -592,6 +667,8 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
             }
         }
     }
+
+    park_refresh_if_any();
 
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != cells.size() && new_head < head) {
@@ -715,11 +792,18 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
+    // patch-restructure T5: the placement walk (pool mirror / windowed / plain) lives in
+    // llama-kv-region.cpp
+    auto ret = kv_memory_breakdown();
+
+    // the rotation constants' buffers (upstream's attn_rot_bufs) are plain device allocations, no placement
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
     }
 
+    return ret;
 }
+
 
 llama_memory_context_ptr llama_kv_cache::init_batch(
             llama_batch_allocr & balloc,
@@ -770,6 +854,10 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
+
+    // patch-restructure T5: giving parking up for a batch that holds a parked sequence lives in
+    // llama-kv-region.cpp
+    park_give_up_batch(ubatches, __func__);
 
     struct state_t {
         slot_info sinfo; // slot info for the ubatch
@@ -1023,11 +1111,18 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         uint32_t head_cur = v_heads[seq_to_stream[seq_id]];
 
+        const uint32_t n_cells = parked.empty() ? cells.size() : park_bound();
+
         // if we have enough unused cells before the current head ->
         //   better to start searching from the beginning of the cache, hoping to fill it
+        if (head_cur > cells.get_used() + 2*n_tokens || head_cur >= n_cells) {
             head_cur = 0;
         }
 
+        if (n_tokens > n_cells) {
+            if (n_cells == cells.size()) {
+                LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
+            }
             return { };
         }
 
@@ -1035,6 +1130,9 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         // for non-continuous slots, we test the tokens one by one
         const uint32_t n_test = cont ? n_tokens : 1;
 
+        // patch-restructure T5: the ring scan and the draft-window fallback live in llama-kv-region.cpp
+        if (!find_slot_ring(ubatch, seq_id, cells, n_cells, n_test, n_tokens, cont, head_cur,
+                            res.idxs[s], __func__)) {
             return { };
         }
     }
@@ -1213,11 +1311,30 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo, uint32_t n_tokens) co
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+    // upstream hardcodes the 256-cell floor now (#31200 removed the n_pad parameter); the delivery adds the
+    // LLAMA_KV_N_PAD_MIN dynamic floor and the LLAMA_KV_N_PAD_PREFILL prefill widening on top of it.
     const uint32_t n_pad = 256;
+    // so fewer captured graphs are invalidated as the context grows (-sm tensor splits each token into ~100 graphs)
+    static const uint32_t n_pad_min = [] { const char * e = getenv("LLAMA_KV_N_PAD_MIN"); return e ? (uint32_t) atoi(e) : 256u; }();
+    // LLAMA_KV_N_PAD_PREFILL: a coarser pad for prompt-sized ubatches (> 64 tokens) once the cache is past
+    // LLAMA_KV_N_PAD_PREFILL_FROM cells (default 4096; compared with the decode-padded occupancy).  Every prompt ubatch grows the cache by its own size, so with the
+    // decode pad n_kv - and the graph - changes at every ubatch and the whole graph is rebuilt (split state, allocation);
+    // a pad several ubatches wide lets consecutive ubatches reuse one graph.  Below the threshold the decode pad stays, so
+    // a model's small-context shortcuts keyed on n_kv (qwen4exp's dense attention for the first ~2051 tokens) still apply.
+    // Decode and verify batches keep the decode pad (a coarse pad there slows every step and changes its numerics).
+    // Default: 8192 on a multi-device split, 0 (off) on a single device; the value is rounded up to a power of two.
+    // Not for training (its graphs assert n_kv == n_tokens).
+    static const uint32_t n_pad_prefill_from = [] { const char * e = getenv("LLAMA_KV_N_PAD_PREFILL_FROM"); return e ? (uint32_t) atoi(e) : 4096u; }();
+    const uint32_t n_pad_cur = std::max(n_pad, n_pad_min);
+    const bool     prefill   = n_tokens > 64 && n_pad_prefill > n_pad_cur;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
+        const uint32_t used = parked.empty() ? cells.used_max_p1() : cells.used_max_p1_below(park_bound());
+        const uint32_t pad  = prefill && GGML_PAD(used, n_pad_cur) > n_pad_prefill_from ? n_pad_prefill : n_pad_cur;
+
+        result = std::max(std::min(cells.size(), std::max(pad, GGML_PAD(used, pad))), result);
     }
 
     return result;
@@ -1319,6 +1436,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
+    auto * k = layers[ikv].k;
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
@@ -1338,6 +1456,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
+    auto * v = layers[ikv].v;
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
@@ -1391,6 +1510,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
     const int32_t ikv = map_layer_ids.at(il);
 
+    ggml_tensor * k = layers[ikv].k;
 
     const int64_t n_embd_head = k_cur->ne[0];
     const int64_t n_head      = k_cur->ne[1];
@@ -1425,6 +1545,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
 
     const int32_t ikv = map_layer_ids.at(il);
 
+    auto * v = layers[ikv].v;
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];
@@ -1511,6 +1632,25 @@ std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
     return res;
 }
 
+uint32_t llama_kv_cache::graph_extra_entries() const {
+    // per rotated tensor: two `llama_mul_mat_hadamard` chains (the rows going into the cache and the
+    // attention result coming out; 3 nodes each - cont/reshape + mul_mat + reshape) plus its rotation
+    // constant as a graph leaf, see build_attn() and init_rotation().  Counted from the tensors that were
+    // really created, so the ctor's predicate (quantized type, head dim % 64, LLAMA_ATTN_ROT_DISABLE) is
+    // not duplicated here.
+    if (n_rot_k == 0 && n_rot_v == 0) {
+        return 0;
+    }
+
+    uint32_t res = 0;
+    for (const auto & layer : layers) {
+        res += layer.k_rot ? 7 : 0;
+        res += layer.v_rot ? 7 : 0;
+    }
+
+    return res;
+}
+
 std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
     std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
     for (const auto & [il, idx] : map_layer_ids) {
@@ -1569,6 +1709,9 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
 }
 
 void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
+    // wip/kv-residency (TODO #118) B-A: a shift rewrites cells in place WITHOUT going through the writers
+    // (`set_rows`), so every residency claim is dropped: the pool pages would otherwise hold unshifted bytes.
+    const_cast<llama_kv_cache *>(this)->kv_pool_invalidate();
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
     int32_t * data = (int32_t *) dst->data;
@@ -1963,6 +2106,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
         for (int32_t g = 0; (size_t) (g + 1)*kpool <= ord.size(); ++g) {
             const auto beg = ord.begin() + g*kpool;
             const auto end = beg + kpool;
+            int32_t k = (int32_t) first.size();
             if (dedup) {
                 members.assign(beg, end);
                 k = pool_of.try_emplace(members, k).first->second;
@@ -2071,6 +2215,7 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
     if (by_order) {
         ord.resize(n_tokens);
         for (uint32_t i = 0; i < n_tokens; ++i) {
+            auto & v = seq_idx[ubatch.seq_id[i][0]];
             ord[i] = v.size();
             v.push_back(i);
         }
@@ -2453,6 +2598,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
+        auto * k = layer.k_stream[cr.strm];
 
         // Write key type
         const int32_t k_type_i = (int32_t) k->type;
@@ -2476,6 +2622,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
+            auto * v = layer.v_stream[cr.strm];
             if (!v) {
                 continue;
             }
@@ -2504,6 +2651,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
+            auto * v = layer.v_stream[cr.strm];
             if (!v) {
                 continue;
             }
@@ -2773,6 +2921,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
+        auto * k = layer.k_stream[strm];
 
         // Read type of key
         int32_t k_type_i_ref;
@@ -2803,6 +2952,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
+            auto * v = layer.v_stream[strm];
             if (!v) {
                 continue;
             }
@@ -2836,6 +2986,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
+            auto * v = layer.v_stream[strm];
             if (!v) {
                 continue;
             }
@@ -2874,6 +3025,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             }
         }
     }
+
+    // wip/kv-residency (TODO #118) B-A: a restore writes cells directly, so no residency claim survives it
+    kv_pool_invalidate();
 
     return true;
 }
@@ -2931,6 +3085,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
+        auto * k = layer.k_stream[strm];
 
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
 
@@ -2948,6 +3103,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
+        auto * v = layer.v_stream[strm];
         if (!v) {
             continue;
         }
@@ -3047,7 +3203,14 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    n_kv      = kv->get_n_kv(sinfos[i_cur], ubatches[i_cur].n_tokens);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+
+    // wip/kv-residency (TODO #117): this is the last point before the graph is built, and `n_kv` is the PADDED
+    // extent its views use -- so it is also exactly the extent the region must have mapped.  Growing to the
+    // used cells instead would leave a kernel reading unmapped VA (a GPU fault, not an error).  The used
+    // extent goes along as the windowed KV's spill boundary (issue #314 F7).
+    kv->grow_regions(n_kv, kv->get_n_kv_used(sinfos[i_cur]));
 
     return true;
 }

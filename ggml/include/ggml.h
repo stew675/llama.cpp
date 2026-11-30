@@ -781,6 +781,8 @@ extern "C" {
             struct ggml_tensor  * a);
 
     // ggml_all_gather with a wire format (op_params[0]): 0 = native, 1 = bf16 (F32 only).  A backend that honours it
+    // (the CUDA copy-engine token-axis gather) stores fp32(bf16(x)) on every device, own slice included, so the
+    // gathered tensor stays identical on all devices; any other path (single backend, generic copies) is plain F32.
     GGML_API struct ggml_tensor * ggml_all_gather_wire(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2492,6 +2494,7 @@ extern "C" {
             struct ggml_tensor  * tbl,
             int                   page_cells);
 
+    // the page size in cells (one QSA indexer block); stored in the op params
     GGML_API void ggml_kv_pool_set_page(
             struct ggml_tensor * a,
             int                   page_cells);
@@ -2525,6 +2528,7 @@ extern "C" {
 
     // Fused indexer block-pool + rms-norm (qwen4exp QSA): replaces the per-op chain
     // get_rows(blk_cells) -> r-slice sum -> scale(1/r) -> rms_norm for the per-token
+    // decode indexer path.  src0 = raw indexer cache [idx_dim, n_kv, n_stream],
     // src1 = blk_cells [r*n_blocks, n_stream], src2 = rms-norm weights [idx_dim];
     // dst = [idx_dim, n_blocks*n_stream, 1], byte-identical to the per-op chain.
 
@@ -2563,6 +2567,7 @@ extern "C" {
             float                 attn_factor,
             float                 beta_fast,
             float                 beta_slow,
+            // derived-cache path (optional, pass NULL for both): src6 = the incremental
             // block-vector pool view [idx_dim, n_blocks, n_stream] (rows < the limit
             // hold pre-normed+rotated vectors and are dotted directly instead of being
             // pooled from the raw cache), src7 = I32 [2*n_stream] host range leaf with
@@ -2738,19 +2743,9 @@ extern "C" {
     // keeps only the final state; when n_tokens < K only slots 0..n_tokens-1 are written.
     // when n_tokens > K only slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
     //
-    // n_rs_batch is the largest per-seq batch that can be rolled back into (0 = unset). Backends
-    // with a chunked prefill kernel may skip writing the snapshots for a batch above this bound,
-    // because such a batch is never rolled back into.
-    //
-    // THE TWO ROLLBACK ENGINES (re-base 261130, decision D102 = option 1, TODO #401).  This entry
-    // point is the delivery's SNAPSHOT form and it is what the delivery ships: `rs_replay` is off by
-    // default, so a rollback restores one of the K snapshots above.  Upstream's REPLAY form is
-    // ggml_gated_delta_net_ext() below; it is compiled and reachable (the A/B arm
-    // LLAMA_RS_REPLAY=1, DIAGNOSTIC.md §35) but it is not the delivery's live path yet -- moving the
-    // delivery onto it is campaign TODO #401, not a re-base step.
-    //
-    // op params: [0] = K, [1] = n_pend (replay only, 0 without), [2] = keep (replay only),
-    //            [3] = n_rs_batch.
+    // op params: [0] = K, [1] = n_pend (replay only, 0 without), [2] = keep (replay only).
+    // The delivery's rollback is the REPLAY form (ggml_gated_delta_net_ext below, campaign TODO #401); the
+    // K-snapshot form is upstream's deprecated one and is kept for upstream's callers and tests.
     GGML_API struct ggml_tensor * ggml_gated_delta_net(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2759,8 +2754,7 @@ extern "C" {
             struct ggml_tensor  * g,
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
-            int64_t               K,
-            int64_t               n_rs_batch);
+            int64_t               K);
 
     // the same op in upstream's REPLAY form: first runs the pending tokens of the previous ubatch, so
     // that a rollback only drops pending tokens instead of restoring a snapshot.
@@ -2771,8 +2765,7 @@ extern "C" {
     //   n_rep   : I32 [n_seqs], number of pending tokens to replay (<= n_pend)
     // the state output is the state after the replay if keep is true, else the final state.
     // op param 1 is n_pend (0 without replay): backends that do not implement the replay reject the op
-    // when it is set.  n_rs_batch is carried here too so both forms write the same op-param slot; a
-    // replay op is always K == 1 and never writes snapshots, so it is unused on this path.
+    // when it is set.  A replay op is always K == 1 and never writes snapshots.
     GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2785,7 +2778,6 @@ extern "C" {
             struct ggml_tensor  * pend_v,
             struct ggml_tensor  * pend_gb,
             struct ggml_tensor  * n_rep,
-            int64_t               n_rs_batch,
             bool                  keep);
 
     // DSA lightning indexer

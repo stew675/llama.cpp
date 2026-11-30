@@ -32,6 +32,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     GGML_ASSERT(b->ne[0] == 1   && b->ne[1] == H_v && b->ne[2] == n_tokens && b->ne[3] == n_seqs);
     GGML_ASSERT(s->ne[0] == S_v && s->ne[1] == S_v && s->ne[2] == H_v      && s->ne[3] == n_seqs);
 
+    // K == 1, no pending inputs: the op carries the final state only and never writes a rollback
+    // snapshot (upstream's K-snapshot form is the deleted snapshot engine, TODO #401)
+    ggml_tensor * result = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, /*K=*/1);
     ggml_tensor * output = ggml_view_4d(ctx0, result,
             S_v, H_v, n_tokens, n_seqs,
             ggml_row_size(result->type, S_v),
@@ -57,6 +60,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
         int                  il) {
     const int64_t n_seqs = ubatch.n_seqs;
 
+    // a rollback depth means the replay engine (the delivery's only one): the conv history row holds the
+    // window plus the pending columns, and the window is rewound past the pending tokens
     if (cparams.rs_replay) {
         return build_conv_state_replay(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il);
     }
@@ -156,8 +161,18 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
     GGML_ASSERT(n_conv <= inp->n_conv);
 
+    // The conv history is READ here and the same row is STORED at the end of this function, so the read
+    // must be a copy -- never the live cache view `build_rs`'s from-cache form returns (see the contract on
+    // `build_rs(inp, ...)`: "expand every reader of the returned tensor before the store into s").  This
+    // function cannot honour that order: it returns before the caller builds the conv node, so the store is
+    // expanded first and the conv convolves its own output window -- invisible while the stored window
+    // columns still hold the old window (a keep ubatch writes the whole row), a wrong answer otherwise
+    // (measured: n_rs_seq 0 -> 1 moved row-0 logits by up to 16, defects `TODO` #423).  `gathered` is the
+    // copy, already materialised by the gather below; a caller-supplied history view is copied the same way.
     if (hist_rows == nullptr) {
-        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
+        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs, nullptr, /*gathered=*/true);
+    } else {
+        hist_rows = ggml_cont(ctx0, hist_rows);
     }
     GGML_ASSERT(hist_rows->ne[0] == conv_states_all->ne[0] && hist_rows->ne[1] == n_seqs);
 
@@ -176,16 +191,39 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
 
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
-    ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
+    ggml_tensor * win = ggml_get_rows(ctx0, hist, win_cols);   // [channels, n_conv, n_seqs]
+    cb(win, "conv_win", il);
 
-    ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+    // The conv input transposed, built the way the snapshot path builds it: only the n_conv-column window is
+    // transposed (a few thousand values, an exact copy) and the dim-0 concat takes the new tokens' transpose as
+    // src1, so the concat writes [n_conv + n_tokens, channels] directly.  Transposing the whole
+    // [channels, n_conv + n_tokens] concat instead is a full-size transposing copy per layer per ubatch: measured
+    // on gfx1201 (27B qwen35 Q8_0, 3 x R9700 tensor split, pp2048) that copy plus the channel-first concat it
+    // needs cost 83 + 58 ms per run, against 106 ms for the whole fused snapshot conv step.
+    ggml_tensor * conv_input = ggml_concat(ctx0,
+            ggml_cont(ctx0, ggml_transpose(ctx0, win)),
+            ggml_transpose(ctx0, x), 0);
     cb(conv_input, "conv_input", il);
 
-    // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
-    const int64_t n_dst = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
+    // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns.
+    // The committed columns are the last n_dst of [window | x], taken straight from their sources (a prefill
+    // commits n_conv columns, i.e. the last n_conv tokens, so the batch is never concatenated only to be
+    // thrown away).
+    const int64_t n_dst     = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
+    const int64_t n_from_x  = std::min<int64_t>(n_seq_tokens, n_dst);
+    const int64_t n_from_w  = n_dst - n_from_x;
 
-    ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
-            (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
+    ggml_tensor * tail = nullptr;
+    if (n_from_w == 0) {
+        tail = ggml_view_3d(ctx0, x, channels, n_from_x, n_seqs, x->nb[1], x->nb[2],
+                (n_seq_tokens - n_from_x)*x->nb[1]);
+    } else {
+        tail = ggml_concat(ctx0,
+                ggml_view_3d(ctx0, win, channels, n_from_w, n_seqs, win->nb[1], win->nb[2],
+                        (n_conv - n_from_w)*win->nb[1]),
+                ggml_view_3d(ctx0, x, channels, n_from_x, n_seqs, x->nb[1], x->nb[2],
+                        (n_seq_tokens - n_from_x)*x->nb[1]), 1);
+    }
     // the rows as [channels, n_blk*n_hist, cells], so that the view of the ubatch cells keeps their strides (-sm tensor)
     ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
     ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
@@ -263,6 +301,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     };
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
+    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
 
     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
             ggml_row_size(result->type, S_v),
@@ -276,7 +315,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
-    store_inputs();
+    // Only a batch that can be rolled back into needs its inputs kept: find_slot() sets
+    // rs_pend = (n_seq_tokens <= n_rs_seq + 1 && n_seq_tokens >= 2) ? n_seq_tokens : 0 -- the same
+    // rule as rs_replay_keep() -- so a 1-token decode or a prefill wider than n_pend would store four
+    // rows per layer that nothing ever replays, and that nothing may replay (a rollback of such a
+    // batch restores nothing, the token count is the state).  Measured on gfx1201, 27B qwen35 Q8_0
+    // (-sm tensor -ts 2,2,2, draft-mtp): the store is one cpy per tensor per layer per ubatch.
+    if (keep) {
+        store_inputs();
+    }
 
     return output;
 }
@@ -295,10 +342,31 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
     }
 
+    // no rollback depth (no speculator needs one): the plain single-state form.  K == 1 and no pending
+    // tokens, so the op is upstream's K == 1 shape (the deleted snapshot engine's K = n_rs_seq + 1 form,
+    // with its per-token states and its `n_rs_batch` bound, is gone -- TODO #401).
+    const auto   kv_head    = inp->mctx->get_head();
 
+    const int64_t S_v          = s->ne[0];
+    const int64_t H_v          = s->ne[2];
+    const int64_t n_seqs       = s->ne[3];
+    const int64_t n_seq_tokens = q->ne[2];
 
+    ggml_tensor * result = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, /*K=*/1);
+    ggml_tensor * output = ggml_view_4d(ctx0, result,
+            S_v, H_v, n_seq_tokens, n_seqs,
+            ggml_row_size(result->type, S_v),
+            ggml_row_size(result->type, S_v * H_v),
+            ggml_row_size(result->type, S_v * H_v * n_seq_tokens), 0);
     cb(output, "attn_output", il);
 
+    ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
+            ggml_row_size(result->type, hparams.n_embd_s()),
+            ggml_row_size(result->type, S_v * H_v * n_seq_tokens * n_seqs));
+
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state,
+            ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
 
     return output;
 }

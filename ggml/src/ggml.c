@@ -1781,6 +1781,7 @@ static struct ggml_object * ggml_new_object(struct ggml_context * ctx, enum ggml
         GGML_LOG_WARN("%s: not enough space in the context's memory pool (needed %zu, available %zu)\n",
                 __func__, cur_end + size_needed + GGML_OBJECT_SIZE, ctx->mem_size);
         GGML_LOG_WARN("%s: ctx %p: requested object type %d size %zu, mem_size = %zu, n_objects = %d, used = %zu\n",
+                __func__, (void *) ctx, (int) type, size, ctx->mem_size, ctx->n_objects, cur_end);
 #ifndef NDEBUG
         GGML_ABORT("not enough space in the context's memory pool");
 #endif
@@ -6057,6 +6058,7 @@ struct ggml_tensor * ggml_indexer_top_k(
         GGML_ASSERT(additive->type == GGML_TYPE_F16 || additive->type == GGML_TYPE_F32);
         GGML_ASSERT(cell_blk->ne[0] == additive->ne[0]);
         GGML_ASSERT(additive->ne[1] == score->ne[1]);
+        // the additive is the kq mask [n_kv, n_tps, 1, n_stream] (the size-1 dim is a
         // no-op stride the kernel reads as 3D) or a 3D bias [n_kv, n_tps, n_stream]
         GGML_ASSERT(additive->ne[2] == score->ne[2] ||
                 (additive->ne[2] == 1 && additive->ne[3] == score->ne[2]));
@@ -6079,6 +6081,7 @@ struct ggml_tensor * ggml_indexer_top_k(
     }
 
     // the block -> cell map: [ratio*n_blocks, n_stream].  optional (the block-level fast
+    // path); when present it must divide evenly into per-block slots so ratio = ne[0]/n_blocks.
     if (blk_cells != NULL) {
         GGML_ASSERT(blk_cells->type == GGML_TYPE_I32);
         GGML_ASSERT(blk_cells->ne[1] == score->ne[2]);
@@ -6152,10 +6155,12 @@ struct ggml_tensor * ggml_indexer_score(
     GGML_ASSERT(k->ne[0] == w->ne[0]);
     GGML_ASSERT(q->ne[0] == k->ne[0]);
     GGML_ASSERT(n_dims <= k->ne[0] && n_dims % 2 == 0);
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_IMROPE);   // the fused kernel's rope path
     GGML_ASSERT(blk_pos->ne[0] == 4 * (blk_cells->ne[0] / r) * k->ne[2]);
     GGML_ASSERT(bias->ne[0] == blk_cells->ne[0] / r);
     GGML_ASSERT(q->ne[1] <= 8);                   // mmvf F32 oracle bound
     GGML_ASSERT(q->ne[2] == k->ne[2]);
+    // derived-cache path: both or neither; the pool must match the block geometry and the
     // range leaf must carry 2*n_stream per-stream limits
     GGML_ASSERT((pool == NULL) == (rng == NULL));
     if (pool != NULL) {
@@ -6166,6 +6171,7 @@ struct ggml_tensor * ggml_indexer_score(
 
     const int64_t n_blocks = blk_cells->ne[0] / r;
 
+    // the fused path is decode-only (n_tokens == 1 -> n_tps == 1); ne[1] is the token-per-stream count
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, 1, k->ne[2]);
 
     result->op     = GGML_OP_INDEXER_SCORE;
@@ -6229,6 +6235,7 @@ struct ggml_tensor * ggml_indexer_fill(
     GGML_ASSERT(blk_cells->ne[0] % r == 0);
     GGML_ASSERT(k->ne[0] == w->ne[0]);
     GGML_ASSERT(n_dims <= k->ne[0] && n_dims % 2 == 0);
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_IMROPE);   // the fused kernel's rope path
     GGML_ASSERT(blk_pos->ne[0] == 4 * (blk_cells->ne[0] / r) * k->ne[2]);
     GGML_ASSERT(rng->ne[0] == 2 * k->ne[2]);      // [from_s..., lim_s...]
     GGML_ASSERT(pool->ne[0] == k->ne[0] && pool->ne[2] == k->ne[2]);
@@ -7078,7 +7085,6 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
         struct ggml_tensor  * pend_gb,
         struct ggml_tensor  * n_rep,
         int64_t               K,
-        int64_t               n_rs_batch,
         bool                  keep) {
     GGML_ASSERT(ggml_is_contiguous_rows(q));
     GGML_ASSERT(ggml_is_contiguous_rows(k));
@@ -7114,7 +7120,6 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     ggml_set_op_params_i32(result, 0, (int32_t) K);
-    ggml_set_op_params_i32(result, 3, (int32_t) n_rs_batch);
 
     result->op     = GGML_OP_GATED_DELTA_NET;
     result->src[0] = q;
@@ -7163,9 +7168,8 @@ struct ggml_tensor * ggml_gated_delta_net_ext(
         struct ggml_tensor  * pend_v,
         struct ggml_tensor  * pend_gb,
         struct ggml_tensor  * n_rep,
-        int64_t               n_rs_batch,
         bool                  keep) {
-    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, 1, n_rs_batch, keep);
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, 1, keep);
 }
 
 struct ggml_tensor * ggml_gated_delta_net(
@@ -7176,9 +7180,8 @@ struct ggml_tensor * ggml_gated_delta_net(
         struct ggml_tensor  * g,
         struct ggml_tensor  * beta,
         struct ggml_tensor  * state,
-        int64_t               K,
-        int64_t               n_rs_batch) {
-    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, n_rs_batch, false);
+        int64_t               K) {
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
 }
 
 // ggml_lightning_indexer

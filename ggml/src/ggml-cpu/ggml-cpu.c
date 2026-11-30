@@ -2229,6 +2229,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                     const int32_t off  = ggml_get_op_params_i32(tensor, 1);
                     const struct ggml_tensor * src = tensor->src[0];
                     GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(tensor));
+                    const size_t offs = (size_t) off * src->nb[axis];
                     GGML_ASSERT(offs + ggml_nbytes(tensor) <= ggml_nbytes(src));
                     memcpy(tensor->data, (const char *) src->data + offs, ggml_nbytes(tensor));
                 }

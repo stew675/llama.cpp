@@ -9,6 +9,7 @@
 // dequantized to F16 while a tile is staged into shared memory); the mask is the
 // base kq_mask and is gathered at the idx positions.
 //
+// Layouts (after the same permutes the dense FA path applies):
 //   q    [n_embd_head_q, n_tps, n_head_q, n_stream]  F32
 //   k    [n_embd_head_k, n_kv,   n_head_kv, n_stream] F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1
 //   v    [n_embd_head_v, n_kv,   n_head_v,  n_stream] F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1

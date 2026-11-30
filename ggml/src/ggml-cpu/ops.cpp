@@ -9807,7 +9807,12 @@ static void ggml_compute_forward_flash_attn_qsa_f32(
     GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
     GGML_TENSOR_LOCALS(int64_t, nei, idx, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbi, idx, nb)
     GGML_TENSOR_LOCALS(int64_t, nem, mask, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbm, mask, nb)
+
+    GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
+
     const int ith = params->ith;
     const int nth = params->nth;
 

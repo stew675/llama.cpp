@@ -68,6 +68,7 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
 // need_f16_V and the allocator's scratch sizing can keep asking ggml_cuda_fattn_tile_type: it is still
 // the one function that says which type BOTH operands are converted to, so the instance it names is
 // always a DIAGONAL pair <type, type>.  (The instance set carries the whole 9x9 product -- the generator
+// emits it, and a mixed K/V cache can be expressed -- but no launcher reaches a mixed pair for this
 // family: the tile kernel reads one K/V type.  optional/0101 does the same.)
 //
 // A pair with no compiled instance (a starved GGML_CUDA_FA_QUANTS) falls back to f16-f16 with the
@@ -86,6 +87,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * V = dst->src[2];
 
     // The one selection function shared with the launcher and the node's scratch sizing (TODO 71).
+    const ggml_type tile_type = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[ggml_cuda_get_device()].cc,
                                                            ggml_flash_attn_ext_has_indexed_bias(dst));
 
     FATTN_TILE_CASE(F16)

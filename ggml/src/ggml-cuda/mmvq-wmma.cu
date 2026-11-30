@@ -7,6 +7,7 @@
 // the tensor cores, so the cost is nearly flat in the column count.
 //
 // SCOPE: this is an OPT-IN kernel family (`--wmma-verify off|auto|N`, alias GGML_CUDA_WMMA_MMVQ, default
+// delivery's byte-identical greedy contract, so it is off by default and NOTHING of the default path
 // changes while it is off; see GREEDY-PURITY.md and ENVIRONMENT.md for the exception and its numbers.
 //
 // MEASURED (r290, 27B UD-Q4_K_M and Q8_0, finite work: llama-batched-bench -npl 1..8, and DFlash2 n=7):
@@ -40,6 +41,7 @@
 //   the smallest win (+3.7..+4.2 % at 8 columns) because its K-split kernel is already 74 % of the perfect
 //   weight-reuse ideal where a K-quant's is 59 %.  Its blocks are 32 elements, not 256, so each format
 //   carries its own per-stride unit (RB) instead of reusing BB.
+// - returns false for every case it does not cover, and the caller takes its usual path.
 #include "mmvq-wmma.cuh"
 #include <cstdlib>
 

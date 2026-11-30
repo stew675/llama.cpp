@@ -61,6 +61,7 @@ void ggml_backend_cuda_stage_release(ggml_backend_t backend, int slot) {
 void * ggml_backend_cuda_stage_buffer(ggml_backend_t backend, int slot, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
+    return cuda_ctx->h2d_stage_buffer(slot, size);
 }
 
 // MoE expert cache: whole-table staging from the cache arena.  Fills the ring slot from the immutable
@@ -69,6 +70,8 @@ void * ggml_backend_cuda_stage_buffer(ggml_backend_t backend, int slot, size_t s
 // cache-managed/usable, so the caller falls back to the plain upload.  Kill switch
 // `GGML_MOE_CACHE_STAGE=0`.  The deferred (in-place) read of the r36 design is not used: `defer` is
 // ignored and the destination is always filled.
+static bool ggml_backend_cuda_stage_from_cache(ggml_backend_cuda_context * cuda_ctx, const void * src, size_t offset,
+        size_t width, size_t stride_src, size_t n_copies, void * dst, ggml_backend_event_t ev, bool defer) {
     GGML_UNUSED(defer);
     if (!moe_cache_enabled()) {
         return false;
@@ -98,6 +101,7 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
     // filling the slot from the arena + the pinned host pool -- so a pooled table is staged without a
     // pageable transfer.  The plain fallback below (a 1-D pageable H2D) stays for a table the cache does
     // not manage; it is legal, only slower.
+    if (ggml_backend_cuda_stage_from_cache(cuda_ctx, data, 0, size, size, 1, dst, ev, /*defer =*/ true)) {
         return;
     }
     cudaStream_t s = cuda_ctx->copy_stream();
@@ -107,6 +111,7 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
     // The engine's answer, through the F1 seam table (a build without it keeps the plain copy below).
     const struct ggml_cuda_moe_cache_ops * ops = ggml_cuda_moe_cache_ops();
     if (ops->upload_pageable != nullptr &&
+        ops->upload_pageable(dst, data, size, s, cuda_ctx->device)) {
         CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
         return;
     }
@@ -115,27 +120,35 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
         if (!warned) {
             warned = true;
             GGML_LOG_WARN("%s: a pool-backed host expert master is being uploaded with a PAGEABLE copy "
+                          "(%zu bytes); this is slow and may tear -- please report\n", __func__, size);
         }
     }
+    CUDA_CHECK(cudaMemcpyAsync(dst, data, size, cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
 }
 
 // wip/tensor-split-expert-split: a split device's slice is strided in the source weight.  Assemble it
 // into the ring slot on the copy stream -- no pageable H2D 2-D copy (pathologically slow on ROCm) and no
 // host-blocking transfer.  Two shapes, chosen by how fine-grained the slice is:
+//   * coarse (`n` small, e.g. ffn_gate/up: one block per expert): gather on the host into pinned staging
 //     and issue ONE 1-D H2D.
 //   * fine (`n` huge, e.g. ffn_down: a block per (n_embd, expert) row, 500k+ of them): a per-block host
+//     gather is hundreds of thousands of `memcpy` calls, so H2D the contiguous range once into the device
+//     scratch and let a device D2D 2-D copy do the compaction.  Prefer the host gather where it is cheap
+//     because it moves only the device's half, while the scratch path moves the whole range.
 bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void * src, size_t offset, size_t width, size_t stride_src, size_t n_copies, ggml_backend_event_t ev, bool src_pinned) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
     // wip/host-expert-master-drop (TODO #55): the caller derives `src_pinned` from the buffer type of the
     // tensor, and a pool-backed host expert master carries its device -- yet its bytes are in the PAGEABLE
     // model mapping.  The 2-D pageable H2D is the pathological ROCm case, so refuse the pinned shape for
+    // any pointer that belongs to a pool-backed master (the host-gather shape below is used instead).
     // Through the F1 seam table: an absent engine answers exactly what its pre-install call did (false).
     const struct ggml_cuda_moe_cache_ops * ops = ggml_cuda_moe_cache_ops();
     if (src_pinned && ops->source_pageable != nullptr && ops->source_pageable(src)) {
         src_pinned = false;
     }
+    const size_t total = width * n_copies;                 // the device's compacted slice
     void * dst = cuda_ctx->h2d_stage_buffer(slot, total);
     if (dst == nullptr) {
         return false;
@@ -147,14 +160,17 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
     // WIP r42 (stage-1 item 2): a pinned source lets the compacted slice be copied straight with one
     // 2-D H2D, moving only `total` bytes instead of the whole contiguous range.  The pageable 2-D H2D
     // was the pathological ROCm case (the campaign's `hipMemcpy2DAsync` fault); this is the pinned
+    // form the source-pinning fix made possible.  `GGML_STAGE_GATHER_SCRATCH=1` forces the old path.
     static const bool force_scratch = [] { const char * e = getenv("GGML_STAGE_GATHER_SCRATCH"); return e != nullptr && atoi(e) != 0; }();
     if (src_pinned && !force_scratch) {
         CUDA_CHECK(cudaMemcpy2DAsync(dst, width, (const char *) src + offset, stride_src, width, n_copies, cudaMemcpyHostToDevice, s));
         CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
         return true;
     }
+    // A host gather when the per-block compaction is cheap (few copies), else stage the whole
     // contiguous range and pick this device's `width`-byte block out of every `stride_src` on the copy
     // stream (the F2D compaction hides with the H2D).
+    // wip/host-expert-master-drop (TODO #55): a POOL-BACKED (pageable) source must use the host gather
     // even when the block count is large: the alternative below is a pageable H2D of the whole range, which
     // ROCm stages through a shared internal bounce (it tears).
     const bool host_gather = n_copies <= 4096 || (ops->source_pageable != nullptr && ops->source_pageable(src));
@@ -165,6 +181,7 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
         }
         // the pinned slot may still be read by the copy that last targeted this ring slot
         CUDA_CHECK(cudaEventSynchronize(cuda_ctx->h2d_pin_ev[slot]));
+        for (size_t i = 0; i < n_copies; ++i) {
             memcpy((char *) pin + i*width, (const char *) src + offset + i*stride_src, width);
         }
         CUDA_CHECK(cudaMemcpyAsync(dst, pin, total, cudaMemcpyHostToDevice, s));
@@ -172,6 +189,7 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
     } else {
         // stage the whole contiguous range, then pick this device's `width`-byte block out of every
         // `stride_src` (the F2D compaction runs on the copy stream, so it hides with the H2D)
+        const size_t whole = stride_src * n_copies;
         void * scratch = cuda_ctx->h2d_scratch(whole);
         if (scratch == nullptr) {
             return false;
@@ -192,6 +210,7 @@ void ggml_backend_cuda_stage_wait(ggml_backend_t backend, ggml_backend_event_t e
 void ggml_backend_cuda_stage_d2d(ggml_backend_t backend, void * dst, const void * src, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
+    CUDA_CHECK(cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
 }
 
 // The per-device H2D calibration cache.  File scope (not function statics) so the read-only peek below can share
@@ -215,6 +234,7 @@ static float cuda_h2d_gbps(int dev) {
     done[dev] = true;
     bw[dev] = 0.0f;
 
+    const size_t sz = 512u << 20;
     void * h = malloc(sz);
     void * d = nullptr;
     // it from the slab's arena (allocated before the cache sizes itself, then freed) removes a 512 MiB
@@ -274,6 +294,7 @@ float ggml_cuda_device_h2d_gbps(int device) {
     return g_h2d_bw[device];
 }
 
+// issue #388/#389: the STAGED FILL's effective rate at the size it actually moves.
 //
 // The 512 MiB calibration above measures the link's ceiling, and the transport policy was written against it.
 // A staged fill does not move 512 MiB: it issues one DMA per host RUN of experts (~1.6-1.9 MiB on this model
@@ -281,11 +302,14 @@ float ggml_cuda_device_h2d_gbps(int device) {
 // a fill achieves is `piece / (latency + piece/bandwidth)` -- the reporter's box reads 175 us for 1 MiB where
 // this one reads 81 us, while their 512 MiB rates differ by only 8 % (12.5-13.3 against 14.4 GB/s).  Two boxes
 // with the same ceiling therefore fill at 8.1 and 13.4 GB/s, and that difference is what decides whether a fill
+// can hide behind a prefill's compute (issue #388: on the slow box the fill is the critical path, so staging
+// loses to the gather even at a fill/gather volume ratio of 1.1).
 //
 // The probe is small (a 2 MiB pinned source, `GGML_SCHED_STAGE_FILL_MIB`) and FORCED, because its consumer -- the
 // the scheduler's lazy 512 MiB calibration.  The buffers are allocated and released inside the call: 4 MiB of
 // transient VRAM, no slab interaction (there is no slab yet), no retained allocation.
 static float g_h2d_fill_bw[GGML_CUDA_MAX_DEVICES];
+static size_t g_h2d_fill_piece[GGML_CUDA_MAX_DEVICES] = {};
 
 float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
@@ -351,6 +375,7 @@ bool ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tenso
     return moe_cache_update_host(weight, weight_cpy, ids, n_used, n_tok, ids_nb0, ids_nb1, ctx->stream(), ctx->device, slice_off, split_axis, slices, n_slices);
 }
 
+// Session 7 identity fast path (see moe-expert-cache.h).  Called by the scheduler before it reads the
 // routing ids back to the host: a true lets it skip the readback, the full device synchronize it forces,
 // the used-expert pruning and the copy, because the consumer reads the compact arena with the raw ids.
 bool ggml_backend_cuda_moe_cache_take_over(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, int64_t n_tok) {
@@ -359,7 +384,9 @@ bool ggml_backend_cuda_moe_cache_take_over(ggml_backend_t backend, const ggml_te
 }
 
 // TODO #133: the side-effect-free pre-staging query (see the iface comment).  Answers for the host master
+// wip/apu-expert-gtt P5: the tier's prefill-band fill path (see `moe_cache_prefill_stream`).  Runs on the
 // backend's COMPUTE stream: that is the stream that read `input_cpy` for the previous ubatch, so the write needs
+// no cross-stream event (exactly like the device gather below), and the fills then overlap the split's compute.
 bool ggml_backend_cuda_moe_cache_prefill_stream(ggml_backend_t backend, const ggml_tensor * weight,
         const ggml_tensor * weight_cpy, const void * used, int64_t n_expert, int64_t n_tok) {
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
@@ -375,7 +402,9 @@ bool ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_ten
     return ops->serves_in_place != nullptr && ops->serves_in_place(weight, n_tok, ctx->device);
 }
 
+// B2: device-side host-weight expert gather for an offloaded `MUL_MAT_ID` prefill (see the iface comment).
 bool ggml_backend_cuda_moe_cache_register(ggml_backend_t backend, const struct ggml_tensor * weight,
+        const struct ggml_tensor * weight_cpy, size_t slice_off, int split_axis,
         const struct ggml_backend_moe_slice * slices, int n_slices) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);   // issue #294: the scheduler leaves another split's device current
@@ -436,6 +465,7 @@ size_t ggml_backend_cuda_fattn_stage_bound(ggml_backend_t backend, int type_k, i
     if (ops->fattn_kv_pair_native_host(cc, (ggml_type) type_k, (ggml_type) type_v)) {
         return 0;   // nothing is ever converted, so the arena stays empty
     }
+    const size_t cap = ggml_cuda_fattn_stage_max_bytes();
     if (cap == 0) {
         return SIZE_MAX;
     }

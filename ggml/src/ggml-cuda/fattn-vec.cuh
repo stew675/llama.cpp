@@ -44,6 +44,7 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
                             // V3 derived kq mask: not implemented in this kernel (it is only selected for
+                            // batches with n_tps <= 8, which keep the packed mask).
                             const int *, const int *, const int *,
                             const int, const int,
                             // wip/fa-stage-chunking (TODO #114): MMA-prefill only.

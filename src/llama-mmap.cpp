@@ -706,10 +706,12 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+    int fd = -1;   // r273: kept so a released range's page-cache copy can be dropped (see `unmap_fragment`)
 
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
         int fd = file->file_id();
+        this->fd = fd;   // r273: retained for the post-unmap DONTNEED
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
@@ -781,8 +783,38 @@ struct llama_mmap::impl {
         GGML_ASSERT(last % page_size == 0);
         GGML_ASSERT(last > first);
 
+        // Only munmap the parts that are still mapped: a tensor whose data has been uploaded to a
+        // device is unmapped as soon as it is loaded, so the final offload cleanup must not munmap
+        // the same range twice (munmap of an unmapped range fails) and must keep the fragments
+        // pointing into the mapping intact.
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
+            const size_t lo = std::max(frag.first, first);
+            const size_t hi = std::min(frag.second, last);
+            if (lo < hi) {
+                if (munmap((char *) addr + lo, hi - lo)) {
+                    LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+                }
+#ifdef __linux__
+                // r273: drop the page-cache copy of a tensor that has just been uploaded to a device and
+                // UNMAPPED.  It is read exactly once and never again, so those pages are pure overhead next
+                // to the device copy -- and while the range was MAPPED, `posix_fadvise` could not drop them at
+                // all (it skips mapped pages, which is why the delivered path left them to reclaim).  This is
+                // the cheap half of "do not flush the system page cache for weights that are already placed":
+                // the release is per tensor and already exists, the drop just was not asked for.  It does not
+                // change the read transport (a mapped upload stays mapped and fast); it removes what is left
+                // behind afterwards.  `MOE_LAZY`/host-expert tensors never reach here (they are not released).
+                if (fd >= 0 && posix_fadvise(fd, (off_t) lo, (off_t) (hi - lo), POSIX_FADV_DONTNEED)) {
+                    LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_DONTNEED) failed: %s\n",
+                            strerror(errno));
+                }
+#endif
+                if (frag.first < first) {
+                    new_mapped_fragments.emplace_back(frag.first, first);
+                }
+                if (frag.second > last) {
+                    new_mapped_fragments.emplace_back(last, frag.second);
+                }
             } else {
                 new_mapped_fragments.push_back(frag);
             }
@@ -850,6 +882,24 @@ struct llama_mmap::impl {
     }
 
     void unmap_fragment(size_t first, size_t last) {
+        // A view cannot be unmapped in part, so drop the range's pages from the working set
+        // instead: the range has been copied to a device (or a non-mapping host buffer), and
+        // its clean file pages otherwise stay resident next to that copy for as long as the
+        // process lives.  VirtualUnlock on pages that are not locked does exactly that (and
+        // reports ERROR_NOT_LOCKED); the pages move to the standby list.
+        static const size_t page_size = [] {
+            SYSTEM_INFO info;
+            GetSystemInfo(&info);
+            return (size_t) info.dwPageSize;
+        }();
+        first = (first + page_size - 1) / page_size * page_size;
+        last  = std::min(last, size) / page_size * page_size;
+        if (last <= first) {
+            return;
+        }
+        if (!VirtualUnlock((char *) addr + first, last - first) && GetLastError() != ERROR_NOT_LOCKED) {
+            LLAMA_LOG_WARN("warning: VirtualUnlock failed: %s\n", llama_format_win_err(GetLastError()).c_str());
+        }
     }
 
     ~impl() {
@@ -911,6 +961,8 @@ struct llama_mlock::impl {
         return (size_t) sysconf(_SC_PAGESIZE);
     }
 
+    bool raw_lock(const void * addr_l, size_t size_l) const {
+        if (!mlock(addr_l, size_l)) {
             return true;
         }
 
@@ -934,11 +986,13 @@ struct llama_mlock::impl {
         if (suggest && getrlimit(RLIMIT_MEMLOCK, &lock_limit)) {
             suggest = false;
         }
+        if (suggest && ((uint64_t)lock_limit.rlim_max > (uint64_t)lock_limit.rlim_cur + size_l)) {
             suggest = false;
         }
 #endif
 
         LLAMA_LOG_WARN("warning: failed to mlock %zu-byte buffer (after previously locking %zu bytes): %s\n%s",
+                size_l, this->size, errmsg, suggest ? MLOCK_SUGGESTION : "");
         return false;
     }
 
@@ -954,6 +1008,7 @@ struct llama_mlock::impl {
         return (size_t) si.dwPageSize;
     }
 
+    bool raw_lock(void * ptr, size_t len) const {
         for (int tries = 1; ; tries++) {
             if (VirtualLock(ptr, len)) {
                 return true;
@@ -992,6 +1047,7 @@ struct llama_mlock::impl {
         return (size_t) 65536;
     }
 
+    bool raw_lock(const void * addr, size_t len) const {
         LLAMA_LOG_WARN("warning: mlock not supported on this system\n");
         return false;
     }
@@ -1022,6 +1078,26 @@ struct llama_mlock::impl {
         }
     }
 
+    // one range at a time, so a range that must stay unlocked can be left out (see the header); `size` counts
+    // the bytes pinned, which is what the caller reports
+    void lock_range(size_t offset, size_t len) {
+        GGML_ASSERT(addr);
+        if (failed_already || len == 0) {
+            return;
+        }
+        size_t granularity = lock_granularity();
+        const size_t first = offset & ~(granularity - 1);
+        const size_t last  = (offset + len + granularity - 1) & ~(granularity - 1);
+        if (last <= first) {
+            return;
+        }
+        if (raw_lock((uint8_t *) addr + first, last - first)) {
+            size += last - first;
+        } else {
+            failed_already = true;
+        }
+    }
+
     void * addr;
     size_t size;
 
@@ -1033,9 +1109,17 @@ llama_mlock::~llama_mlock() = default;
 
 void llama_mlock::init(void * ptr) { pimpl->init(ptr); }
 void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
+void llama_mlock::lock_range(size_t offset, size_t len) { pimpl->lock_range(offset, len); }
 size_t llama_mlock::size() const { return pimpl->size; }
 
+// Release the pin without dropping the pages: `munlock` only clears the VM_LOCKED flag, so everything the
+// mlock pulled in stays in the page cache and stays hot -- it just becomes reclaimable again, which is what a
+// box that is over-committed (a full expert arena + the model mapping beside a multi-GiB lazy table) needs.
 void llama_mlock::release() {
+    if (pimpl->size > 0) {
+        impl::raw_unlock((uint8_t *) pimpl->addr, pimpl->size);
+        pimpl->size = 0;
+    }
 }
 size_t llama_mlock::granularity() { return impl::lock_granularity(); }
 
@@ -1059,6 +1143,7 @@ void llama_prefetch(llama_memory_ranges mr) {
     }
 
     static const long page_size = [] {
+        SYSTEM_INFO info;
         GetSystemInfo(&info);
         return (long) info.dwPageSize;
     }();

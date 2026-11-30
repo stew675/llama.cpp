@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 #include <cstdio>
@@ -24,6 +25,9 @@ struct llama_file {
 
     size_t tell() const;
     size_t size() const;
+
+    // the path this file was opened from (`"(file*)"` for a FILE* handle).  Used by the host-expert
+    // DIO pool (wip/host-expert-dio-cache) to reopen the GGUF with O_DIRECT after the loader is gone.
     const std::string & path() const;
 
     int file_id() const; // fileno overload
@@ -73,8 +77,23 @@ struct llama_mlock {
     void init(void * ptr);
     void grow_to(size_t target_size);
 
+    // Lock [offset, offset+len) of the range `init` was given, independently of the contiguous grow_to()
+    // sweep.  grow_to() locks everything from the start of the mapping up to its target, which is the right
+    // UNLOCKED -- the `-lme` host-expert holes, which are pageable by contract and are the reason the tier
+    // fits at all (TODO #333).  Granularity-aligned outwards, like grow_to(); the two modes are not mixed
+    // on one object.  `size()` is the pinned byte count in both modes.
+    void lock_range(size_t offset, size_t len);
+
+    // bytes actually locked (0 if the last grow_to failed); a short value means the range is not
+    // held resident and the pages are ordinary reclaimable page cache
+    size_t size() const;
+
+    // munlock the range but KEEP it resident: the pages stay in the page cache (hot) and become
+    // reclaimable again.  Used to let a multi-GiB `--lazy-mode mlock` table squeeze the rest of the box
+    // once, while it is being populated, and then not hold the memory hostage for the whole run.
     void release();
 
+    // the granularity mlock()/VirtualLock() works at: the address must be a multiple of it
     static size_t granularity();
 
     static const bool SUPPORTED;
