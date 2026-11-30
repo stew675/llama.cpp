@@ -290,6 +290,8 @@ extern "C" {
         // skip the readback, the full device synchronize it forces, the used-expert pruning and the
         // copy.  The Meta backend forwards to each simple backend and returns true only if every device
         // took over.
+        bool (*moe_cache_take_over)(ggml_backend_t backend, const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, int64_t n_tok);
+
         // prefill.  Copy only the routed experts from the host master (`weight`) into the device tensor
         // the op reads (`weight_cpy`), reading the routing (`ids`, device, strided) on the device.  Lets
         // the scheduler skip the per-op ids readback + full device synchronize it forces.  `slice_off`/
@@ -332,6 +334,8 @@ extern "C" {
         // a warmup, because the Meta update hook declines every prefill width.
         // NULL, or false for a device with no host expert tables (dense models, `-ncmoe 0`), leaves the
         // scheduler untouched.  APPENDED so the other backends' positional initializers stay valid (NULL).
+        bool (*moe_cache_pending)(ggml_backend_t backend);
+
         // MoE expert cache: geometry-only registration of a routed host-expert table (no routing needed,
         // idempotent).  `slice_off`/`split_axis`/`slices` are THIS device's slice geometry (0/-1/NULL for
         // an unsplit table); the Meta backend derives them per device from its split state and forwards, so
@@ -344,6 +348,7 @@ extern "C" {
         // expert at its own index, so above the decode band the op can read it directly instead of the
         // scheduler staging the whole table into a ring slot and D2D-ing it into `input_cpy` -- measured on
         // three RDNA4 GPUs, 35B-A3B Q8_0 `-ncmoe 48 -ub 2048`, `-sm tensor`: 1489.6 -> 3.8 k t/s prefill.
+        // Side-effect free (unlike `moe_cache_take_over`, which publishes the alias and bumps the cache's
         // write sequence, and which `moe_cache_stage_table` reads to decide whether its snapshot is stale),
         // below will succeed.  NULL = never in place.  APPENDED at the very end.
         bool (*moe_cache_in_place)(ggml_backend_t backend, const struct ggml_tensor * weight,
@@ -380,6 +385,7 @@ extern "C" {
         // positional initializers are the ABI contract: a member inserted in the MIDDLE silently shifts every row
         // after it in a backend that does not list it, and `ggml_backend_cpu_i` / `ggml_backend_rpc_interface` do
         // not.
+        void (*moe_cache_residency)(ggml_backend_t backend, int64_t * covered, int64_t * host,
                                     int64_t * gather_read);
     };
 
@@ -460,6 +466,8 @@ extern "C" {
         // released and the narrow one re-reserved, so the stood-down tables can be re-allocated (the
         // survivors were never freed).  Returns true when anything was re-armed.  Appended like the
         // fields above, so every backend that does not set it is zero-initialized.
+        bool (*moe_cache_rearm)(ggml_backend_dev_t dev);
+
         // (0 when the device has no slab).  The reserve is sized for the WIDEST graph the parameters
         // allow and the work region holds it until a drop releases it; this lets the context tell whether
         // the live region is still wider than the narrow layout the workload actually settled on, so the
@@ -490,6 +498,7 @@ extern "C" {
         // on-disk source of a host-resident expert tensor.  Routed through the device API so libllama
         // does not forward-declare a ggml-cuda symbol (issue #130).  Appended like the fields above,
         // so every backend that does not set them is zero-initialized.
+        void (*moe_cache_set_host_pool)(ggml_backend_dev_t dev, bool on);
         // (optional) allocate this context's COMPUTE buffers outside the slab and without the chunk
         // quantization: for a buffer the slab never serves (the MTP draft's second scheduler).  Appended like
         // the fields above, so backends that do not set it are zero-initialized.
@@ -528,6 +537,7 @@ extern "C" {
         // (optional) r143: the model that registered this device's host-resident expert tables is being
         // freed, so drop them before its host masters go (`llama_model_free`).  Without it the deferred
         // arena sizing -- which fills EVERY registered table -- reads a freed master: a host memcpy SIGSEGV
+        // in `fill_slot_from_host` (measured: Flash-Next GSQ, 2 GPU `-sm layer -ts 59,41 -ncmoe 24`, the
         // second llama-bench test, which reloads the model because its params differ).  APPENDED at the very
         // end for the positional-initializer reason above; zero-initialized for backends that do not set it.
         void (*moe_cache_forget)(ggml_backend_dev_t dev);
@@ -545,6 +555,8 @@ extern "C" {
         // `MOE_HOST_POOL_DIO=0|1` still forces either arm.  APPENDED at the very end for the
         // positional-initializer reason above; zero-initialized for backends that do not set it (a backend
         // that never answers leaves the pool on its own default).
+        void (*moe_cache_set_host_fill_mode)(ggml_backend_dev_t dev, int direct);
+
         // (optional) wip/apu-expert-gtt P2: the GTT EXPERT STORE -- a UMA-only resident expert tier (one
         // registered anonymous region, `mmap` + MADV_HUGEPAGE + `cudaHostRegister(Mapped|ReadOnly)`, sliced into
         // per-(tensor, expert) slots) that the resident MoE expert tables are placed in and that `MUL_MAT_ID`

@@ -69,6 +69,7 @@ struct llama_model_loader {
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
+    static const int TENSOR_NO_SCALE        = 1 << 7; // this weight takes no dequantization scale
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -79,6 +80,9 @@ struct llama_model_loader {
 
     bool use_mmap = false;
     bool use_direct_io = false;
+    void plan_host_expert_placement(int n_layer_trunk);
+
+    void report_host_expert_placement();
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;

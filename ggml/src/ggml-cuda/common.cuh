@@ -2999,6 +2999,7 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 // Whether a dense MUL_MAT over a quantized src0 will run as MMQ (defined in ggml-cuda.cu).
 bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
+// Upstream a38695013 moved the weight scale onto the matmul (ggml_mul_mat_ext; ggml_get_src_scale() is
 // src[2+i] for MUL_MAT and src[3+i] for MUL_MAT_ID).  The delivery's fused arms (mmvq/mmq/mvf/MMB gate+up,
 // the +bias and +MUL folds) do not thread it into their kernels, so a SCALED matmul is not fused here: the
 // row).  Every validated model here is unscaled, so this costs the delivery nothing; threading the scale into

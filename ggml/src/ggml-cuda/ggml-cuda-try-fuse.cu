@@ -24,14 +24,18 @@ bool ggml_cuda_gdn_conv_gather_deferrable(const ggml_cgraph * cgraph, int node_i
         //check RESHAPE->SUM_ROWS->CLAMP|SCALE->DIV->RESHAPE
         const bool          is_clamp = denom->op == GGML_OP_CLAMP;
         const bool          is_bias  = denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
+            args.norm = false;
             return true;
         }
+        args.norm_bias = is_bias;
+        node_idx++;
 static bool ggml_cuda_kv_fold_type_ok(const ggml_type t, const int warp_size) {
 static int ggml_cuda_qk_pair_k_at(const ggml_cgraph * cgraph, const int i, const bool allow) {
 static int ggml_cuda_fa_had_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
 static int ggml_cuda_gdn_norm_gate_skip(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
     const ggml_tensor *     denom;  // CLAMP, or SCALE(sum + bias) -- upstream 51ab45e3c
         const ggml_tensor * denom   = nullptr;
+                                        args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
 static const ggml_tensor * ggml_cuda_get_mul_mat_scale(const ggml_tensor * scale_node, const ggml_tensor * mm_node) {
 static int ggml_cuda_tq_try_fuse(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i) {
 // fused op chains of the Inkling 2 graph (inkling2.cuh, ggml_cuda_op_l2_clip)
@@ -42,6 +46,8 @@ static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor *
     const char * a1 = a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
     const char * b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
 static bool ggml_cuda_can_bcast_to(const ggml_tensor * src, const ggml_tensor * dst, int first_dim) {
+
+// [MUL by a per-column weight] -> L2_NORM -> SCALE [-> MUL by a per-channel/sample factor]
 static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const bool          has_w = node->op == GGML_OP_MUL;
     if (!has_w && node->op != GGML_OP_L2_NORM) {
@@ -261,6 +267,29 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
             }
 
     ggml_cuda_short_conv_args args = {};
+    args.past         = (const float *) past->data;
+    args.past_s1      = past->nb[1]/sizeof(float);
+    args.past_s2      = past->nb[2]/sizeof(float);
+    args.cur          = (const float *) cur->data;
+    args.w            = (const float *) w->data;
+    args.dyn          = dyn ? (const float *) dyn->data : nullptr;
+    args.dyn_s1       = dyn ? dyn->nb[1]/sizeof(float) : 0;
+    args.n_heads      = n_heads;
+    args.res          = resid ? (const float *) resid->data : nullptr;
+    args.dst          = (float *) dst->data;
+    args.state_slot_s = slot_s;
+    args.state_ch_s   = ch_s;
+    args.state_seq_s  = seq_s;
+    args.kw           = kw;
+    args.run          = cur_in_place || Ts <= 8 ? Ts : 1;
+    args.C            = C;
+    args.K            = K;
+    args.Ts           = Ts;
+    args.S            = S;
+    args.scale        = ggml_get_op_params_f32(sc, 0);
+    args.bias         = ggml_get_op_params_f32(sc, 1);
+
+    ggml_cuda_op_short_conv(*cuda_ctx, args);
 
 static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
             if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i)) {
@@ -281,10 +310,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // behind the delivery's ordering-critical early-outs above, as upstream places it behind its own.
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
+    // gate + up + GLU, with and without a bias on both lanes.  The weight-scale variants are gone: the scale
+    // is a MUL_MAT operand since upstream a38695013 and a scaled pair is declined below.
+            // a scaled gate/up pair is NOT fused here: the weight scale is a MUL_MAT operand since upstream
             // a38695013 and these blocks do not thread it into fusion_data, so fusing would drop it.  The plain
+            // upstream a38695013: for a dense MUL_MAT src[2] is the weight scale, not ids
             if (ggml_get_src_scale(gate, 0) || ggml_get_src_scale(up, 0)) {
                 continue;
             }
+            // upstream a38695013: for a dense MUL_MAT src[2] is the weight scale, not ids
             const ggml_tensor * ids  = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+            // upstream a38695013: for a dense MUL_MAT src[2] is the weight scale, not ids
             const ggml_tensor * ids  = mm_node->op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;
+        // upstream a38695013: for a dense MUL_MAT src[2] is the weight scale, not ids
         const ggml_tensor * ids  = mm_node->op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;

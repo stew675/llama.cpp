@@ -935,7 +935,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // the tile and vec kernels implement the indexed bias, the mma kernel does not
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        // the cache type it was instantiated for); neither follows a rows list, which is the delivery's
+        // carrying rows (dst->src[5]) is therefore refused here rather than served by an unmeasured
         // arm: the op takes the CPU backend (ggml_cuda_flash_attn_ext_supported -> false), exactly as a
+        // rows op with no MMA arm does.  The combination is an opt-in one (LLAMA_KV_ROWS_DISABLE=0) no
         // delivery model reaches.
         if (dst->src[5] != nullptr) {
             return BEST_FATTN_KERNEL_NONE;
@@ -1128,6 +1131,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // band use TILE, matching the WMMA guard above and the ntiles_dst_eff fix in launch_fattn.
     // Cost, measured 3x gfx1201, q8_0 KV: tg128 -0.5..-0.9%, pp512 -0.2% (within noise on the
     // 4B, -0.2% on the 27B); MTP acceptance is bit-identical (the verify widths did not move).
+    // the DKQ = 576 tile dispatch takes ncols2 = 16 (ratio % 16) or ncols2 = 4 (ratio % 4) and has no
     return tile_kernel;
 }
 
