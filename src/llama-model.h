@@ -1024,6 +1024,8 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    size_t max_host_weight_tensor_bytes() const;
+
     size_t max_host_expert_slice_bytes() const;
 
     // total number of parameters in the model

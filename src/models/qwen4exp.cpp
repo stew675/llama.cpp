@@ -92,6 +92,7 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
     return false;
 }
     }();
+static bool qsa_derived_vis_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_kv) {
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {

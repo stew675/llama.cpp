@@ -2893,6 +2893,7 @@ static bool sched_pipe_on(void) {
 // when the arena cannot hold a good working set.
 //
 // So: the number comes from the RESIDENCY RULE in the backend that owns the slab
+// (`ggml_cuda_moe_transport_decide`, run when the expert cache's arena settles), read through the existing
 // generic device hook (`slab_stage_slots`, which the CUDA backend answers with its own decided count) so this
 // layer keeps no copy of it -- the SAME number sizes the transport region and the Meta backend's ring depth.
 // This function only chooses the FALLBACK for a transport that is not slab-backed (plain `cudaMalloc` slots),
@@ -2923,6 +2924,7 @@ static int sched_pipe_free_vram_rule(ggml_backend_sched_t sched) {
 // prints it, and it must not claim the residency rule for a transport that is not slab-backed.
 static int sched_pipe_choose_bufs(ggml_backend_sched_t sched, const char ** source) {
     // A slab-backed transport owns the number (its region is carved for exactly this many buffers, so a
+    // disagreement is not a slower run, it is a refused fill: `ggml_cuda_slab_arena_alloc_transient` refuses
     // what the region was not sized for, and every staged input falls back to the serial upload).  The hook
     // already carries the user's override, so nothing here reads the environment.
     int slab_depth = 0;   // the MINIMUM across staged devices: on a split every device must own a slot
@@ -3408,6 +3410,9 @@ static ggml_backend_event_t ggml_backend_sched_next_copy_event(ggml_backend_sche
     }
     return ev;
 }
+
+// returns true if the copy is reading asynchronously from host memory; the caller must then synchronize the
+// split backend before that host memory is reused (upstream 62d6c8cb3, D103)
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input, ggml_backend_sched_copy_state & st) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -3428,6 +3433,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     auto & ids             = st.ids;
     auto & used_ids        = st.used_ids;
 
+    // `events[..][..] == NULL` means no in-flight graph is using that copy slot, so it needs no synchronize here
     // (the caller synchronizes the split backend after the input pass).  With pipeline parallelism the events
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
@@ -4232,6 +4238,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
         // The per-backend events make the wait before a split's inputs are overwritten an in-stream
         // event wait instead of a FULL device synchronize.  Ported from the reporter's PR #51 and
+        // defaulted ON at r26: with a single graph copy the full synchronize ran thousands of times per
+        // interval.  On the `-sm layer` + host-expert shape the original 861 -> 1072 came from,
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);

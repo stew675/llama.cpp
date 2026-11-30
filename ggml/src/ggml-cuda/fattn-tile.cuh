@@ -371,7 +371,9 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
     return (ggml_cuda_fattn_tile_get_config(DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
 }
 
+// It stays a function of its own BESIDE the loader matrix (fattn-common.cuh) rather than becoming a
 // typed instances stage every non-F16 pair through the F16 conversion), and this loader is addressed
+// (they never did: the launcher chose one type for both).
 // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
 // RDNA build never instantiates `flash_attn_tile<..., use_sparse = true>` at all (see also the
 static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
@@ -395,6 +397,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr int cpw   = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
+    // The native arm is chosen by the instance's compile-time K/V type, which is also what derives
     __syncthreads();
 
 #ifdef FAST_FP16_AVAILABLE
@@ -633,6 +636,7 @@ template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool b
 static __global__ void flash_attn_tile(
         const float2 * Q_ptr,
         const float * sinks_ptr,
+        float      * dst_ptr,
         const float scale,
         const float max_bias,
         const float m0,
@@ -651,6 +655,7 @@ static __global__ void flash_attn_tile(
 
     const half   * GGML_CUDA_RESTRICT mask   = mask_ptr;
     const float  * GGML_CUDA_RESTRICT sinks  = sinks_ptr;
+    float      * GGML_CUDA_RESTRICT dst      = dst_ptr;
 
     // Skip unused kernel variants for faster compilation:
 
@@ -872,6 +877,7 @@ static __global__ void flash_attn_tile(
 template <int DKQ, int DV, int ncols2, bool use_logit_softcap, ggml_type type_K, ggml_type type_V, bool bias_indexed, bool use_kv_rows>
 static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
+    // Per operand: a K (or V) whose type is not the instance's own is converted to it by the launcher.
 
     const int id        = ggml_cuda_get_device();
     const int cc        = ggml_cuda_info().devices[id].cc;

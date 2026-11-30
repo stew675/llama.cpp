@@ -2184,6 +2184,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_flash_attn_ext(params, tensor);
             } break;
+        case GGML_OP_FLASH_ATTN_QSA:
+            {
+                ggml_compute_forward_flash_attn_qsa(params, tensor);
+            } break;
         case GGML_OP_FLASH_ATTN_BACK:
             {
                 int32_t t = ggml_get_op_params_i32(tensor, 0);
@@ -2210,6 +2214,24 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_UNARY:
             {
                 ggml_compute_forward_unary(params, tensor);
+            } break;
+        case GGML_OP_ALL_GATHER:
+            {
+                // single backend: the result is a plain copy of the input
+                ggml_compute_forward_dup(params, tensor);
+            } break;
+        case GGML_OP_TOKEN_SCATTER:
+            {
+                // single backend: a copy of the token slice that starts at op_params[1] (0 unless the
+                // meta backend split the tokens across devices, which never runs on the CPU)
+                if (params->ith == 0) {
+                    const int32_t axis = ggml_get_op_params_i32(tensor, 0);
+                    const int32_t off  = ggml_get_op_params_i32(tensor, 1);
+                    const struct ggml_tensor * src = tensor->src[0];
+                    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(tensor));
+                    GGML_ASSERT(offs + ggml_nbytes(tensor) <= ggml_nbytes(src));
+                    memcpy(tensor->data, (const char *) src->data + offs, ggml_nbytes(tensor));
+                }
             } break;
         case GGML_OP_GLU:
             {
@@ -2263,6 +2285,27 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
             } break;
+        case GGML_OP_HC_MIX:
+            {
+                ggml_compute_forward_hc_mix(params, tensor);
+            } break;
+        case GGML_OP_HC_COMBINE:
+            {
+                ggml_compute_forward_hc_combine(params, tensor);
+            } break;
+        case GGML_OP_INDEXER_TOPK:
+            {
+                ggml_compute_forward_indexer_topk(params, tensor);
+            } break;
+        case GGML_OP_INDEXER_SCORE:
+        case GGML_OP_INDEXER_FILL:
+        case GGML_OP_KV_POOL:
+            {
+                // GPU-only fused indexer ops (no CPU forward): the CPU plan
+                // phase above already aborts on them ("op not implemented")
+                // before compute is ever reached.
+                GGML_ABORT("fatal error");
+            }
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2414,9 +2457,14 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
     }
 
     switch (node->op) {
+        case GGML_OP_TOKEN_SCATTER:
+            {
+                n_tasks = 1;
+            } break;
         case GGML_OP_CPY:
         case GGML_OP_DUP:
         case GGML_OP_CONT:
+        case GGML_OP_ALL_GATHER:
         case GGML_OP_ADD:
         case GGML_OP_ADD_ID:
         case GGML_OP_ACC:
@@ -2446,6 +2494,9 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_HC_MIX:
+        case GGML_OP_HC_COMBINE:
+        case GGML_OP_INDEXER_TOPK:
             {
                 n_tasks = n_threads;
             } break;
@@ -2583,6 +2634,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_TOP_K:
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
+        case GGML_OP_FLASH_ATTN_QSA:
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
         case GGML_OP_LIGHTNING_INDEXER:
@@ -3184,6 +3236,15 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t K    = ggml_get_op_params_i32(node, 0);
                         const bool    keep = node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
                         const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+                        cur = per_thread * sizeof(float) * n_tasks;
+                    } break;
+                case GGML_OP_HC_MIX:
+                    {
+                        // per-token scratch: xn [hc_dim] + lo [hc_lr] + gate [hc_dim]
+                        const int64_t hc      = ggml_get_op_params_i32(node, 0);
+                        const int64_t hc_lr   = node->src[2]->ne[1];
+                        const int64_t hc_dim  = node->src[0]->ne[0] * hc;
+                        const int64_t per_thread = 2*hc_dim + hc_lr;
                         cur = per_thread * sizeof(float) * n_tasks;
                     } break;
                 case GGML_OP_COUNT:

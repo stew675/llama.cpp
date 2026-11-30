@@ -319,6 +319,10 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
 // ------------------------------------------------------------------------------------------------------------------
 
 // is not).  `kv_native_type` still says whether the launcher handed the raw cache (decode/verify) or an
+    // The launcher's per-operand decision is WHETHER this operand is native; the instance's own type
+    }
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
     // The minimum granularity is 16 bytes.
         // 1: max 32*16=512 bytes, 256 half
         // 2: max 16*16=256 bytes, 128 half
@@ -326,6 +330,9 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
         // 4: max  4*16= 64 bytes,  32 half
         // 5: max  2*16= 32 bytes,  16 half
         // 6: max  1*16= 16 bytes,   8 half
+        const half2 zero[4] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+                        src = zero;
+                    }
         // 1: max 32*16=512 bytes, 256 half
         // 2: max 16*16=256 bytes, 128 half
         // 3: max  8*16=128 bytes,  64 half
@@ -1578,6 +1585,7 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
 static __global__ void flash_attn_ext_f16(
         const float2 * Q_ptr,
         const float * sinks_ptr,
+        float      * dst_ptr,
         const float scale,
         const float max_bias,
         const float m0,
@@ -1649,6 +1657,7 @@ static __global__ void flash_attn_ext_f16(
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
 
     // The strides arrive divided by the instance's element size (upstream's typed contract).  An mma
+    // instance stages half2 tiles for EVERY K/V type (its native arms convert while staging), so the
 
     const int iter_k     = (ne11      + (nbatch_fa - 1)) / nbatch_fa;
     const int iter_j     = (ne01.z    + (ncols1    - 1)) / ncols1;
@@ -1824,6 +1833,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     }
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;
+    // Per operand: the arm THIS instance compiled for that operand's own type (D104's typed instances
+    // an operand this instance has no arm for -- the f16-f16 fallback of an uncompiled pair -- reads
     <DKQ, DV, ncols1, ncols2, type_K, type_V>(ggml_backend_cuda_context & ctx, ggml_tensor * dst) \
 
     template void ggml_cuda_flash_attn_ext_mma_f16_case                            \

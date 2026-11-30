@@ -109,6 +109,8 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 struct common_sampler {
     common_params_sampling params;
 

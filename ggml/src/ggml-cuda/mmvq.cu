@@ -798,6 +798,7 @@ static void mul_mat_vec_q_switch_fusion(
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
 }
 
+static bool ggml_cuda_mmvq_cat2_ok(ggml_type type, ggml_type type_b, int cc) {
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
@@ -1224,7 +1225,16 @@ void ggml_cuda_op_mul_mat_vec_q(
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
 }
-        return false;   // the weight scale is a matmul operand now, and these arms do not apply it (#405)
+int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+                                                                       mm_ids, ctx.device, ctx.stream(),
+bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band, const bool scale_arm) {
+    // the weight scale is a matmul operand now, and the MUL / gate / GLU / bias arms do not apply it (#405); the
+    // NVFP4 scale fold arm does (result *= x_scale[channel_x] on the reduced row, as ggml_cuda_op_mul_mat_scale's
+    // post-multiply), so the plain scaled matmul may still take it. GGML_CUDA_MMVQ_SCALE_FOLD=0: separate pass again.
+    static const bool scale_fold_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_SCALE_FOLD"); return e == nullptr || atoi(e) != 0; }();
+    if (ggml_cuda_mm_scaled(tensor) && !(scale_arm && scale_fold_on)) {
+        return false;
     }
+bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     const ggml_tensor * up_ids = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
         const ggml_tensor * ids = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;

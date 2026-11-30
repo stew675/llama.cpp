@@ -564,6 +564,240 @@ static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent,
     return get_reg().load_backend(best_path, silent);
 }
 
+// r401: load EVERY variant of a backend that can serve a device, instead of only the best-scoring one.
+//
+// WHY.  A single HIP backend library cannot cover a wide arch set: the fat multi-arch object does not link
+// past ~2 GiB (x86-64 has no 64-bit TLS relocation, so `.got` must be reachable from every TLS reference;
+// `INVARIANTS.md` r401).  The image therefore ships one library per arch (`libggml-hip-gfx1201.so`,
+// `libggml-hip-gfx1151.so`, ...), and each one exposes only the devices it was compiled for
+// (`ggml_cuda_device_served()`).  With `load_best()` a machine would pick ONE of them; loading every one
+// whose `ggml_backend_score()` is positive gives one backend registry per architecture, so a server can
+// mix 3 architectures in one process.  On a single-arch machine this is exactly one registry, as before.
+//
+// Same file naming as load_best(): `[lib]ggml-<name>-*.[so|dll]`, and `load_backend()` itself refuses a
+// library whose score is 0, so no library is opened twice and a non-matching one is skipped with its
+// reason in the log.  A plain `[lib]ggml-<name>.[so|dll]` is used only when NO variant scored, which is
+// upstream's fallback and what an arch-agnostic (all-arch) build produces.
+// The arch probe (r401): `libggml-hip-arch.so` is built by the HIP backend from HIP's runtime API ONLY
+// (no kernels, no fat binary), so opening and closing it is side-effect free.  Returns the visible GPU
+// architectures ("gfx1201 gfx1151"), empty when the probe is absent or no device is visible -- in which
+// case the caller keeps upstream's probe-by-score behaviour.
+static std::vector<std::string> ggml_backend_visible_arches(const std::vector<fs::path> & search_paths) {
+    std::vector<std::string> arches;
+#if !defined(_WIN32)
+    dl_handle_ptr handle;
+    for (const auto & search_path : search_paths) {
+        std::error_code ec;
+        for (const auto & name : { "libggml-hip-arch.so", "ggml-hip-arch.dll" }) {
+            const fs::path path = search_path / name;
+            if (!fs::exists(path, ec)) {
+                continue;
+            }
+            handle.reset(dl_load_library(path));
+            if (handle) {
+                break;
+            }
+        }
+        if (handle) {
+            break;
+        }
+    }
+    if (!handle) {
+        return arches;
+    }
+    auto probe = (int (*)(char *, int)) dl_get_sym(handle.get(), "ggml_hip_visible_arches");
+    if (probe == nullptr) {
+        return arches;
+    }
+    char buf[256] = {};
+    const int n = probe(buf, (int) sizeof(buf));
+    if (n <= 0) {
+        return arches;
+    }
+    std::string list(buf);
+    size_t pos = 0;
+    while (pos <= list.size()) {
+        const size_t space = list.find(' ', pos);
+        const std::string arch = list.substr(pos, space == std::string::npos ? std::string::npos : space - pos);
+        if (!arch.empty()) {
+            arches.push_back(arch);
+        }
+        if (space == std::string::npos) {
+            break;
+        }
+        pos = space + 1;
+    }
+#endif
+    return arches;
+}
+
+// Does a candidate file name serve one of `arches`?  The naming is ours: `[lib]ggml-<name>-<arch>[...].so`,
+// where `<arch>` is a `gfx` token (a group library may carry several, joined by `-`).  A candidate with no
+// `gfx` token is named for something else and is loaded (upstream's semantics).
+static bool ggml_backend_variant_serves(const fs::path & candidate, const std::string & name,
+                                        const std::vector<std::string> & arches) {
+    // path_str(), not path::native(): on Windows path::value_type is wchar_t, so native() is a std::wstring
+    // and mixing it with these std::string operands does not compile there (issue #409).
+    const std::string file = path_str(candidate.filename());
+    const std::string prefix = path_str(backend_filename_prefix()) + name + "-";
+    const std::string ext = path_str(backend_filename_extension());
+    if (file.compare(0, prefix.size(), prefix) != 0) {
+        return false;
+    }
+    std::string suffix = file.substr(prefix.size());
+    if (suffix.size() > ext.size() && suffix.compare(suffix.size() - ext.size(), ext.size(), ext) == 0) {
+        suffix.resize(suffix.size() - ext.size());
+    }
+    std::vector<std::string> tokens;
+    size_t pos = 0;
+    while (pos <= suffix.size()) {
+        const size_t dash = suffix.find('-', pos);
+        tokens.push_back(suffix.substr(pos, dash == std::string::npos ? std::string::npos : dash - pos));
+        if (dash == std::string::npos) {
+            break;
+        }
+        pos = dash + 1;
+    }
+    bool has_gfx = false;
+    for (const auto & token : tokens) {
+        if (token.compare(0, 3, "gfx") != 0) {
+            continue;
+        }
+        has_gfx = true;
+        for (const auto & arch : arches) {
+            if (arch == token) {
+                return true;
+            }
+        }
+    }
+    return !has_gfx;
+}
+
+static void ggml_backend_load_all_variants(const char * name, bool silent, const char * user_search_path) {
+    const fs::path name_path = fs::u8path(name);
+    const fs::path file_prefix = backend_filename_prefix().native() + name_path.native() + fs::u8path("-").native();
+    const fs::path file_extension = backend_filename_extension();
+    // the arch probe itself lives next to the backends and matches the pattern: it is NOT a backend.  Built
+    // as a path (never as a narrow string beside native()), so it compares correctly on Windows (#409).
+    fs::path arch_probe_name = backend_filename_prefix();
+    arch_probe_name += fs::u8path(name);
+    arch_probe_name += fs::u8path("-arch");
+
+    std::vector<fs::path> search_paths;
+    if (user_search_path == nullptr) {
+#ifdef GGML_BACKEND_DIR
+        search_paths.push_back(fs::u8path(GGML_BACKEND_DIR));
+#endif
+        // default search paths: executable directory, current directory
+        search_paths.push_back(get_executable_path());
+        std::error_code cwd_ec;
+        const fs::path cwd = fs::current_path(cwd_ec);
+        if (cwd_ec) {
+            GGML_LOG_DEBUG("%s: failed to get current directory: %s\n", __func__, cwd_ec.message().c_str());
+        } else {
+            search_paths.push_back(cwd);
+        }
+    } else {
+        search_paths.push_back(fs::u8path(user_search_path));
+    }
+
+    // deterministic order: the same set of libraries must register in the same order on every start
+    std::vector<fs::path> variants;
+    std::error_code ec;
+    for (const auto & search_path : search_paths) {
+        std::error_code dir_ec;
+        fs::directory_iterator dir_it(search_path, dir_ec);
+        for (const fs::directory_iterator end; dir_it != end; dir_it.increment(dir_ec)) {
+            const auto & entry = *dir_it;
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const auto filename = entry.path().filename();
+            if (filename.native().find(file_prefix) != 0 || entry.path().extension() != file_extension) {
+                continue;
+            }
+            // the arch probe itself lives next to the backends and matches the pattern: it is NOT a backend
+            if (entry.path().stem() == arch_probe_name) {
+                continue;
+            }
+            variants.push_back(entry.path());
+        }
+    }
+    std::sort(variants.begin(), variants.end());
+    variants.erase(std::unique(variants.begin(), variants.end()), variants.end());
+
+    // r401: with the arch probe available, open ONLY the libraries for the architectures this process can
+    // actually use -- a candidate is never opened "to find out".  That matters for a HIP backend library:
+    // opening one registers a fat binary and closing one unregisters it, so a probe-by-score loop has side
+    // effects (and was measured to break the surviving library's launches once three candidates were in
+    // play).  Without the probe, the loop below is upstream's behaviour.
+    const std::vector<std::string> arches = ggml_backend_visible_arches(search_paths);
+    std::vector<fs::path> selected;
+    if (arches.empty()) {
+        selected = variants;
+    } else {
+        for (const auto & variant : variants) {
+            if (ggml_backend_variant_serves(variant, name, arches)) {
+                selected.push_back(variant);
+            }
+        }
+        // name the architectures this tree/image cannot serve: an iGPU beside a supported card, or a GPU with
+        // no library in the image, is otherwise silently unused (the filter would hide it anyway)
+        std::string unserved;
+        for (const auto & arch : arches) {
+            bool ok = false;
+            for (const auto & variant : variants) {
+                if (ggml_backend_variant_serves(variant, name, { arch })) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) {
+                unserved += (unserved.empty() ? "" : " ") + arch;
+            }
+        }
+        // These two go to stderr directly, NOT through GGML_LOG_*: the loader runs while the parameters are
+        // parsed, before llama.cpp installs its ggml log callback, so a GGML_LOG_* line here is dropped at
+        // every -lv (measured).  "Your GPU is not served by this image" is the one message a user must see.
+        if (!unserved.empty()) {
+            fprintf(stderr, "%s: no %s backend library for the visible architecture(s) '%s' -- those devices "
+                            "stay unused (build a library for that arch, or use an image that covers it)\n",
+                    __func__, name, unserved.c_str());
+        }
+        if (selected.empty()) {
+            fprintf(stderr, "%s: no %s backend library at all for this device -- the model will run on the CPU\n",
+                    __func__, name);
+        } else if (!silent) {
+            std::string take;
+            for (const auto & v : selected) {
+                take += (take.empty() ? "" : ", ") + path_str(v.filename());
+            }
+            GGML_LOG_INFO("%s: arch probe: visible '%s' -> opening %s\n", __func__,
+                          arches.front().c_str(), take.c_str());
+        }
+    }
+
+    std::vector<std::string> loaded;
+    for (const auto & variant : selected) {
+        if (get_reg().load_backend(variant, silent) != nullptr) {
+            loaded.push_back(path_str(variant.filename()));
+        }
+    }
+
+    if (loaded.empty()) {
+        ggml_backend_load_best(name, silent, user_search_path);
+        return;
+    }
+    // unconditional INFO: this line answers "which architecture's kernels is this process running?"
+    // from a user's log, and it is the non-vacuity check of the arch-variant gate (scripts/gate-arch-variants.sh)
+    std::string names;
+    for (const auto & l : loaded) {
+        names += (names.empty() ? "" : ", ") + l;
+    }
+    GGML_LOG_INFO("%s: loaded %zu %s backend variant(s): %s\n", __func__, loaded.size(), name,
+                  names.c_str());
+}
+
 void ggml_backend_load_all() {
     ggml_backend_load_all_from_path(nullptr);
 }
@@ -580,7 +814,8 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("zdnn",     silent, dir_path);  // IBM zDNN backend
     ggml_backend_load_best("cann",     silent, dir_path);
     ggml_backend_load_best("cuda",     silent, dir_path);
-    ggml_backend_load_best("hip",      silent, dir_path);
+    // the HIP backend ships one library per arch (r401), so every variant that can serve a device is loaded
+    ggml_backend_load_all_variants("hip", silent, dir_path);
     ggml_backend_load_best("metal",    silent, dir_path);
     ggml_backend_load_best("rpc",      silent, dir_path);
     ggml_backend_load_best("sycl",     silent, dir_path);
