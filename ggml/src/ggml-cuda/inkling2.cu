@@ -1,5 +1,8 @@
 #include "inkling2.cuh"
 
+#include <algorithm>
+#include <map>
+#include <string>
 
 // the fused kernels keep the operation order of the unfused graph where it is cheap to do so,
 // __fmul_rn/__fadd_rn stop the compiler from contracting a separate MUL and ADD into one FMA
@@ -323,6 +326,173 @@ static __global__ void depth_mix_f32(
     }
 }
 
+// depth_mix_f32 with each lane's loads issued up front: a lane reads its (at most iters) elements of every row before it
+// adds them, so the few blocks of a decode step wait for memory once instead of once per element.  Same lanes, same
+// sums in the same order: bit-identical to the scalar (VEC = 1) depth_mix_f32.  dst must not overlap the inputs (the fusion checks that).
+template <int block_size, int iters>
+static __global__ void depth_mix_pre_f32(
+        const float * __restrict__ stack, const float * __restrict__ cur, const float * __restrict__ query,
+        float * __restrict__ dst, const int n, const int B, const int Q,
+        const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1, const int64_t query_s1,
+        const bool norm_cur, const float eps, const float scale) {
+    ggml_cuda_pdl_lc();
+    constexpr int MAX = GGML_CUDA_DEPTH_MIX_MAX_ROWS;
+    constexpr int NW  = block_size/WARP_SIZE;
+
+    const int q    = blockIdx.x;
+    const int t    = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+
+    const float * qv = query + q*query_s1;
+    const float * st = stack + t*stack_s2;
+    const float * xc = cur   + t*cur_s1;
+
+    float acc[MAX + 2];
+#pragma unroll
+    for (int r = 0; r < MAX + 2; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    float qr[iters];
+    float xr[iters];
+#pragma unroll
+    for (int k = 0; k < iters; ++k) {
+        const int i = tid + k*block_size;
+        qr[k] = i < n ? qv[i] : 0.0f;
+        xr[k] = i < n ? xc[i] : 0.0f;
+    }
+
+#pragma unroll
+    for (int r = 0; r < MAX; ++r) {
+        if (r < B) {
+            float v[iters];
+#pragma unroll
+            for (int k = 0; k < iters; ++k) {
+                const int i = tid + k*block_size;
+                v[k] = i < n ? st[r*stack_s1 + i] : 0.0f;
+            }
+#pragma unroll
+            for (int k = 0; k < iters; ++k) {
+                if (tid + k*block_size < n) {
+                    acc[r] += v[k]*qr[k];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < iters; ++k) {
+        if (tid + k*block_size < n) {
+            acc[MAX]     += xr[k]*qr[k];
+            acc[MAX + 1] += xr[k]*xr[k];
+        }
+    }
+
+    __shared__ float s_acc[NW][MAX + 2];
+#pragma unroll
+    for (int r = 0; r < MAX + 2; ++r) {
+        if (r < B || r >= MAX) {
+            acc[r] = warp_reduce_sum(acc[r]);
+            if (lane == 0) {
+                s_acc[warp][r] = acc[r];
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int r = 0; r < MAX + 2; ++r) {
+        if (r < B || r >= MAX) {
+            acc[r] = 0.0f;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                acc[r] += s_acc[w][r];
+            }
+        }
+    }
+
+    const float sc = norm_cur ? rsqrtf(acc[MAX + 1]/n + eps) : 1.0f;
+
+    float mx = scale*(sc*acc[MAX]);
+#pragma unroll
+    for (int r = 0; r < MAX; ++r) {
+        if (r < B) {
+            acc[r] = scale*acc[r];
+            mx = fmaxf(mx, acc[r]);
+        }
+    }
+
+    float p_cur = expf(scale*(sc*acc[MAX]) - mx);
+    float sum = 0.0f;
+#pragma unroll
+    for (int r = 0; r < MAX; ++r) {
+        if (r < B) {
+            acc[r] = expf(acc[r] - mx);
+            sum += acc[r];
+        }
+    }
+    sum += p_cur;
+
+    const float inv = 1.0f/sum;
+#pragma unroll
+    for (int r = 0; r < MAX; ++r) {
+        acc[r] *= inv;
+    }
+    p_cur *= inv*sc;
+
+    float o[iters];
+#pragma unroll
+    for (int k = 0; k < iters; ++k) {
+        o[k] = 0.0f;
+    }
+#pragma unroll
+    for (int r = 0; r < MAX; ++r) {
+        if (r < B) {
+            float v[iters];
+#pragma unroll
+            for (int k = 0; k < iters; ++k) {
+                const int i = tid + k*block_size;
+                v[k] = i < n ? st[r*stack_s1 + i] : 0.0f;
+            }
+#pragma unroll
+            for (int k = 0; k < iters; ++k) {
+                o[k] += acc[r]*v[k];
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < iters; ++k) {
+        const int i = tid + k*block_size;
+        if (i < n) {
+            dst[((int64_t) t*n + i)*Q + q] = o[k] + p_cur*xr[k];
+        }
+    }
+}
+
+// GGML_CUDA_DEPTH_MIX_PRE unset: RDNA3_0, RDNA3_5 and RDNA4; =1: every arch; =0: off
+static int ggml_cuda_depth_mix_pre_mode() {
+    const char * e = getenv("GGML_CUDA_DEPTH_MIX_PRE");
+    return e == nullptr ? -1 : atoi(e);
+}
+
+// GGML_CUDA_FUSE_TRACE=1 (presence-only): one line per process per (n, B, Q, T) that takes the preloading depth mix.  The
+// kernel is bit-identical to the scalar (VEC = 1) depth_mix_f32, so the census is what tells an arm that took it from one that did not.
+static void depth_mix_pre_trace(int64_t n, int64_t B, int64_t Q, int64_t T) {
+    static const bool on = getenv("GGML_CUDA_FUSE_TRACE") != nullptr;
+    if (!on) {
+        return;
+    }
+    static std::map<std::string, int> seen;
+    const std::string k = std::to_string((long long) n) + "/" + std::to_string((long long) B) + "/" +
+                          std::to_string((long long) Q) + "/" + std::to_string((long long) T);
+    if (seen.emplace(k, 1).second) {
+        GGML_LOG_WARN("FUSE_TRACE DEPTH_MIX_PRE n=%lld B=%lld Q=%lld T=%lld (preloading depth mix)\n",
+                (long long) n, (long long) B, (long long) Q, (long long) T);
+    }
+}
+
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
         bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst) {
     const int64_t n = cur->ne[0];
@@ -335,7 +505,11 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == Q && dst->ne[1] == n && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
 
+    // upstream's vectorised depth_mix_f32: 192 threads cover its VEC = 4 loops exactly at n = 2304
     const int  block_size = 192;
+    // the delivery's preloading depth mix (decode/verify widths) was measured at 256 threads and covers
+    // n <= 12*pre_block_size; keeping it separate leaves the preloading band bit-for-bit as it was
+    const int  pre_block_size = 256;
     const dim3 grid(Q, T, 1);
 
     // 16 byte accesses: n, the row strides and the base addresses must be multiples of 4 floats
@@ -344,6 +518,28 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     auto kernel = use_vec4 ? depth_mix_f32<block_size, 4> : depth_mix_f32<block_size, 1>;
 
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
+
+    // decode and verify widths (few blocks, so each waits on memory alone): the preloading kernel
+    static const int pre_mode = ggml_cuda_depth_mix_pre_mode();
+    const int  pre_cc   = ggml_cuda_info().devices[ctx.device].cc;
+    // the arch default is the three RDNA arches the kernel was bit-compared on (gfx1201 +11.2 %, gfx1100 and gfx1151
+    // both measured); RDNA2/CDNA and the non-AMD backends keep stock behaviour, where a contraction difference is a
+    // last-bit answer change nobody has compared (=1 is the escape hatch)
+    const bool pre_arch = pre_mode == 1 || (pre_mode == -1 && (GGML_CUDA_CC_IS_RDNA3_0(pre_cc) || GGML_CUDA_CC_IS_RDNA3_5(pre_cc) ||
+                                                              GGML_CUDA_CC_IS_RDNA4(pre_cc)));
+    if (pre_arch && T <= 8 && n <= 12*pre_block_size) {
+        const bool small = n <= 8*pre_block_size;
+        auto pre_kernel = small ? depth_mix_pre_f32<pre_block_size, 8> : depth_mix_pre_f32<pre_block_size, 12>;
+        depth_mix_pre_trace(n, B, Q, T);
+        const ggml_cuda_kernel_launch_params pre_params(grid, dim3(pre_block_size, 1, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(pre_kernel, pre_params,
+                (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
+                (int) n, (int) B, (int) Q,
+                (int64_t) (stack->nb[1]/sizeof(float)), (int64_t) (stack->nb[2]/sizeof(float)),
+                (int64_t) (cur->nb[2]/sizeof(float)), (int64_t) (query->nb[1]/sizeof(float)),
+                norm_cur, eps, scale);
+        return;
+    }
     ggml_cuda_kernel_launch(kernel, params,
             (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
             (int) n, (int) B, (int) Q,
@@ -356,7 +552,7 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
 template <int block_size>
 static __global__ void loop_ctrl_down_f32(
         const float * cur, const float * msg, const float * w, float * gate, const int n,
-        const int64_t cur_s1, const int64_t msg_s1, const int64_t w_s1, const int64_t gate_s1, const float eps) {
+        const int64_t cur_s1, const int64_t msg_s0, const int64_t msg_s1, const int64_t w_s1, const int64_t gate_s1, const float eps) {
     ggml_cuda_pdl_lc();
     const int r   = blockIdx.x;
     const int t   = blockIdx.y;
@@ -372,7 +568,7 @@ static __global__ void loop_ctrl_down_f32(
     float2 dd = make_float2(0.0f, 0.0f);
     for (int i = tid; i < n; i += block_size) {
         const float c = xc[i];
-        const float m = xm[i];
+        const float m = xm[i*msg_s0];
         ss.x += c*c;
         ss.y += m*m;
         dd.x += wr[i]*c;
@@ -392,7 +588,7 @@ static __global__ void loop_ctrl_down_f32(
 // one warp per (output channel, token): the gain and forget dot products over the rank and the combine
 static __global__ void loop_ctrl_up_f32(
         const float * cur, const float * msg, const float * gate, const float * wg, const float * wf, float * dst,
-        const int n, const int rank, const int64_t cur_s1, const int64_t msg_s1, const int64_t gate_s1,
+        const int n, const int rank, const int64_t cur_s1, const int64_t msg_s0, const int64_t msg_s1, const int64_t gate_s1,
         const int64_t wg_s1, const int64_t wf_s1, const int64_t dst_s1) {
     ggml_cuda_pdl_lc();
     const int i    = blockIdx.x*blockDim.y + threadIdx.y;
@@ -418,19 +614,20 @@ static __global__ void loop_ctrl_up_f32(
 
     if (lane == 0) {
         const float c = cur[t*cur_s1 + i];
-        const float m = msg[t*msg_s1 + i];
+        const float m = msg[t*msg_s1 + i*msg_s0];
         const float a = __fsub_rn(c, __fmul_rn(tanhf(f), c));
         dst[t*dst_s1 + i] = __fadd_rn(a, __fmul_rn(tanhf(g), m));
     }
 }
 
-void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
-        const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst) {
+void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const float * msg, int64_t msg_s0,
+        int64_t msg_s1, float eps, const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget,
+        ggml_tensor * gate, ggml_tensor * dst) {
     const int64_t n    = cur->ne[0];
     const int64_t T    = cur->ne[1];
     const int64_t rank = w_down->ne[1];
 
-    GGML_ASSERT(cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float) && gate->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && gate->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
     GGML_ASSERT(w_down->ne[0] == 2*n && w_gain->ne[0] == rank && w_forget->ne[0] == rank && w_gain->ne[1] == n && w_forget->ne[1] == n);
     GGML_ASSERT(T <= GGML_CUDA_LOOP_CTRL_MAX_TOKENS);
 
@@ -440,17 +637,48 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const int block_size = 256;
         const ggml_cuda_kernel_launch_params params(dim3(rank, T, 1), dim3(block_size, 1, 1), 0, stream);
         ggml_cuda_kernel_launch(loop_ctrl_down_f32<block_size>, params,
-                (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data, (float *) gate->data, (int) n,
-                (int64_t) (cur->nb[1]/sizeof(float)), (int64_t) (msg->nb[1]/sizeof(float)),
+                (const float *) cur->data, msg, (const float *) w_down->data, (float *) gate->data, (int) n,
+                (int64_t) (cur->nb[1]/sizeof(float)), msg_s0, msg_s1,
                 (int64_t) (w_down->nb[1]/sizeof(float)), (int64_t) (gate->nb[1]/sizeof(float)), eps);
     }
     {
         const int rows_per_block = 8;
         const ggml_cuda_kernel_launch_params params(dim3((n + rows_per_block - 1)/rows_per_block, T, 1), dim3(WARP_SIZE, rows_per_block, 1), 0, stream);
         ggml_cuda_kernel_launch(loop_ctrl_up_f32, params,
-                (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
+                (const float *) cur->data, msg, (const float *) gate->data,
                 (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data, (int) n, (int) rank,
-                (int64_t) (cur->nb[1]/sizeof(float)), (int64_t) (msg->nb[1]/sizeof(float)), (int64_t) (gate->nb[1]/sizeof(float)),
+                (int64_t) (cur->nb[1]/sizeof(float)), msg_s0, msg_s1, (int64_t) (gate->nb[1]/sizeof(float)),
                 (int64_t) (w_gain->nb[1]/sizeof(float)), (int64_t) (w_forget->nb[1]/sizeof(float)), (int64_t) (dst->nb[1]/sizeof(float)));
     }
+}
+
+// FILL and the independent PAD after it in one launch: the constant as fill_kernel writes it, the copy and the zeros as
+// pad_f32 writes them.  The matcher (ggml-cuda-try-fuse.cu) has checked the shape: a right pad of the first two dims with
+// no wrap, an F32 contiguous output, and nothing shared between the two nodes.  No PDL: the kernel writes two buffers, so
+// an early start would have to grid-dependency-sync before its first store, and the fusion already removes a launch.
+static __global__ void fill_pad_f32(float * __restrict__ fdst, const int64_t nf, const float c,
+        const float * __restrict__ src, const int64_t s01, float * __restrict__ pdst, const int ne0, const int ne1,
+        const int ne00, const int ne01) {
+    const int64_t idx = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (idx < nf) {
+        fdst[idx] = c;
+    }
+    if (idx < (int64_t) ne0*ne1) {
+        const int i0 = (int) (idx % ne0);
+        const int i1 = (int) (idx / ne0);
+        pdst[idx] = i0 < ne00 && i1 < ne01 ? src[i1*s01 + i0] : 0.0f;
+    }
+}
+
+void ggml_cuda_op_fill_pad(ggml_backend_cuda_context & ctx, const ggml_tensor * fill, const ggml_tensor * pad) {
+    const ggml_tensor * src = pad->src[0];
+    const int64_t nf = ggml_nelements(fill);
+    const int64_t np = ggml_nelements(pad);
+    const int64_t nt = std::max(nf, np);
+    const int     bs = 256;
+    fill_pad_f32<<<(unsigned) ((nt + bs - 1)/bs), bs, 0, ctx.stream()>>>(
+            (float *) fill->data, nf, ggml_get_op_params_f32(fill, 0),
+            (const float *) src->data, (int64_t) (src->nb[1]/sizeof(float)), (float *) pad->data,
+            (int) pad->ne[0], (int) pad->ne[1], (int) src->ne[0], (int) src->ne[1]);
+    CUDA_CHECK(cudaGetLastError());
 }

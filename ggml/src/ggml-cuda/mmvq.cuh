@@ -28,7 +28,31 @@ void ggml_cuda_op_ssm_gate_beta(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0_alpha, const ggml_tensor * src0_beta, const ggml_tensor * src1,
     const ggml_tensor * dt, const ggml_tensor * ssm_a,
-    ggml_tensor * dst_gate, ggml_tensor * dst_beta);
+    ggml_tensor * dst_gate, ggml_tensor * dst_beta,
+    int64_t m_rows = 0);   // 0: src0_alpha's rows; else the rows of the merged weight the plain launch covers
+
+// The merged ssm_beta_alpha (qwen4exp) gate / beta chain in one launch; returns 7 when fused.
+// The BF16 arm of the merged gate / beta launch as rows another launch computes (gdn_conv_gate_beta_kernel): rows
+// [0, H) read x_alpha and write softplus(v + dt[r]) * a[r] to dst_alpha, rows [H, 2H) read x_beta and write sigmoid(v)
+// to dst_beta, each exactly as mul_mat_vec_f<nv_bfloat16, float, 1, 256, false, false, true> computes it.
+struct ggml_cuda_gate_beta_bf16_rows {
+    const void  * x_alpha    = nullptr;
+    const void  * x_beta     = nullptr;
+    const float * y          = nullptr;
+    float       * dst_alpha  = nullptr;
+    float       * dst_beta   = nullptr;
+    const float * dt         = nullptr;
+    const float * a          = nullptr;
+    int           H          = 0;
+    int           ncols2     = 0;
+    int64_t       stride_row = 0;   // elements (BF16) between weight rows
+};
+// defer != nullptr: one token, BF16 weights and a 256-thread mul_mat_vec_f block only; fills *defer and launches nothing
+// (returns the same node count), and returns 0 wherever the plain call would take another arm.
+int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                        ggml_cuda_gate_beta_bf16_rows * defer = nullptr);
+// structure of that chain at i (graph_optimize keeps its input alive until the SIGMOID)
+bool ggml_cuda_gate_beta_merged_pattern(const ggml_cgraph * cgraph, int i);
 
 void ggml_cuda_op_ssm_conv_l2_gatebeta(
     ggml_backend_cuda_context & ctx,

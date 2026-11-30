@@ -845,6 +845,7 @@ static __device__ __forceinline__ void rope_kv_quantize_group(const float v, voi
 
 // KV-cache writes folded into the fwht_n kernel: SET_ROWS (q8_0) of the rotated K row and, optionally, of the V row
 // (already rotated, F32), for one token per channel
+struct rope_kv_cache {
     // the cache's quantizer, i.e. the kernels' kv template value: 1 = q8_0, 2 = q4_0, 3 = q5_0, 4 = iq4_nl.
     // Host-side only: the kernel gets it as a template value.
     int             k_type;
@@ -867,8 +868,24 @@ static __device__ __forceinline__ void rope_kv_quantize_group(const float v, voi
     // gemma4's plain V norm folded in (vn_dst != nullptr, run by the pair kernel's vnorm instantiation): vp_src is the raw
     // V row, normalized here per head with rms_norm_f32<256>'s wide scalar body; the result goes to vn_dst (the norm's
     // F32 output) and into the V cache
+    float         * vn_dst;
+    int64_t         vn_s1;    // floats per token row of vn_dst
+    float           vn_eps;
+};
+
 // fused RMS_NORM + MUL + ROPE (+ VIEW + SET_ROWS)
 // one block per row: block_reduce gives the norm scale, then each thread applies mul and rope to the elements it owns
+// fwht_n > 0 (ncols == fwht_n): the KV rotation's Hadamard MUL_MAT follows; the roped row goes through shared
+// memory into fwht_cuda's in-warp FWHT (scaled by fwht_scale) and only the rotated row is written to dst
+// kv (with fwht_n): the rotated row is written into the K cache instead (and the V row into the V cache), with the
+// cache's own group quantizer (k_set_rows_q8_0_group's for q8_0, ggml_cuda_quantize_q4_0_group for q4_0,
+// ..._q5_0_group for q5_0, ..._iq4_nl_group for iq4_nl) chosen by the template value kv (0 = no write, 1 = q8_0,
+// 2 = q4_0, 3 = q5_0, 4 = iq4_nl -- a template value because a runtime select measured 12.8 -> 15.1 us on the q8_0
+// kernel); row r of the block covers elements [r*ncols, (r+1)*ncols) of the token's row
+// no_norm: ROPE alone (no RMS_NORM / MUL in front, x read as is), for the rope + FWHT forms
+// vnorm: the plain V row write normalizes V first (kv_args.vn_dst); a template value so that every other launch keeps
+// the kernel it had without the fold (a runtime branch cost the Qwen3-30B-A3B pair launch 4.04 -> 4.56 us on gfx1100)
+template <int block_size, bool has_ff, typename D, int fwht_n = 0, int kv = 0, bool no_norm = false, bool vnorm = false>
 static __device__ __forceinline__ void rms_norm_mul_rope_f32_dev(
         const float * x, D * dst, const int ncols, const int nchannels, const int nsamples,
         const int64_t s01, const int64_t s02, const int64_t s03,
@@ -937,8 +954,40 @@ static __device__ __forceinline__ void rms_norm_mul_rope_f32_dev(
                 }
             }
 
+            if constexpr (!kv) {
                 // V row slice of this head into the V cache, converted as k_set_rows does (same cast)
+                if (kv_args.vp_src != nullptr) {
                     D * vrow = (D *) ((char *) kv_args.vp_dst + kv_args.vp_idx[channel]*kv_args.vp_nb1);
+                    if constexpr (vnorm) {
+                        // the V norm of this head: the standalone launch (rms_norm_f32<256>, scalar wide form: same block
+                        // size, column order, block_reduce and expressions), then the cache cast of its output
+                        const float * vx = kv_args.vp_src + channel*kv_args.vp_s1 + row*ncols;
+                        float * vn = kv_args.vn_dst + channel*kv_args.vn_s1 + row*ncols;
+                        float vt = 0.0f;
+                        for (int c = tid; c < ncols; c += block_size) {
+                            const float xi = vx[c];
+                            vt += xi * xi;
+                        }
+                        vt = block_reduce<block_reduce_method::SUM, block_size>(vt, s_sum);
+                        __syncthreads();
+                        const float vmean  = vt / ncols;
+                        const float vscale = rsqrtf(vmean + kv_args.vn_eps);
+                        for (int c = tid; c < ncols; c += block_size) {
+                            // the empty asm keeps v an F32 value: without it the compiler folds the product into the
+                            // F16 conversion (one rounding instead of the standalone path's two) and the cache row moves
+                            float v = vscale * vx[c];
+                            asm volatile("" : "+v"(v));
+                            vn[c] = v;
+                            vrow[row*ncols + c] = ggml_cuda_cast<D>(v);
+                        }
+                    } else {
+                        for (int c = tid; c < ncols; c += block_size) {
+                            vrow[row*ncols + c] = ggml_cuda_cast<D>(kv_args.vp_src[channel*kv_args.vp_s1 + row*ncols + c]);
+                        }
+                    }
+                }
+            }
+
             float scale = 1.0f;
             if constexpr (!no_norm) {
                 float tmp = 0.0f;
@@ -1099,6 +1148,7 @@ struct rmr_args {
 // fwht_n > 0: the quantized-KV form (Q: rms_norm_mul_rope_f32<256, has_ff, float, fwht_n>, K: the same with kv, the
 // K cache's quant type -- 1 = q8_0, 2 = q4_0).
 // vnorm: the K blocks also run gemma4's folded V norm (ggml_cuda_op_rms_norm_mul_rope_qk_pair with v_norm).
+template <bool has_ff, typename DQ, typename DK, int fwht_n = 0, int kv = 0, bool vnorm = false>
 static __global__ void rms_norm_mul_rope_f32_qk_pair(const rmr_args<DQ> q, const rmr_args<DK> k) {
     if ((int) blockIdx.x < q.nrows) {
         rms_norm_mul_rope_f32_dev<256, has_ff, DQ, fwht_n, false>(q.x, q.dst, q.ncols, q.nchannels, q.nsamples, q.s01, q.s02, q.s03, q.s1, q.s2, q.s3,
@@ -1449,8 +1499,22 @@ void ggml_cuda_op_rms_norm_mul_rope_qk_pair_fwht(ggml_backend_cuda_context & ctx
 }
 
 // Q norm+rope (F32 output) and the K norm+rope + cache SET_ROWS (+ V row) of the same layer in one launch.
+void ggml_cuda_op_rms_norm_mul_rope_qk_pair(ggml_backend_cuda_context & ctx,
         ggml_tensor * q_norm, ggml_tensor * q_mul, ggml_tensor * q_rope,
+        ggml_tensor * k_norm, ggml_tensor * k_mul, ggml_tensor * k_rope, ggml_tensor * k_set_rows, ggml_tensor * v_set_rows,
+        const ggml_tensor * v_norm) {
     GGML_ASSERT(q_rope->type == GGML_TYPE_F32 && (k_set_rows->type == GGML_TYPE_F16 || k_set_rows->type == GGML_TYPE_F32));
+    GGML_ASSERT(v_norm == nullptr || v_set_rows != nullptr);
+    // the V norm folded in (the matcher checked shapes, layout and aliasing): raw V in, its output and the cache row out
+    const auto fold_v = [&](auto & k_arg) {
+        if (v_norm != nullptr) {
+            k_arg.kv.vp_src = (const float *) v_norm->src[0]->data;
+            k_arg.kv.vp_s1  = v_norm->src[0]->nb[2] / sizeof(float);
+            k_arg.kv.vn_dst = (float *) v_norm->data;
+            k_arg.kv.vn_s1  = v_norm->nb[2] / sizeof(float);
+            memcpy(&k_arg.kv.vn_eps, v_norm->op_params, sizeof(float));
+        }
+    };
     rmr_args<float> q;
     ggml_cuda_op_rms_norm_mul_rope_fused(ctx, q_norm, q_mul, q_rope, nullptr, nullptr, nullptr, nullptr, &q);
     const bool has_ff = q.freq_factors != nullptr;
@@ -1459,15 +1523,27 @@ void ggml_cuda_op_rms_norm_mul_rope_qk_pair_fwht(ggml_backend_cuda_context & ctx
         GGML_ASSERT(k_arg.nchannels == q.nchannels && k_arg.nsamples == q.nsamples && (k_arg.freq_factors != nullptr) == has_ff);
         const dim3 blocks_num(q.nrows + k_arg.nrows, MIN(q.nchannels, UINT16_MAX), MIN(q.nsamples, UINT16_MAX));
         const ggml_cuda_kernel_launch_params launch_params = {blocks_num, dim3(256, 1, 1), 32*sizeof(float), ctx.stream()};
+        if (k_arg.kv.vn_dst != nullptr) {
+            if (has_ff) {
+                ggml_cuda_kernel_launch(rms_norm_mul_rope_f32_qk_pair<true,  float, DK, 0, 0, true>, launch_params, q, k_arg);
+            } else {
+                ggml_cuda_kernel_launch(rms_norm_mul_rope_f32_qk_pair<false, float, DK, 0, 0, true>, launch_params, q, k_arg);
+            }
+        } else if (has_ff) {
             ggml_cuda_kernel_launch(rms_norm_mul_rope_f32_qk_pair<true, float, DK>, launch_params, q, k_arg);
+        } else {
             ggml_cuda_kernel_launch(rms_norm_mul_rope_f32_qk_pair<false, float, DK>, launch_params, q, k_arg);
+        }
     };
     if (k_set_rows->type == GGML_TYPE_F16) {
         rmr_args<half> k;
         ggml_cuda_op_rms_norm_mul_rope_fused(ctx, k_norm, k_mul, k_rope, k_set_rows, nullptr, nullptr, v_set_rows, &k);
+        fold_v(k);
         launch(k);
     } else {
         rmr_args<float> k;
         ggml_cuda_op_rms_norm_mul_rope_fused(ctx, k_norm, k_mul, k_rope, k_set_rows, nullptr, nullptr, v_set_rows, &k);
+        fold_v(k);
         launch(k);
     }
+}

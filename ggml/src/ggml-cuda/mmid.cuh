@@ -22,4 +22,10 @@ void ggml_cuda_launch_mm_ids_helper(
         int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
-        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream);
+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
+        // A SECOND destination that lives under the SAME ids mapping (the delivery's routed two-dst pair fusion).
+        // Its skipped-slot rows (id -1) must be zeroed too: leaving them unwritten hands the caller uninitialised
+        // compute memory (a NaN) where the per-op chain writes 0.  Defaulted, so every single-dst caller is
+        // unchanged and pays nothing (the zeroing blocks are only launched when a dst is given).
+        float * __restrict__ dst2 = nullptr, const int nrows2 = 0,
+        const int64_t stride_channel_dst2 = 0, const int64_t stride_col_dst2 = 0);

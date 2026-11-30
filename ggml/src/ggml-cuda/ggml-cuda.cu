@@ -122,6 +122,7 @@
 #include <cstring>
 #include <sys/mman.h>
 #endif
+#include "ggml-cuda-try-fuse.cuh"
 #include "ggml-cuda-vmm.h"
 #include "ggml-cuda-vmm-region.h"
 #include "ggml-cuda-moe-cache-hooks.cuh"
@@ -4718,6 +4719,7 @@ static const bool g_cuda_splice_env_on = [] {
 static int64_t g_gc_pre_us = 0;    // graph_compute before evaluate_and_capture (q8_1 clear, graph-key probe)
 static int64_t g_ev_pre_us = 0;    // evaluate_and_capture before the main node loop (concurrent events, alloc)
 static int64_t g_ev_rest_us = 0;   // the main node loop + evaluate_and_capture's tail
+static int64_t g_fuse_us = 0;      // inside ggml_cuda_try_fuse
 static int64_t g_fwd_us = 0;       // inside ggml_cuda_compute_forward
 static int64_t g_fuse_calls = 0, g_fwd_calls = 0, g_loop_start = 0;
 // per-op-type attribution of the forward cost
@@ -5268,9 +5270,12 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate,
                                           const ggml_tensor * glu,
                                           const ggml_tensor * ffn_up_bias,
+                                          const ggml_tensor * ffn_gate_bias,
+                                          const bool          thread_scale) {
     const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
 
     if (has_bias && (!ffn_up_bias || !ffn_gate_bias)) {
@@ -5286,10 +5291,11 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         return false;
     }
 
-    // a scaled pair is not fused by this delivery: none of its fused gate/up kernels applies the weight
-    // scale that upstream a38695013 attached to the matmul (TODO #405 threads it).  Declining is exact --
-    // the plain matmuls plus ggml_cuda_op_mul_mat_scale are the same numbers.
-    if (ggml_cuda_mm_scaled(ffn_up) || ggml_cuda_mm_scaled(ffn_gate)) {
+    // A scaled pair is fused only by the callers whose arm THREADS the weight scale into its kernel (the gate+up
+    // epilogues, TODO #405), and only for the forms a kernel can apply.  Declining is exact -- the plain matmuls
+    // plus ggml_cuda_op_mul_mat_scale are the same numbers.
+    if ((ggml_cuda_mm_scaled(ffn_up) || ggml_cuda_mm_scaled(ffn_gate)) &&
+            !(thread_scale && ggml_cuda_mm_scale_foldable(ffn_up) && ggml_cuda_mm_scale_foldable(ffn_gate))) {
         return false;
     }
 
@@ -5302,6 +5308,35 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             if (!up_has_mul || !gate_has_mul) {
                 return false;
             }
+    if (is_mul_mat_id && ffn_up->src[2] != ffn_gate->src[2]) {
+        return false;
+    }
+
+    static constexpr std::array<ggml_glu_op, 4> valid_glu_ops = { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI, GGML_GLU_OP_SWIGLU_CLAMP };
+
+    if (std::find(valid_glu_ops.begin(), valid_glu_ops.end(), ggml_get_glu_op(glu)) == valid_glu_ops.end()) {
+        return false;
+    }
+
+    if (const bool swapped = ggml_get_op_params_i32(glu, 1); swapped) {
+        return false;
+    }
+
+    return true;
+}
+
+// The fusion dispatcher (and the matchers it needs, e.g. ggml_cuda_should_fuse_mul_mat_vec_f and
+// ggml_cuda_rdna3_5_dense_glu_disabled) lives in ggml-cuda-try-fuse.cu; declared in ggml-cuda-try-fuse.cuh.
+
+// verify_band: callers that only pre-fill the mmvq Q8_1 activation cache (norm -> Q8_1, gated unary -> Q8_1)
+// and leave the matmul itself unchanged.  Their kernels are row-generic, so on RDNA4 and RDNA3_0 the verify band
+// (2..8 tokens) takes them too; the quantized values are the ones quantize_q8_1 would write, so W = 1..8
+// stay bit-identical.  GGML_CUDA_FUSE_Q8_1_VERIFY=0 turns it off.
+// `ggml_cuda_should_fuse_mul_mat_vec_q()` and `ggml_cuda_match_shared_expert()` live in mmvq.cu now
+// (block 09 extracted them for the shared-expert fusion); declared in mmvq.cuh.  Upstream's two later
+// refinements -- the VOLTA floor and the few-row-MMQ early-out -- are carried in mmvq.cu's copies.
+
+// Buffer- and batch-size independent, so graph_optimize produces the same graph topology for every ubatch size (see #29986).
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
@@ -7308,7 +7343,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 return e ? atoi(e) : 1;
             }();
             ggml_cuda_gdn_gather_index gdn_gather_index;
+            // the per-graph reader counts (TODO #379): built on the first count a matcher takes, so ~100 counts
+            // per graph_compute cost one pass over the graph instead of ~100 walks
+            ggml_cuda_use_counts use_counts;
+            cuda_ctx->use_counts_cur = &use_counts;
+            struct use_counts_reset_t {
+                ggml_backend_cuda_context * c;
+                ~use_counts_reset_t() { c->use_counts_cur = nullptr; }
+            } use_counts_reset{cuda_ctx};
             cuda_ctx->gdn_deferred_gathers.clear();
+            cuda_ctx->gdn_gather_index_cur = &gdn_gather_index;
+            cuda_ctx->gdn_gather_mode_cur  = fuse_gdn_state_gather ? gdn_gather_index_mode : -1;
+            struct gdn_gather_index_reset_t {
+                ggml_backend_cuda_context * c;
+                ~gdn_gather_index_reset_t() { c->gdn_gather_index_cur = nullptr; c->gdn_gather_mode_cur = -1; }
+            } gdn_gather_index_reset{cuda_ctx};
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -7363,9 +7412,25 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                if (fuse_gdn_state_gather && node->op == GGML_OP_GET_ROWS &&
+                    ggml_cuda_gdn_gather_candidate(cgraph, i) != nullptr) {
                     bool deferrable;
+                    if (gdn_gather_index_mode == 0) {
+                        deferrable = ggml_cuda_gdn_state_gather_deferrable(cgraph, i);
+                    } else {
+                        if (!gdn_gather_index.built) {
+                            ggml_cuda_gdn_gather_index_build(cgraph, gdn_gather_index);
+                        }
+                        deferrable = ggml_cuda_gdn_state_gather_deferrable(cgraph, i, gdn_gather_index);
+                        if (gdn_gather_index_mode == 2 && deferrable != ggml_cuda_gdn_state_gather_deferrable(cgraph, i)) {
                             GGML_ABORT("GDN gather index mismatch at node %d (%s): index %d, walk %d",
                                        i, node->name, (int) deferrable, (int) !deferrable);
+                        }
+                    }
+                    if (!deferrable && gdn_gather_index_mode != 0) {
+                        deferrable = ggml_cuda_gdn_conv_gather_deferrable(cgraph, i, gdn_gather_index);
+                    }
+                    // the conv-state gather of a one-kernel GDN conv step (gdn-conv-store.cu): the kernel reads the cache row
                     if (!deferrable && gdn_gather_index_mode != 0) {
                         deferrable = ggml_cuda_gdn_store_gather_deferrable(cgraph, i, gdn_gather_index);
                     }
@@ -7373,6 +7438,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         cuda_ctx->gdn_deferred_gathers.push_back(node);
                         continue;
                     }
+                }
 
                 if (op_timing) {
                     // bracket the fusion dispatch: a matching try_fuse launches its own

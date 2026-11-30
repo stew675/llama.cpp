@@ -434,13 +434,15 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         // ONE compaction for both arms: the ids mapping is tile-width independent (only the seams are not),
         // so the second arm's layout is re-emitted from the bounds this call writes instead of walking `ids`
         // again -- the duplicate launch measured +94 launches and ~2.7 % of 30B-A3B prefill (TODO #301).
-        // No dst: this is the delivery's two-dst pair fusion, so the helper's skipped-slot (id -1) zeroing
-        // would cover only one of the two outputs.  No graph in this tree emits an id of -1 (upstream's
-        // sentinel reaches the backend from test-backend-ops and from models this delivery does not serve),
-        // and a test can never select the pair fusion, so the arm is unreachable here.
+        // BOTH dsts: this is the delivery's two-dst pair fusion, and a skipped slot (id -1) must read 0 in the two
+        // outputs just as the per-op chain leaves it -- one unwritten dst is uninitialised compute memory (a NaN).
+        // The helper's zeroing blocks run in this same launch, so this costs no extra launch; a graph with no -1
+        // id zeroes nothing.  (r491: test-backend-ops -o MUL_MAT_FUSION's `skip=1` row DOES select this fusion --
+        // use_id, n_used=8, b=1, 17 tokens -- so the earlier "unreachable from a test" claim was wrong.)
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec_0.get(), expert_bounds.get(),
             src0s[0]->ne[2], ne12, n_expert_used, ne11, /*tile_width=*/J_best_i[0], si1, sis1, /*write_inverse =*/ dedup_bcast,
-            /*dst =*/ nullptr, /*nrows =*/ 0, /*stride_channel_dst =*/ 0, /*stride_col_dst =*/ 0, stream);
+            /*dst =*/ (float *) dsts[0]->data, dsts[0]->ne[0], dsts[0]->nb[1]/sizeof(float), dsts[0]->nb[2]/sizeof(float), stream,
+            /*dst2=*/ (float *) dsts[1]->data, dsts[1]->ne[0], dsts[1]->nb[1]/sizeof(float), dsts[1]->nb[2]/sizeof(float));
         CUDA_CHECK(cudaGetLastError());
         if (J_best_i[1] == J_best_i[0]) {
             // identical tile width => identical seams, so arm 1 reuses arm 0's tile_spec

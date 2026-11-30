@@ -119,23 +119,30 @@ static __global__ void mm_ids_helper(
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, int32_t * __restrict__ expert_bounds,
         const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
         const int si1, const int sis1, const bool write_inverse, const int ne_store,
-        float * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+        float * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
+        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
 
-    // The blocks after the expert blocks zero the dst rows of the skipped slots (id -1), the tokens are dealt out to them in turn.
-    // A launcher that does not own the MUL_MAT_ID dst (the delivery's MMB routed path, its two-dst pair fusion)
-    // passes nullptr: no graph in this tree emits an id of -1, and neither path can be reached from a test.
-    if (dst != nullptr && int(blockIdx.x) > n_experts) {
+    // The blocks after the expert blocks zero the dst rows of the skipped slots (id -1), the tokens are dealt out to
+    // them in turn.  A launcher that does not own the MUL_MAT_ID dst (the delivery's MMB routed path) passes
+    // nullptr: that kernel writes its own output.  A launcher with TWO dsts under this one mapping (the routed pair
+    // fusion) hands both in -- an unwritten dst is uninitialised compute memory, i.e. a NaN where the per-op chain
+    // writes 0 -- and both rows are zeroed here, in the blocks this launch already starts.
+    if ((dst != nullptr || dst2 != nullptr) && int(blockIdx.x) > n_experts) {
         const int nblocks = gridDim.x - n_experts - 1;
         for (int it = blockIdx.x - n_experts - 1; it < n_tokens; it += nblocks) {
             for (int iex = 0; iex < n_expert_used; ++iex) {
                 if (ids[it*si1 + iex] >= 0) {
                     continue;
                 }
-                float * dst_row = dst + it*stride_col_dst + iex*stride_channel_dst;
                 for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
-                    dst_row[i] = 0.0f;
+                    if (dst != nullptr) {
+                        dst[it*stride_col_dst + iex*stride_channel_dst + i] = 0.0f;
+                    }
+                    if (dst2 != nullptr && i < nrows2) {
+                        dst2[it*stride_col_dst2 + iex*stride_channel_dst2 + i] = 0.0f;
+                    }
                 }
             }
         }
@@ -303,7 +310,8 @@ static __global__ void __launch_bounds__(1024) mm_ids_helper_512_10(
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, int32_t * __restrict__ expert_bounds,
         const int n_tokens, const int nchannels_y,
         const uint3 tile_width, const int si1, const int sis1, const bool write_inverse,
-        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
+        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
     constexpr int n_experts    = 512;
     constexpr int n_expert_used = 10;
 
@@ -366,16 +374,25 @@ static __global__ void __launch_bounds__(1024) mm_ids_helper_512_10(
         }
     }
 
-    // The skipped slots' dst rows are zero (upstream zeroes them in the helper's extra blocks).
-    for (int idx = tid; dst != nullptr && idx < n_slots; idx += blockDim.x) {
+    // The skipped slots' dst rows are zero (upstream zeroes them in the helper's extra blocks), for BOTH dsts when
+    // the caller has two under this one mapping (the routed pair fusion).
+    for (int idx = tid; (dst != nullptr || dst2 != nullptr) && idx < n_slots; idx += blockDim.x) {
         const int token = idx / n_expert_used;
         const int iex   = idx - token * n_expert_used;
         if (ids[token * si1 + iex] >= 0) {
             continue;
         }
-        float * dst_row = dst + token*stride_col_dst + iex*stride_channel_dst;
-        for (int i = 0; i < nrows; ++i) {
-            dst_row[i] = 0.0f;
+        if (dst != nullptr) {
+            float * dst_row = dst + token*stride_col_dst + iex*stride_channel_dst;
+            for (int i = 0; i < nrows; ++i) {
+                dst_row[i] = 0.0f;
+            }
+        }
+        if (dst2 != nullptr) {
+            float * dst_row = dst2 + token*stride_col_dst2 + iex*stride_channel_dst2;
+            for (int i = 0; i < nrows2; ++i) {
+                dst_row[i] = 0.0f;
+            }
         }
     }
 }
@@ -387,7 +404,8 @@ static void launch_mm_ids_helper(
         int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
-        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
+        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
     GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
     GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
 
@@ -401,7 +419,7 @@ static void launch_mm_ids_helper(
     // at most one zeroing block per SM, beyond that a block takes several tokens.  A launcher with no dst
     // (the delivery's MMB routed path, its two-dst pair fusion) launches none: their skipped-slot rows are
     // not this call's to zero, and no graph in this tree emits an id of -1.
-    const int nblocks_zero = dst == nullptr ? 0 : std::min(n_tokens, ggml_cuda_info().devices[id].nsm);
+    const int nblocks_zero = (dst == nullptr && dst2 == nullptr) ? 0 : std::min(n_tokens, ggml_cuda_info().devices[id].nsm);
     const dim3 num_blocks(n_experts + 1 + nblocks_zero, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
     const size_t ne_shared_pad = n_expert_used_template == 0 ? std::max(n_expert_used_var, warp_size) : n_unroll*warp_size;
@@ -410,7 +428,7 @@ static void launch_mm_ids_helper(
     const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
     mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
         (ids, ids_src1, ids_dst, tile_spec, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store,
-         dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
+         dst, n_experts, nrows, stride_channel_dst, stride_col_dst, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
 }
 
 void ggml_cuda_launch_mm_ids_helper(
@@ -419,7 +437,8 @@ void ggml_cuda_launch_mm_ids_helper(
         int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
-        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
+        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
     // The 512-expert / 10-used fast path (block 00): one 1024-thread block instead of 512 one-warp expert
     // blocks.  RDNA3_5 (source of record) + RDNA4 only -- the shape is a qwen4exp host-expert model's.
     {
@@ -429,7 +448,8 @@ void ggml_cuda_launch_mm_ids_helper(
                 n_experts == 512 && n_expert_used == 10) {
             mm_ids_helper_512_10<<<1, 1024, 0, stream>>>(
                 ids, ids_src1, ids_dst, tile_spec, expert_bounds, n_tokens, nchannels_y, init_fastdiv_values(tile_width),
-                si1, sis1, write_inverse, dst, nrows, stride_channel_dst, stride_col_dst);
+                si1, sis1, write_inverse, dst, nrows, stride_channel_dst, stride_col_dst,
+                dst2, nrows2, stride_channel_dst2, stride_col_dst2);
             return;
         }
     }
@@ -438,42 +458,42 @@ void ggml_cuda_launch_mm_ids_helper(
         case  2:
             launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
             break;
         case  4:
             launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
             break;
         case  6:
             launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
             break;
         case  8:
             launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
             break;
         case 10:
             launch_mm_ids_helper<10>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
             break;
         case 16:
             launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
             break;
         case 32:
             launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
             break;
         default:
             launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
             break;
     }
 }

@@ -1,3 +1,9 @@
+// The delivery's CUDA graph fusion dispatcher (matchers + per-concern try-fuse arms).
+// Split out of ggml-cuda.cu (an upstream hub); declared here, defined in ggml-cuda-try-fuse.cu.
+#pragma once
+
+#include "common.cuh"
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 
 // Upstream #29948's dense fused gate/up/GLU MMQ predicate (defined in ggml-cuda.cu, next to the matcher the
@@ -24,8 +30,27 @@ struct ggml_cuda_gdn_gather_index {
         int  concat       = -1;    // index of the GDN conv CONCAT whose state (src[0]) roots at the gather
         int  n_concat     = 0;
     };
+    std::unordered_map<const ggml_tensor *, gather_info>      gathers; // keyed by the candidate GET_ROWS
+    std::unordered_map<const ggml_tensor *, std::vector<int>> writers; // cache root -> non-view nodes rooted at it
+    bool built = false;
 };
 void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_gather_index & idx);
+
+// Per-graph READER COUNTS (TODO #379).  A fusion matcher that elides a node's output must know how many nodes
+// read that output THROUGH VIEWS as well as directly, and every such count walked every source of every node.
+// On a 64-layer hybrid a graphs-off decode step takes ~100 of those counts per graph_compute (three per GDN layer
+// in ggml_cuda_gdn_norm_gate_match, one per gated MUL in ggml_cuda_find_mul_q8_1_matmul), which is most of the
+// dispatcher's host time.  One pass fills every tensor's count instead -- the same numbers the walk returns, by
+// construction: a source slot counts once for `src` and once for `src->view_src`.  Built on the first count taken
+// inside one graph_compute and dropped with it (ggml_backend_cuda_context::use_counts_cur).
+// GGML_CUDA_USE_COUNT_INDEX=0 walks (the pre-#379 behaviour); =2 runs both and aborts on a different answer, which
+// is the decision-equivalence oracle.
+struct ggml_cuda_use_counts {
+    std::unordered_map<const ggml_tensor *, int> uses;   // tensor -> number of node source slots reading it
+    bool built = false;
+};
 bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
 // the conv-state gather of a GDN layer whose direct conv reads the cache row itself (ggml_cuda_gdn_conv_direct)
 bool ggml_cuda_gdn_conv_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
+struct ggml_cuda_topk_moe_args;
+bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, struct ggml_cuda_topk_moe_args & args);

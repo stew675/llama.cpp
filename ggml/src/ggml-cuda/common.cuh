@@ -1953,10 +1953,32 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
 // the fusion dispatcher lives in its own TU (ggml-cuda-try-fuse.cu).
 bool ggml_cuda_fusion_disabled();
 
+// The per-graph READER COUNTS (TODO #379, defined in ggml-cuda-try-fuse.cuh): one pass over a graph that fills
+// every tensor's reader count, so a fusion matcher's whole-graph count is a lookup.
+struct ggml_cuda_use_counts;
+// The number of node sources that read `t` in `cgraph` -- directly, or through a view (`src->view_src`).  `uc` is
+// the node loop's per-graph index; when it is null (a caller outside the loop) the count walks the graph.
+// GGML_CUDA_USE_COUNT_INDEX=0 selects the walk, =2 runs both and aborts on a different answer (the oracle).
+int ggml_cuda_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t, const ggml_cuda_use_counts * uc);
+
 #define GGML_CUDA_HC_Q8_CNT 1024
 #define GGML_CUDA_HC_DOWN_DONE 1024   // >= n_tokens * (hc_lr/32) of the Q8_0 hc_mix band
 #define GGML_CUDA_MOE_GLU_Q8_CNT 4096
 #define GGML_CUDA_MOE_RED_CNT 4096
+#define GGML_CUDA_GDN_NG_CNT 1024     // >= n_seqs * H of the GDN norm fold (ggml_cuda_gdn_ng_*)
+
+// The GDN output gated norm the next GATED_DELTA_NET launch may produce (ggml_cuda_gdn_ng_arm, try-fuse at the GDN node;
+// taken by the decode kernel launch in gated_delta_net.cu)
+struct ggml_cuda_gdn_ng_request {
+    const ggml_tensor * gdn  = nullptr;   // the GATED_DELTA_NET node
+    const ggml_tensor * rn   = nullptr;   // RMS_NORM(attn view): skipped with its MUL when taken
+    const ggml_tensor * z    = nullptr;   // the gate operand
+    const ggml_tensor * w    = nullptr;   // the norm weight
+    const ggml_tensor * mm   = nullptr;   // the ssm_out matmul, whose Q8_1 input the launch writes
+    float               eps  = 0.0f;
+    int                 gate_at   = -1;   // the gate UNARY: skipped with its MUL (and the MUL's reshape) when taken
+    int                 gate_skip = 0;
+};
 
 // r496 (issue #485): the two residency knobs a cuBLAS handle obeys.  Read from the environment when the
 // handle is first created in a context, so per-process (both the mtmd clip context and the text context see
@@ -2003,6 +2025,9 @@ struct ggml_backend_cuda_context {
     // the per-graph index (ggml_cuda_gdn_gather_index *), its mode, -1 when the deferral is off
     void * gdn_gather_index_cur = nullptr;
     int    gdn_gather_mode_cur  = -1;
+    // the graph loop's per-graph reader counts (ggml_cuda_use_counts *), so that a fusion matcher's reader
+    // count is a lookup instead of a whole-graph walk; null outside the node loop
+    const void * use_counts_cur = nullptr;
 
 #ifdef USE_CUDA_GRAPH
     // Map from (first_node_ptr, token count) to cuda_graph - allows multiple graphs per context
@@ -2113,10 +2138,13 @@ struct ggml_backend_cuda_context {
     const ggml_cgraph * mwr_done_graph   = nullptr;
     int                 mwr_done_idx     = -1;
     // Q norm+rope deferred to its layer's K norm+rope node (one rms_norm_mul_rope_f32_qk_pair launch): the Q chain at
+    // qk_pend_i of qk_pend_graph, the K chain at qk_pend_j
     const ggml_cgraph * qk_pend_graph = nullptr;
     int                 qk_pend_i     = -1;
     int                 qk_pend_j     = -1;
     // gemma4's plain V norm between the two chains, folded into the pair's V row write (ggml_cuda_qk_pair_vnorm_ok)
+    const ggml_tensor * qk_pend_vnorm = nullptr;
+    // (expert slot, 32-row group) counters of the fused MoE gate/up -> Q8_1 publish (mul_mat_vec_q_moe); self-resetting
     int * moe_red_counters() {
         if (moe_red_cnt == nullptr) {
             CUDA_CHECK(ggml_cuda_device_malloc((void **) &moe_red_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_MOE_RED_CNT*sizeof(int), device));
@@ -2141,6 +2169,17 @@ struct ggml_backend_cuda_context {
         return hc_q8_cnt + curr_stream_no*GGML_CUDA_HC_Q8_CNT;
     }
 
+    // ggml_cuda_gdn_ng_*: per (sequence, head) counters, one slice per stream, zeroed once for every slice by a synchronous
+    // memset (as hc_down_done); the finisher resets each counter it completes
+    int * gdn_ng_counters() {
+        if (gdn_ng_cnt == nullptr) {
+            CUDA_CHECK(ggml_cuda_device_malloc((void **) &gdn_ng_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_GDN_NG_CNT*sizeof(int), device));
+            CUDA_CHECK(cudaMemset(gdn_ng_cnt, 0, GGML_CUDA_MAX_STREAMS*GGML_CUDA_GDN_NG_CNT*sizeof(int)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        return gdn_ng_cnt + curr_stream_no*GGML_CUDA_GDN_NG_CNT;
+    }
+
     unsigned int * hc_down_done_counters() {
         if (hc_down_done == nullptr) {
             CUDA_CHECK(ggml_cuda_device_malloc((void **) &hc_down_done, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_DOWN_DONE*sizeof(unsigned int), device));
@@ -2157,6 +2196,13 @@ struct ggml_backend_cuda_context {
     // GDN output norm (RMS_NORM + MUL) skipped at its node; the gate -> Q8_1 kernel computes it (ggml_cuda_gdn_norm_gate_*)
     const ggml_tensor * gdn_norm_pending = nullptr;
     int                 gdn_norm_gate_at = -1;   // the gate node that computes it
+    // GDN output gated norm produced by the GDN launch (ggml_cuda_gdn_ng_*): the armed request, and once a launch took
+    // it, the norm node and the gate node the try-fuse skips
+    ggml_cuda_gdn_ng_request gdn_ng_req;
+    const ggml_tensor *      gdn_ng_rn        = nullptr;
+    int                      gdn_ng_gate_at   = -1;
+    int                      gdn_ng_gate_skip = 0;
+    int *                    gdn_ng_cnt       = nullptr;
     // census (GGML_CUDA_FUSE_GDN_NORM_GATE_CENSUS=1, logged when the context is freed): [0] SIGMOID and [1] SILU gates
     // the gate -> Q8_1 kernel took with the norm, and [2] SILU gates it would have taken but
     // GGML_CUDA_FUSE_GDN_NORM_GATE_SILU=0 declined.  All three are counted AT THE GATE NODE, i.e. where the host walks
@@ -3115,21 +3161,57 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
 // Upstream a38695013 moved the weight scale onto the matmul (ggml_mul_mat_ext; ggml_get_src_scale() is
-// src[2+i] for MUL_MAT and src[3+i] for MUL_MAT_ID).  The delivery's fused arms (mmvq/mmq/mvf/MMB gate+up,
-// the +bias and +MUL folds) do not thread it into their kernels, so a SCALED matmul is not fused here: the
-// plain matmul chain plus ggml_cuda_op_mul_mat_scale computes it exactly (it is a post-multiply of the output
-// row).  Every validated model here is unscaled, so this costs the delivery nothing; threading the scale into
-// the fused kernels is the fast path, TODO #405.
+// src[2+i] for MUL_MAT and src[3+i] for MUL_MAT_ID).  A fused arm that elides the matmul node elides the node
+// that would have applied it (ggml_cuda_op_mul_mat_scale runs as that node's own forward pass), so a SCALED
+// matmul may only enter an arm whose kernel applies the scale itself -- the matmul launchers (r415's plain
+// fold) or a gate+up pair arm that threads it (r491, TODO #405).  Everything else declines: the plain chain
+// plus the scale pass computes it exactly (it is a post-multiply of the output row).
 static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
     return t != nullptr && (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(t, 0) != nullptr;
 }
 
+// Whether a matmul's weight scale is in a form the fused epilogues can APPLY (TODO #405), i.e. whether a gate+up
+// pair arm may thread it instead of declining.  True when there is nothing to apply.  The forms:
+//   * dense MUL_MAT: per-tensor (a scalar) only.  The fused epilogues index the scale with the routed ids and
+//     fall back to element 0 for a dense matmul, so a dense PER-CHANNEL scale (ggml_mul_mat_ext allows a vector
+//     of a->ne[1]) has no index they can use -- e.g. gemma-4-26B-A4B QAT's per-expert router scale [n_expert],
+//     which stays on the plain chain + scale pass;
+//   * routed MUL_MAT_ID: per-tensor, or per-expert (one contiguous F32 value per expert of src0).  A
+//     per-channel x per-expert scale is not threaded (mul_mat_scale_id can apply one; no kernel epilogue does);
+//   * and only for the weight types whose fused kernel HAS the epilogue.  That is NVFP4 in mmvq (the fused MMVQ
+//     gate kernel multiplies the reduced row, per-tensor or per-expert).  NOT F8_E4M3: the delivery's fused MMVF
+//     arms admit F32/F16/BF16 only (mmvf.cu's epilogue has the F8 form, the delivery's matcher does not reach it),
+//     and NOT the MMQ gate arms (the routed `has_gate` kernel applies no scale, and the dense interleaved form is
+//     not instantiated here) -- those pairs keep the class decline.
+// src[3+i] (the INPUT scale) is not part of this: no backend applies it (the CPU reference applies src[2+i]
+// only), so both the fused and the plain chain ignore it.
+static inline bool ggml_cuda_mm_scale_foldable(const struct ggml_tensor * t) {
+    const struct ggml_tensor * s = ggml_get_src_scale(t, 0);
+    if (s == nullptr) {
+        return true;
+    }
+    if (s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s)) {
+        return false;
+    }
+    if (t->src[0]->type != GGML_TYPE_NVFP4) {
+        return false;
+    }
+    if (ggml_is_scalar(s)) {
+        return true;
+    }
+    return t->op == GGML_OP_MUL_MAT_ID && s->ne[0] == t->src[0]->ne[2] &&
+           s->ne[1] == 1 && s->ne[2] == 1 && s->ne[3] == 1;
+}
+
 // Upstream gate+up+GLU / shared-expert matcher predicate (defined in ggml-cuda.cu).
+// thread_scale: the caller's fused arm threads the pair's weight scales into its kernel, so a scaled pair may be
+// fused.  The caller that cannot (the shared-expert fusion, one launch over four lanes) leaves it false.
 bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                    const ggml_tensor * ffn_gate,
                                    const ggml_tensor * glu,
                                    const ggml_tensor * ffn_up_bias = nullptr,
-                                   const ggml_tensor * ffn_gate_bias = nullptr);
+                                   const ggml_tensor * ffn_gate_bias = nullptr,
+                                   const bool          thread_scale = false);
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
@@ -3220,6 +3302,8 @@ struct ggml_cuda_mm_fusion_args_device {
     const float * gb_dt = nullptr;
     const float * gb_a = nullptr;
     int gb_nrows = 0;
+    // 1: the beta rows store sigmoid(v) (the merged ssm_beta_alpha fold, which writes the SIGMOID node's tensor)
+    int gb_beta_sig = 0;
     // mmvq row concat GDN epilogue (ggml_cuda_mm_fusion_args_host::gdn_*): reads gb_dt / gb_a; -1: no such segment
     int gdn_gate_seg = -1;
     int gdn_beta_seg = -1;

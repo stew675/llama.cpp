@@ -9,6 +9,7 @@
 // Several sequences (a verify step of two slots in one batch, --kv-unified): one block row per sequence; their state is the
 // GET_ROWS copy (not deferred: one sequence's cache rows may be another's source), the slots are the sequences' cells.
 #include "gdn-conv-store.cuh"
+#include "ggml-cuda-try-fuse.cuh"
 #include "unary.cuh"
 #include "ggml-impl.h"
 
