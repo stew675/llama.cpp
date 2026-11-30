@@ -30,6 +30,7 @@
 //
 // Cache the *value*, not the getenv() pointer: the MSVC CRT returns a buffer that the next getenv()
 // call overwrites, so a cached `const char *` can end up pointing at a different variable's value.
+#define GGML_ENV_STR(name) ([]() -> const char * { \
 
 struct ggml_backend_meta_device;
 struct ggml_backend_meta_buffer_type;
@@ -164,6 +165,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
 // falls back to a pageable `read_buf` and issues a raw async H2D from anonymous memory, which the SDMA
 // engine can read directly and fault on (ROCm 7.14, gfx1201) -- the `--load-mode none` startup fault.
     std::vector<ggml_backend_event_t> simple_events;
+};
 
 static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_t dev) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
@@ -174,6 +176,7 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
         if (simple_ev == nullptr) {
             for (ggml_backend_event_t e : ev_ctx->simple_events) {
                 ggml_backend_event_free(e);
+            }
             delete ev_ctx;
             return nullptr;
         }
@@ -250,6 +253,7 @@ static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const gg
     if (op->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
+    return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
 }
 
 static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -3464,17 +3468,91 @@ struct ggml_backend_meta_context {
     std::string                 name;
     std::vector<backend_config> backend_configs;
     ggml_context_ptr            ctx;
+    // Stable metadata-only per-device descriptors for collapsed host expert masters.  Keyed by the host
+    // master pointer; the descriptor POINTER must not change across Meta graph rebuilds, because the
+    // per-device graph-capture property compare includes the child node's `src[]` pointer identity.
+    std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> ns_desc_cache;
+    std::vector<std::unique_ptr<ggml_tensor>>                           ns_desc_storage;
+    // Cached tensor-split geometry of every collapsed host master (the model callback is regex-heavy; the
+    // scheduler re-asks the no-split hook before EVERY compute, so deriving it per token is far too costly).
+    std::unordered_map<const ggml_tensor *, std::vector<ggml_backend_meta_moe_geom>> ns_geom_cache;
     std::vector<ggml_cgraph *>  cgraphs_aux;
     std::vector<ggml_tensor *>  nodes_aux;
+    // ALL_GATHER collectives: the node to run after each subgraph (or -1) and the scratch destination
+    // views the copies write through, one per (source device, destination device) pair
+    std::vector<int>            gather_nodes;
+    std::vector<ggml_tensor *>  gather_views;
     size_t                      n_reduce_steps;
     int                         max_nnodes    = 0;
     size_t                      max_tmp_size  = 0;
     size_t                      max_subgraphs = 0;
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
+    // the scheduler's eval-callback flag, stashed by graph_optimize and replayed into the child
+    // backends' per-device marking pass (graph_compute) so a callback-split graph stands the F32
+    // elision down exactly as the single-backend path does
+    bool                        opt_has_eval_callback = false;
+
+    // Issue #308: a segmented (fused) tensor upload that took the ASYNC arm may have queued a zero guard
+    // PAST the requested range (the `copy_experts` MMQ pad, see the comment on the arm below).  The loader's
+    // chunked upload can then hand the NEXT chunk -- whose first bytes are real weight data -- to the
+    // SYNCHRONOUS splice, and a synchronous write is not ordered against copies already queued on a device
+    // stream: a late guard zeroes those bytes, so two loads of the same file produce different weights (each
+    // load internally deterministic, the fingerprint differing between loads).  This flag means "an async
+    // segmented upload may still be in flight on a model/weights buffer"; the synchronous arm drains it
+    // first, which also restores the intended ordering (guard first, real bytes after).
+    bool                        seg_upload_async_pending = false;
+    size_t                      seg_upload_drain_count = 0;
+
+    // op-offload H2D staging for the tensor split (issue #50 WIP).  The scheduler's own staging path
+    // assumes one destination and an event on the split backend's device; under -sm tensor one logical
+    // upload is spliced across N devices and the split's consumers read the per-device "simple"
+    // tensors, so the meta backend owns the lifecycle: `stage_input` lands each device's chunk in that
+    // device's own ring on its auxiliary copy stream (overlapping the previous split's compute), and
+    // `graph_compute` waits for those copies, points the simple tensors at the slots and frees them
+    // once the child graphs are launched.
+    struct stage_chunk {
+        ggml_backend_t backend   = nullptr; // the simple backend that owns the slot
+        size_t         device    = 0;
+        void *         slot      = nullptr; // that backend's ring slot for this upload
+        size_t         size      = 0;       // bytes per block (gather) or of the whole copy
+        size_t         tail_zero = 0;       // backend row-padding tail to zero after payload (alloc - copy)
+        size_t         src       = 0;       // offset into the host source (0 for a MIRRORED split)
+        size_t         stride    = 0;       // host-source stride between blocks (gather only)
+        size_t         n_copies  = 0;       // number of blocks to gather (0 = plain contiguous upload)
+        void *         orig      = nullptr; // the simple tensor's data, restored after the launch
+        bool           view      = false;   // the expert cache serves this slot in place (TODO #388)
+    };
+    struct stage_entry {
+        ggml_tensor * tensor = nullptr;   // the split input (a tensor of this backend)
+        ggml_tensor * master = nullptr;   // the host weight it was staged from (the cache's table key)
+        int            slot   = 0;
+        std::vector<stage_chunk> chunks;  // one per device that holds part of the upload
+    };
+    std::vector<stage_entry> stage_pending; // staged by `stage_input`, drained by `graph_compute`
+    int   stage_slot_next = 0;
+    int   stage_n_slots   = 3;              // the transport's buffer count, read from the devices (see the ctor)
+    std::vector<std::vector<ggml_backend_event_t>> stage_done_ev; // [device][slot], upload complete
+    std::vector<std::vector<ggml_backend_event_t>> stage_free_ev; // [device][slot], slot reusable
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    // sequence parallelism (TOKEN_SCATTER / token-axis ALL_GATHER); null = the generic paths in graph_compute
+    ggml_backend_comm_reduce_scatter_tensor_t comm_reduce_scatter = nullptr;
+    ggml_backend_comm_all_gather_tensor_t     comm_all_gather     = nullptr;
+    // WDDM (Windows) only: submits every rank's queued launches before the caller can block on one of them.
+    ggml_backend_comm_flush_t comm_flush                          = nullptr;
+    // per subgraph: the TOKEN_SCATTER node whose reduce-scatter replaces the subgraph's all-reduce (or -1);
+    // per subgraph: the node index to AllReduce at the end of the subgraph (or -1 if none / replaced by scatter);
+    // per compute graph: delayed-PARTIAL intermediates and reduce-scatter sources that stay unreduced;
+    // per node: 1 = that node is filled by a collective and left out of the per-device subgraphs
+    std::vector<int>            scatter_nodes;
+    std::vector<int>            reduce_nodes;
+    std::vector<int>            unreduced_nodes;
+    // sequence parallelism: executed-form totals of this backend and the set of forms already reported
+    int64_t                     seqpar_exec_total[5] = { 0, 0, 0, 0, 0 };
+    unsigned                    seqpar_forms_logged = 0;
+    std::vector<char>           collective_node;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -3494,12 +3572,54 @@ struct ggml_backend_meta_context {
         }
         name += ")";
 
+        // op-offload H2D staging (issue #50 WIP): the ring depth must be the SAME number the slab sizes the
+        // transport region from, because a slot that does not fit makes the WHOLE input decline
+        // (`ggml_backend_meta_stage_input` reserves every device's slot before it uploads anything, so a partial
+        // ring is never used).  It is read from the devices this split wraps through the generic
+        // `slab_stage_slots` hook -- the one number the scheduler's pipeline depth and the slab's region also
+        // follow -- so the three cannot drift.  The staging path re-reads it per upload as well, because the
+        // residency rule that can LOWER it runs after this backend exists.
+        {
+            stage_n_slots = 3;
+            for (size_t j = 0; j < n_devs && j < simple_backends.size(); j++) {
+                const int v = ggml_backend_meta_dev_bufs(simple_backends[j]);
+                if (v > 0 && v < stage_n_slots) {
+                    stage_n_slots = v;   // the minimum: every device stages into its own ring
+                }
+            }
+            if (stage_n_slots < 1) {
+                stage_n_slots = 1;
+            }
+            if (stage_n_slots > 16) {
+                stage_n_slots = 16;
+            }
+            stage_done_ev.resize(n_devs);
+            stage_free_ev.resize(n_devs);
+            for (size_t j = 0; j < n_devs; j++) {
+                stage_done_ev[j].resize(stage_n_slots, nullptr);
+                stage_free_ev[j].resize(stage_n_slots, nullptr);
+            }
+        }
+
+        // The comm layer (an all-reduce / reduce-scatter domain) is supplied by ONE backend library, and it
+        // decides whether it can serve THIS split.  A split whose devices come from several per-arch variant
+        // libraries is served when that library can place every rank (it resolves a foreign rank through the
+        // public device properties and runs the collective on a stream it owns) -- issue #453: the r453 cut
+        // refused such a split outright and took the generic per-device path, which measured 16x slower than the
+        // fat library it replaced, so a mixed pair lost the point of `-sm tensor`.  Anything the library cannot
+        // serve (a non-HIP backend, a device it cannot address) makes the init return null, and then the generic
+        // per-device all-reduce runs: correct, slow, and said so once.
         if (n_devs > 1) {
+            ggml_backend_reg_t comm_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
             ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
+                comm_reg, "ggml_backend_comm_init");
             if (comm_init != nullptr) {
                 comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
             }
+            if (comm_ctx == nullptr) {
+                GGML_LOG_INFO("%s: no comm domain for this %zu-device split -- the all-reduce uses the generic "
+                              "per-device path\n", __func__, n_devs);
             }
         }
         if (comm_ctx != nullptr) {
@@ -3507,6 +3627,15 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            comm_reduce_scatter = (ggml_backend_comm_reduce_scatter_tensor_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_reduce_scatter_tensor");
+            comm_all_gather = (ggml_backend_comm_all_gather_tensor_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_all_gather_tensor");
+            comm_flush = (ggml_backend_comm_flush_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_flush");
         }
     }
 
@@ -3517,6 +3646,11 @@ struct ggml_backend_meta_context {
             GGML_ASSERT(comm_free != nullptr);
             comm_free(comm_ctx);
         }
+        for (size_t j = 0; j < stage_done_ev.size(); j++) {
+            for (size_t s = 0; s < stage_done_ev[j].size(); s++) {
+                ggml_backend_event_free(stage_done_ev[j][s]);
+                ggml_backend_event_free(stage_free_ev[j][s]);
+            }
         }
         for (auto & bc : backend_configs) {
             ggml_backend_free(bc.backend);
