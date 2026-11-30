@@ -354,6 +354,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const bool tensor_parallel = ggml_get_fa_tensor_parallel() && !GGML_CUDA_CC_IS_RDNA3_0(cc) &&
         !(rdna4_gqa_stock && GGML_CUDA_CC_IS_RDNA4(cc));
 
+    // `tensor_parallel` is true) it is preferable to minimize wasted compute vs. duplicate I/O for the
     // mask, so ncols2 is the largest power of two that DIVIDES the group; everywhere else it is the
     // tests computed.  Both are capped by head size (upstream 786da8594).
     const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
