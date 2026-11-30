@@ -927,8 +927,11 @@ static test_result test_host_weight_read_by_several_splits(ggml_backend_t gpu, g
             }
         }
 
-        if (ggml_backend_sched_get_n_splits(sched.get()) != 3) {
-            return fail("view: got %d splits, expected 3", ggml_backend_sched_get_n_splits(sched.get()));
+        // delivery r327 split rule: a same-backend split starts only once the current split has an input
+        // (`split->n_inputs > 0`, ggml-backend.cpp), so the inputless first split does not become its own
+        // split here (2 instead of upstream's 3); the two copies below are unchanged and still distinct.
+        if (ggml_backend_sched_get_n_splits(sched.get()) != 2) {
+            return fail("view: got %d splits, expected 2", ggml_backend_sched_get_n_splits(sched.get()));
         }
 
         if (cb_state.count != 2) {

@@ -25,6 +25,7 @@ static __global__ void mul_mat_vec_f(
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const int ids_stride) {
+        const int ids_stride, const int nrows) {
     static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
         (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 src1 needs BF16 or FP8 weights");
     static_assert(std::is_same_v<T_dst, float> || (std::is_same_v<T_dst, nv_bfloat16> &&
@@ -372,6 +373,7 @@ static __global__ void mul_mat_vec_f(
     ggml_cuda_pdl_lc();
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
         sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
 
         if constexpr (has_fusion) {
@@ -411,7 +413,6 @@ static __global__ void mul_mat_vec_f(
     if (tid >= ncols_dst) {
         return;
     }
-
     float value = sumf[tid];
 
     if constexpr (has_fusion) {
@@ -468,6 +469,7 @@ static __global__ void mul_mat_vec_f(
     if constexpr (!std::is_same_v<T, ggml_fp8_e4m3_t>) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale);
     }
+}
 }
 
 #if !defined(GGML_USE_HIP)
@@ -557,6 +559,7 @@ static void mul_mat_vec_f_switch_fusion(
         const dim3 & block_dims, const dim3 & block_nums, const int nbytes_shared, const int ids_stride, const cudaStream_t stream) {
 
     const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, nbytes_shared, stream};
+
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
         fusion.x_scale != nullptr || fusion.gate_scale != nullptr;

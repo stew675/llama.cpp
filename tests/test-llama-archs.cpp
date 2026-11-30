@@ -241,6 +241,7 @@ static ggml_backend_buffer_type_t non_host_buffer_type() {
         /* .set_tensor_n  = */ nullptr,
         /* .get_tensor_n  = */ nullptr,
         /* .cpy_tensor_n  = */ nullptr,
+        /* .get_tensor_split_plan = */ nullptr,
     };
     static ggml_backend_buffer_type buft = {
         /* .iface = */ {
@@ -254,6 +255,9 @@ static ggml_backend_buffer_type_t non_host_buffer_type() {
             /* .get_alloc_size   = */ nullptr,
             /* .get_alloc_size_n = */ nullptr,
             /* .is_host          = */ nullptr,
+            /* .get_compute_margin_pct = */ nullptr,
+            /* .alloc_buffer_usage = */ nullptr,
+            /* .get_compute_chunk_bytes = */ nullptr,
         },
         /* .device  = */ ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
         /* .context = */ nullptr,
@@ -286,6 +290,8 @@ static bool host_experts_test(const llm_arch arch) {
         default:
             return false;
     }
+}
+
 }
 
 // writes arch-resolved GGUF keys into the fixture context, the test-side equivalent of llama_model_saver
@@ -1783,6 +1789,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 LOG(template_row_res.c_str(), status_nmse.c_str(), nmse_str, status_roundtrip.c_str(), status_mixed.c_str(), mixed_str);
             }
         }
+    }
     }
 
     if (n_tests == 0) {

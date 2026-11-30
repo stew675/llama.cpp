@@ -481,6 +481,20 @@ public:
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
 
     llm_attn_mask self_attn_mask;
+    const llama_hparams hparams;
+    const llama_cparams cparams;
+
+    const llama_kv_cache_context * mctx;
+};
+
+// V3 derived kq mask: the compact per-cell state that can replace the packed
+// [n_kv, n_tps, 1, n_stream] kq mask.  flash attention derives each cell's visibility from
+// cell_pos[j] vs [tok_lo[i], tok_hi[i]] instead of loading the mask from memory.
+//
+// the packed mask tensor is still created by the graph builder (so every consumer keeps working
+// unchanged) - it simply ends up without consumers when the derived form is used, and the gallocr
+// then leaves it unallocated (no VRAM, no host copy, no per-ubatch fill).
+class llm_graph_input_kq_derived : public llm_graph_input_i {
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -1195,6 +1209,7 @@ struct llm_graph_context {
 
     llm_graph_result * res;
 
+
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
@@ -1408,6 +1423,7 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,

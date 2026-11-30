@@ -625,6 +625,7 @@ struct common_params {
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)
@@ -672,6 +673,7 @@ struct common_params {
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
+
 
     // llama-connect params
     bool        server_connect      = false;
@@ -954,6 +956,7 @@ std::string common_get_env(const std::string & name);
 void        common_set_env(const std::string & name, const std::string & value);
 
 //
+//
 // Filesystem utils
 //
 
@@ -1039,6 +1042,7 @@ struct common_init_result {
 
     llama_model * model();
     llama_context * context();
+
 
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();

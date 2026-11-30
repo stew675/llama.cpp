@@ -36,23 +36,31 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
 
     max_val = warp_reduce_max<warp_size>(max_val);
 
-    float sum = 0.f;
+    if (experts_per_thread == 1) {
+        const bool  active  = !use_limit || (lane < limit);
+        vals[0]             = active ? expf(vals[0] - max_val) : 0.f;
+        const float sum     = warp_reduce_sum(vals[0]);
+        const float inv_sum = 1.0f / sum;
 
+            vals[0] *= inv_sum;
+        }
+        return;
+
+    // phase 1: per "virtual warp" (the generic kernel's consecutive 32-column group)
+    float partial = 0.f;
 #pragma unroll
-    for (int i = 0; i < experts_per_thread; i++) {
-        const int  idx    = lane + i * warp_size;
-        const bool active = !use_limit || (idx < limit);
-        if (active) {
-            const float val = expf(vals[i] - max_val);
-            vals[i]         = val;
-            sum += val;
-        } else {
-            vals[i] = 0.f;
+    for (int w = 0; w < experts_per_thread; w++) {
+        const int   idx    = lane + w * WARP_SIZE;
+        const bool  active = !use_limit || (idx < limit);
+        vals[w]            = active ? expf(vals[w] - max_val) : 0.f;
+        const float rw     = warp_reduce_sum(vals[w]);
+        if (lane == w) {
+            partial = rw;
         }
     }
 
-    sum = warp_reduce_sum<warp_size>(sum);
-
+    // phase 2: re-reduce the per-warp results (lanes >= experts_per_thread contribute 0)
+    const float sum     = warp_reduce_sum(lane < experts_per_thread ? partial : 0.f);
     const float inv_sum = 1.0f / sum;
 
 #pragma unroll
@@ -144,6 +152,19 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
     }
     return n_experts / warp_size + 1;
 }
+static __device__ __forceinline__ void topk_moe_argmax_stage(float & max_val, int & max_expert) {
+    if (val > max_val || (val == max_val && expert < max_expert)) {
+static __device__ __forceinline__ void topk_moe_argmax_stage_bias(float & max_val, float & max_val_s, int & max_expert) {
+    if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
+static __device__ __forceinline__ uint64_t topk_moe_key(const float v, const int expert) {
+static __device__ __forceinline__ float topk_moe_key_val(const uint64_t key) {
+static __device__ __forceinline__ int topk_moe_key_expert(const uint64_t key) {
+static __device__ __forceinline__ uint64_t topk_moe_key_max_stage(const uint64_t key) {
+static __device__ __forceinline__ void topk_moe_sort_keys(uint64_t (&key)[E]) {
+    for (int k = 2; k <= E; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = 0; i < E; ++i) {
+                if (l > i) {
 
 /*
     This kernel does the following:
@@ -167,6 +188,13 @@ __global__ void topk_moe_cuda(const float *         logits,
                               const topk_moe_config config) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
+    if constexpr (router) {
+        if (tid < WARP_SIZE) {
+        for (int col2 = tid; col2 < r_ncols2; col2 += block_size) {
+        if (tid < WARP_SIZE) {
+        if (tid == 0) {
+        if (!s_last) {
+        if (tid == 0) {
 #if defined(GGML_USE_MUSA)
     // MUSA: every warp of a partially filled block must reach the barrier below.
     const int row = MIN(blockIdx.x * blockDim.y + threadIdx.y, n_rows - 1);
@@ -267,6 +295,16 @@ __global__ void topk_moe_cuda(const float *         logits,
 
     ggml_cuda_pdl_lc();
     for (int k = 0; k < n_expert_used; k++) {
+    if constexpr (sorted_ok) {
+        if (use_sorted) {
+            for (int i = 0; i < experts_per_thread; i++) {
+            for (int k = 0; k < n_expert_used; k++) {
+                if (key[0] == best) {
+                    for (int i = 0; i < experts_per_thread - 1; i++) {
+                if ((k & (WARP_SIZE - 1)) == threadIdx.x) {
+                if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
+                    if (config.with_norm) {
+    for (int k = 0; k < (use_sorted ? 0 : n_expert_used); k++) {
         float max_val    = wt[0];
         int   max_expert = threadIdx.x;
 
@@ -292,8 +330,6 @@ __global__ void topk_moe_cuda(const float *         logits,
                     max_val    = val;
                     max_val_s  = val_s;
                     max_expert = expert;
-                }
-            }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
                 selection_wt[max_expert / warp_size] = -INFINITY;
@@ -315,8 +351,6 @@ __global__ void topk_moe_cuda(const float *         logits,
                 if (val > max_val || (val == max_val && expert < max_expert)) {
                     max_val    = val;
                     max_expert = expert;
-                }
-            }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
                 wt[max_expert / warp_size] = -INFINITY;
@@ -342,6 +376,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 
         for (int i = 0; i < experts_per_thread; i++) {
             output_weights[i] *= inv_sum;
+            for (int j = 0; j < n_expert_used; j++) {
         }
     }
 
@@ -354,6 +389,7 @@ __global__ void topk_moe_cuda(const float *         logits,
         const int idx = i * warp_size + threadIdx.x;
         if (idx < n_expert_used) {
             weights[idx] = output_weights[i] * scale_val;
+            if (config.with_norm) {
         }
     }
 }
@@ -369,72 +405,18 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                                  const int                   n_expert_used,
                                  const float                 clamp_val,
                                  const float                 scale_val,
-                                 const topk_moe_config       config) {
-    GGML_ASSERT(!(config.with_norm && config.delayed_softmax) &&
-                "delayed softmax is not supported with weight normalization");
-    const int    rows_per_block = TOPK_MOE_ROWS_PER_BLOCK;
-    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    dim3         grid_dims((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
-    dim3         block_dims(warp_size, rows_per_block, 1);
-    cudaStream_t stream = ctx.stream();
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
-
-    switch (n_expert) {
-        case 1:
-            ggml_cuda_kernel_launch(topk_moe_cuda<1, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 2:
-            ggml_cuda_kernel_launch(topk_moe_cuda<2, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 4:
-            ggml_cuda_kernel_launch(topk_moe_cuda<4, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 8:
-            ggml_cuda_kernel_launch(topk_moe_cuda<8, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 16:
-            ggml_cuda_kernel_launch(topk_moe_cuda<16, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 32:
-            ggml_cuda_kernel_launch(topk_moe_cuda<32, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 64:
-            ggml_cuda_kernel_launch(topk_moe_cuda<64, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 128:
-            ggml_cuda_kernel_launch(topk_moe_cuda<128, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 256:
-            ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 288: // StepFun 3.7
-            ggml_cuda_kernel_launch(topk_moe_cuda<288, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 384: // DeepSeek V4.1
-            ggml_cuda_kernel_launch(topk_moe_cuda<384, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 512:
-            ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        case 576:
-            ggml_cuda_kernel_launch(topk_moe_cuda<576, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-            break;
-        default:
-            GGML_ASSERT(false && "fatal error");
-    }
+static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
 }
 
 void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
@@ -464,6 +446,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     const int n_expert_used = weights->ne[1];
 
     const bool with_norm = denom != nullptr;
+    float clamp_val = -INFINITY;
 
     // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
     float clamp_val = -INFINITY;
