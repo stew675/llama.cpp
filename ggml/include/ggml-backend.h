@@ -48,6 +48,7 @@ extern "C" {
     // target context is allocated, before an auxiliary context is created.  No-op for backends without a
     // cache.  Returns true when a cache remains active.  `max_host_table_bytes` is the largest single
     // host-resident weight tensor (wip/slab-ring-region: sizes the slab's staging region).
+    GGML_API bool                  ggml_backend_dev_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes);
 
     // WIP r42 (TODO #42): reserve `bytes` of this device's free VRAM for the post-prefill compute
     // layout.  Called at the prefill -> decode transition, before the MoE expert cache arena is sized.
@@ -68,11 +69,13 @@ extern "C" {
     // Called at the prefill -> decode transition, after the wide compute layout is released and the narrow
     // one re-reserved, so the stood-down tables can be re-allocated while the survivors stay resident.
     // Returns true when anything was re-armed.
+    GGML_API bool                  ggml_backend_dev_moe_cache_rearm(ggml_backend_dev_t dev);
 
     // wip/host-expert-dio-cache: enable the bounded pinned host pool (`--host-experts pool`) and register
     // the on-disk source of a host-resident expert tensor.  Routed through the device API so a backend-DL
     // build (and a Windows DLL) links without a direct ggml-cuda forward declaration (issue #130).
     // No-op for a backend without the host pool.
+    GGML_API void                  ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_t dev, bool on);
     // r143: the model owning this device's host-expert masters is going away; drop the tables it registered.
     GGML_API void                  ggml_backend_dev_moe_cache_forget(ggml_backend_dev_t dev);
 
@@ -83,9 +86,11 @@ extern "C" {
     // r273: `explicit_abs` = the operator typed this number (`-lme N`, `MOE_HOST_POOL_MIB`).  An explicit
     // absolute budget is a RESERVATION and is honoured in full; a derived one (`-lme auto`'s resolution)
     // is still subject to the pool's own MOE_HOST_POOL_RAM_PCT ceiling.
+    GGML_API void                  ggml_backend_dev_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes, bool explicit_abs);
     GGML_API void                  ggml_backend_dev_moe_heat_open(ggml_backend_dev_t dev, const char * model_path);
     GGML_API int64_t               ggml_backend_dev_moe_heat_score(ggml_backend_dev_t dev, int layer, const char * name, int n_experts, size_t host_bytes);
     // r212: tell the host pool how the model was loaded (1 = O_DIRECT) so its fills can mirror it.
+    GGML_API void                  ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct);
 
     // wip/apu-expert-gtt P2: the GTT EXPERT STORE -- a UMA-only resident expert tier.  `open` accepts (or
     // refuses) a budget of `extent_bytes` and answers the DEVICE buffer type to place the resident MoE expert

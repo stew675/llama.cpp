@@ -29,7 +29,12 @@ bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_
 }
         const bool          is_clamp = denom->op == GGML_OP_CLAMP;
         const bool          is_bias  = denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
+            args.norm = false;
             return true;
+        args.norm_bias = is_bias;
+        node_idx++;
+
+        // DIV <- CLAMP|SCALE, RESHAPE
     const ggml_tensor * wf   = nd[4]->src[0];
     const ggml_tensor * wg   = nd[8]->src[0];
     ggml_tensor *       dst  = nd[11];

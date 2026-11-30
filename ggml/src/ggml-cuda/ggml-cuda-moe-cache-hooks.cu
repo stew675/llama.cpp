@@ -5,6 +5,8 @@
 #include "common.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda-vmm.h"
+#include "moe-expert-cache.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -62,7 +64,9 @@ void ggml_backend_cuda_stage_release(ggml_backend_t backend, int slot) {
 static bool ggml_backend_cuda_stage_from_cache(ggml_backend_cuda_context * cuda_ctx, const void * src, size_t offset,
         size_t width, size_t stride_src, size_t n_copies, void * dst, ggml_backend_event_t ev, bool defer) {
     GGML_UNUSED(defer);
+    if (!moe_cache_enabled()) {
         return false;
+    }
     static cudaEvent_t order_ev[GGML_CUDA_MAX_DEVICES] = {};
     const int dev = cuda_ctx->device;
     if (order_ev[dev] == nullptr && cudaEventCreateWithFlags(&order_ev[dev], cudaEventDisableTiming) != cudaSuccess) {
@@ -346,7 +350,16 @@ bool ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tenso
 // Session 7 identity fast path (see moe-expert-cache.h).  Called by the scheduler before it reads the
 // routing ids back to the host: a true lets it skip the readback, the full device synchronize it forces,
 // the used-expert pruning and the copy, because the consumer reads the compact arena with the raw ids.
+bool ggml_backend_cuda_moe_cache_take_over(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, int64_t n_tok) {
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    return moe_cache_take_over(weight, weight_cpy, n_tok, ctx->device);
+}
+
+// TODO #133: the side-effect-free pre-staging query (see the iface comment).  Answers for the host master
+// `weight`, keyed exactly like the take-over that will follow it.
+// wip/apu-expert-gtt P5: the tier's prefill-band fill path (see `moe_cache_prefill_stream`).  Runs on the
+// backend's COMPUTE stream: that is the stream that read `input_cpy` for the previous ubatch, so the write needs
+// no cross-stream event (exactly like the device gather below), and the fills then overlap the split's compute.
 bool ggml_backend_cuda_moe_cache_prefill_stream(ggml_backend_t backend, const ggml_tensor * weight,
         const ggml_tensor * weight_cpy, const void * used, int64_t n_expert, int64_t n_tok) {
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
@@ -371,8 +384,16 @@ bool ggml_backend_cuda_moe_cache_register(ggml_backend_t backend, const struct g
                                    slices, n_slices) >= 0;
 }
 
+bool ggml_backend_cuda_moe_cache_pending(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    return moe_cache_pending(cuda_ctx->device);
+}
+
+int64_t ggml_backend_cuda_moe_cache_band(ggml_backend_t backend) {
     const ggml_backend_cuda_context * cuda_ctx = (const ggml_backend_cuda_context *) backend->context;
+    return moe_cache_max_tok_dev(cuda_ctx->device);
+}
+
 bool ggml_backend_cuda_moe_cache_gather(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const ggml_tensor * ids, size_t slice_off, int split_axis) {
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(ctx->device);   // issue #294: the scheduler leaves another split's device current

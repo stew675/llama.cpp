@@ -738,25 +738,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
 
     const int n_expert_used = weights->ne[1];
 
-    const bool with_norm = denom != nullptr;
-
-    // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
     float clamp_val = -INFINITY;
-    float norm_bias = 0.0f;
-    if (denom && denom->op == GGML_OP_SCALE) {
-        norm_bias = ggml_get_op_params_f32(denom, 1);
-    } else if (denom) {
-        clamp_val = ggml_get_op_params_f32(denom, 0);
-    }
-
-    topk_moe_config config;
-    config.use_sigmoid       = args.sigmoid;
-    config.use_sqrt_softplus = args.sqrt_softplus;
-    config.with_norm         = with_norm;
-    config.delayed_softmax   = args.delayed_softmax;
-    config.n_groups          = args.n_groups;
-    config.n_group_used      = args.n_group_used;
-    config.norm_bias         = norm_bias;
+    const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
 
     topk_moe_trace(false, logits, denom, args);
     if (bias) {
@@ -818,6 +801,12 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+
+// 1-token router MUL_MAT + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused router is
+// mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed softmax.
+// The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
+// the FWHT path there and a compute-buffer src0 with padding is cleared through cuBLAS, so neither may fold here.
+// GGML_CUDA_ROUTER_TOPK=0: off.
 bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * router, const ggml_tensor * logits,
                                   const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK"); return e == nullptr || atoi(e) != 0; }();

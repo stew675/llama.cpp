@@ -572,9 +572,6 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
 static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
-        T_vec_dot   * const Q_tmp,
-        const T_K   * const __restrict__ K_h2,
-        T_vec_dot   * const KV_tmp,
         const half2 * __restrict__ Qg_base, // Q as half2 in global memory (see launch_fattn), or nullptr
         const int   * __restrict__ q_row,   // per Q column of this warp: row index into Qg_base
         T_Q        * const Q_tmp,
@@ -584,26 +581,42 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         const int k_VKQ_sup,
         const int k_KQ_0,
         float * KQ_acc,
-        const int32_t * const __restrict__ rows) {
-    constexpr int cpy_nb = 16;
+        const fattn_kv_native_t kv_q8, const int32_t * const __restrict__ rows) {
+    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
     constexpr int ncols = ncols1*ncols2;
     constexpr int cpw   = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
+    // Issue #30 item 2: this must test the same set the native dequant loaders support, i.e. the
+    // kernels' compile-time K/V type, not a hand-written list -- when this tested only q8_0/q4_0,
+    // the q4_1/q5_0/q5_1/iq4_nl instantiations took the F16 branch and read a staging buffer that
+    // need_f16_K == false had left unwritten (NaN in the KQ dot product).
+    // The native arm is chosen by the instance's compile-time K/V type, which is also what derives
+    // need_f16_K in the launcher, so a biased op over a native cache reads it natively with the bias
+    // applied at the KQ level (iter's `bias_indexed` term).  Only the ROWS form needs the indirection,
+    // which is what `use_kv_rows` selects below.
+    // A sparse load always takes the indirection-capable staged loader: the native (V4) dequant loader
+    // has no indirect arm, and `use_sparse` is compile-time so the native instantiation is simply not
+    // used for the sparse one.  The launcher pairs this with a forced F16 staging (need_f16_K), because
+    // a staging buffer this branch does not fill would read unwritten memory (the Issue #30 item 2 trap).
+    if constexpr (!use_sparse && ggml_cuda_fattn_native_type_from_kernel<type_K>() != FATTN_KV_NATIVE_NONE) {
         // V4: read and dequantize the raw quantized cache rows instead of an F16 staging copy.
         flash_attn_tile_load_tile_native<type_K, warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
             (kv_q8.K + int64_t(k_VKQ_0)*kv_q8.stride_K, KV_tmp, kv_q8.stride_K, k_KQ_0, k_VKQ_sup);
+    } else {
         // upstream 94a1e4b72's loader spine: the copy width, the K tile's cpy_ne padding and the RDNA2
         // clamp live in flash_attn_load_tile_impl (fattn-common.cuh) now; the pointer is the tile's
         // first column and k_VKQ_0 is the row window, exactly as the matrix expects.
         constexpr int stride_tile_K = std::is_same_v<T_tile, float> ? nbatch_K + cpy_ne : nbatch_K/2 + cpy_ne;
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, use_kv_rows || use_sparse, false, T_K, T_tile>
+            (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
     }
     __syncthreads();
 
 #ifdef FAST_FP16_AVAILABLE
+    // BF16 K/V keeps packed BF16 registers and uses v_dot2_f32_bf16; F16 K/V uses the half2 (FAST) path.
     constexpr bool use_bf16 = ggml_cuda_fattn_tile_use_bf16<type_K, type_V>();
     using T_fast = std::conditional_t<use_bf16, nv_bfloat162, half2>;
     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
@@ -618,7 +631,6 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         constexpr int nsteps = (nbatch_K/2) / cpy_ne;
         constexpr int nrows  = nbatch_fa/(np*warp_size);
 #pragma unroll
-    for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
         for (int step = 0; step < nsteps; ++step) {
             const int k_KQ_1 = step*cpy_ne;
             __align__(16) half2 K_k[nrows][cpy_ne];
@@ -770,9 +782,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     constexpr int nbatch_K_last = DKQ % nbatch_K;
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
+        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>(
+            Qg_base, q_row, Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, kv_q8, rows);
     }
     if (nbatch_K_last > 0) {
         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
+        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>(
+            Qg_base, q_row, Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, kv_q8, rows);
     }
 
     // Apply logit softcap + mask, update KQ_max:
@@ -780,6 +796,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
         const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
 
+        // V3 derived kq mask: cell values are derived instead of read from the packed mask, and the
+        // choice is made ONCE per query row rather than once per cell.  Testing it inside the unrolled
+        // KV loop (the first cut of this) cost ~0.5-0.8 % of tile decode at depth on gfx1201/gfx1100:
+        // the per-iteration test makes the compiler rematerialize `derived` out of the parameter space
+        // instead of keeping it in registers, and this kernel is register-bound by design.  Hoisting
+        // it leaves the packed path's code generation as it was, so decode pays nothing.
         if (derived.cell_pos != nullptr) {
             // The query token's visibility window, constant across the i loop below.  An empty or
             // foreign cell carries the INT32_MIN sentinel, which is below every tok_lo, so it falls
@@ -830,6 +852,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                 if (!oob_check || i_KQ < k_VKQ_sup) {
                     // the mask term, plus upstream #33063's indexed bias: one bias bin per (query, key)
                     if (bias_indexed || ncols2 > 1 || mask) {
+                        const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
                         const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
                         KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope*(bias_indexed ? bias.add(m, j, k) : m);
                     }
@@ -914,11 +937,15 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     static_assert(nbatch_V % np == 0, "bad nbatch_V");
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
+        if constexpr (ggml_cuda_fattn_native_type_from_kernel<type_V>() != FATTN_KV_NATIVE_NONE && !bias_indexed) {
             flash_attn_tile_load_tile_native<type_V, warp_size, nwarps, nbatch_V, DV, 0, oob_check>
                 (kv_q8.V + int64_t(k_VKQ_0 + k0)*kv_q8.stride_V, KV_tmp, kv_q8.stride_V, 0, k_VKQ_sup - k0);
+        } else {
             // Same spine as the K tile, with no padding on the V tile (J_padding == 0).
             constexpr int stride_tile_V = std::is_same_v<T_tile, float> ? DV : DV/2;
             flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_tile>
+                (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
+        }
         __syncthreads();
 
         if constexpr (use_bf16) {
@@ -1172,6 +1199,13 @@ static __global__ void flash_attn_tile(
     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head0) : bias;
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     const float2 * Q_f2 = Q + s03*sequence + s02* head0;
+    const T_V * V_h2 = (const T_V *) (V + off_V); // K and V have same shape
+
+    // Native K/V rows for the quantized path (V4 + issue #30 item 2, elided for every other type).  The
+    // tile kernel reads bf16 natively through its own T_K/T_V, so it never needs the bf16 arm here, and
+    // each operand carries its own native code: a typed instance's two halves can differ (they only do
+    // for the pairs a mixed cache reaches, which the launcher stages to one type -- the per-operand
+    // form is what keeps the two halves independent).
     constexpr int kv_native_self_K = ggml_cuda_fattn_native_type_from_kernel<type_K>();
     constexpr int kv_native_self_V = ggml_cuda_fattn_native_type_from_kernel<type_V>();
     constexpr bool kv_is_native_K  = kv_native_self_K != FATTN_KV_NATIVE_NONE;
@@ -1362,13 +1396,25 @@ static __global__ void flash_attn_tile(
             }
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
+                (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0_cur, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
         }
         if (k_VKQ_0 < k_VKQ_max &&
                 !(kq_blocks != nullptr && fattn_kq_group_masked(kq_blocks_tile, k_VKQ_0/nbatch_fa, nbatch_fa))) {
             constexpr bool oob_check = true;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
+                (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
         }
     } else {
+        // Branch without out-of-bounds checks.  The last tile may extend past k_VKQ_max, where the
+        // unchecked loads would read up to nbatch_fa - 1 rows past the KV data.  In a real model that
+        // stays inside the KV cache tensor's slack, but an exact-size operand (test-backend-ops) can
+        // reach the neighbouring allocation.  On RDNA2 the last tile therefore takes the checked form
+        // (zero-fills the tail rows and keeps them out of the softmax; the ncols2 == 1 branch has
+        // always checked its tail).  The checked form used to run for the whole loop and spilled
+        // registers on gfx1030, which is why this branch avoided it -- as a single tail tile its cost
+        // is measured in TODO 72.  Every other target keeps this branch as it was.
         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
             if (kq_blocks != nullptr && fattn_kq_group_masked(kq_blocks_tile, k_VKQ_0/nbatch_fa, nbatch_fa)) {
                 continue;
@@ -1377,11 +1423,15 @@ static __global__ void flash_attn_tile(
             if (k_VKQ_0 + nbatch_fa > k_VKQ_max) {
                 constexpr bool oob_check_tail = true;
                 flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check_tail, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
+                    (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                    stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
                 continue;
             }
 #endif // defined(RDNA2)
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
+                (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
         }
     }
 

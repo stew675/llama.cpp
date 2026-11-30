@@ -3,6 +3,7 @@
 #include "graph.cuh"            // ggml_cuda_stream_context is defined there (the concurrent-region guard)
 #include "gdn-conv.cuh"        // the ksplit body's GDN epilogue chain (block 10)
 #include "mmq-few.cuh"          // ggml_cuda_should_use_mmq_few (upstream #32065's early-out)
+#include "moe-expert-cache.h"   // Phase 1b: moe_cache_enabled/moe_cache_get_cold (the UVA cold seam)
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -3508,6 +3509,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
             const moe_cache_serve_status serve = moe_cache_fusion_serve(mm_node, mm_node->src[0], nullptr,
                                                                        mm_ids, ctx.device, ctx.stream(),
                                                                        &src0_c, &ids_c, &gate_c);
+            moe_cache_fusion_launched(serve, 5);
             if (serve == MOE_CACHE_SERVE_IN_PLACE) {
                 ggml_cuda_mul_mat_vec_q(ctx, &src0_c, mm_node->src[1], &ids_c, mul_node, &fusion_data);
             } else {
@@ -3775,6 +3777,9 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
     // (MIXED) means the scheduler filled only one copy: stand the fusion down.
     ggml_tensor src0_c, ids_c, gate_c;
     const ggml_tensor * up_ids = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+    const moe_cache_serve_status serve = moe_cache_fusion_serve(routed, up->src[0], fusion.gate, up_ids,
+                                                               ctx.device, ctx.stream(), &src0_c, &ids_c, &gate_c);
+    moe_cache_fusion_launched(serve, 5);
     if (serve == MOE_CACHE_SERVE_MIXED) {
         return 0;
     }

@@ -717,6 +717,7 @@ static __global__ void flash_attn_tile_gqa6_fold(
     using T_KV = std::conditional_t<type_KV == GGML_TYPE_BF16, nv_bfloat162, half2>;
     // The strides arrive divided by the instance's own element size (upstream's typed contract).
     const T_KV * K_h2 = (const T_KV *) (K + off_KV);
+    const T_KV * V_h2 = (const T_KV *) (V + off_KV); // K and V have same shape
     const fattn_kv_native_t kv_q8 = {
         kv_is_native ? K + off_KV : nullptr,
         kv_is_native ? V + off_KV : nullptr,

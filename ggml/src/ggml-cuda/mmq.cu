@@ -1109,6 +1109,7 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
                                                                     ctx.device, ctx.stream(),
                                                                     &src0_c0, &ids_c, &src0_c1);
         if (serve == MOE_CACHE_SERVE_MIXED) {
+            moe_cache_fusion_launched(serve, 2);
             return 0;   // one lane would read a table the scheduler never copied: let the per-op chain resolve it
         }
         if (serve == MOE_CACHE_SERVE_IN_PLACE) {
@@ -1116,6 +1117,7 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
         } else {
             ggml_cuda_mul_mat_q_pair(ctx, node, next);
         }
+        moe_cache_fusion_launched(serve, 2);
         return 1;
     }
     return 0;
@@ -1183,6 +1185,7 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
         const moe_cache_serve_status serve = moe_cache_fusion_serve(
             next, weights, nullptr, ids, ctx.device, ctx.stream(), &src0_c, &ids_c, nullptr);
         if (serve == MOE_CACHE_SERVE_MIXED) {
+            moe_cache_fusion_launched(serve, 3);
             return 0;
         }
         if (serve == MOE_CACHE_SERVE_IN_PLACE) {
@@ -1190,6 +1193,7 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
         } else {
             ggml_cuda_mul_mat_q_swiglu(ctx, weights, ids, next, node);
         }
+        moe_cache_fusion_launched(serve, 3);
         return 1;
     }
     return 0;

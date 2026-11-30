@@ -260,6 +260,17 @@ extern "C" {
         // `slices`/`n_slices` supersede that geometry for a FUSED table whose device slot is several
         // ranges of the host expert (see `ggml_backend_moe_slice`); `n_slices == 0` means "use
         // `slice_off`/`split_axis`".  The Meta backend builds the list per device.
+        bool (*moe_cache_take_over)(ggml_backend_t backend, const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, int64_t n_tok);
+
+        // wip/moe-expert-cache (B2): device-side host-weight expert gather for an offloaded `MUL_MAT_ID`
+        // prefill.  Copy only the routed experts from the host master (`weight`) into the device tensor
+        // the op reads (`weight_cpy`), reading the routing (`ids`, device, strided) on the device.  Lets
+        // the scheduler skip the per-op ids readback + full device synchronize it forces.  `slice_off`/
+        // `split_axis` are the per-device slice geometry (0/-1 for an unsplit table).  The Meta backend
+        // forwards to each simple backend and returns true only if every device took it.
+        // MoE expert cache: the widest routed `MUL_MAT_ID` batch (in tokens) this backend's cache takes over
+        // (its decode/verify band).  The scheduler keys its band decisions (the take-over before the ids
+        // readback, the per-layer split grouping and rebalance) off it.  NULL = the historical 8.
         int64_t (*moe_cache_band)(ggml_backend_t backend);
         bool (*moe_cache_remap)(ggml_backend_t backend, const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids, bool check_only);
         // wip/host-pool-speed (#131): is this routed expert table served by the bounded pinned host POOL
@@ -293,6 +304,13 @@ extern "C" {
         // a warmup, because the Meta update hook declines every prefill width.
         // NULL, or false for a device with no host expert tables (dense models, `-ncmoe 0`), leaves the
         // scheduler untouched.  APPENDED so the other backends' positional initializers stay valid (NULL).
+        bool (*moe_cache_pending)(ggml_backend_t backend);
+
+        // MoE expert cache: geometry-only registration of a routed host-expert table (no routing needed,
+        // idempotent).  `slice_off`/`split_axis`/`slices` are THIS device's slice geometry (0/-1/NULL for
+        // an unsplit table); the Meta backend derives them per device from its split state and forwards, so
+        // a tensor split registers each device's slice exactly as its update hook would.  The cache primes
+        // the table and arms the arena as soon as the expected table set is complete.
         bool (*moe_cache_register)(ggml_backend_t backend, const struct ggml_tensor * weight,
                                    const struct ggml_backend_moe_slice * slices, int n_slices);
 
@@ -344,6 +362,8 @@ extern "C" {
         // positional initializers are the ABI contract: a member inserted in the MIDDLE silently shifts every row
         // after it in a backend that does not list it, and `ggml_backend_cpu_i` / `ggml_backend_rpc_interface` do
         // not.
+        void (*moe_cache_residency)(ggml_backend_t backend, int64_t * covered, int64_t * host,
+                                    int64_t * gather_read);
     };
 
     struct ggml_backend {
@@ -419,6 +439,14 @@ extern "C" {
         // released and the narrow one re-reserved, so the stood-down tables can be re-allocated (the
         // survivors were never freed).  Returns true when anything was re-armed.  Appended like the
         // fields above, so every backend that does not set it is zero-initialized.
+        bool (*moe_cache_rearm)(ggml_backend_dev_t dev);
+
+        // (optional) OPEN 2 (TODO #42): the size of this device's movable-boundary slab WORK region
+        // (0 when the device has no slab).  The reserve is sized for the WIDEST graph the parameters
+        // allow and the work region holds it until a drop releases it; this lets the context tell whether
+        // the live region is still wider than the narrow layout the workload actually settled on, so the
+        // reserve can follow the workload instead of a worst case.  Appended like the fields above, so
+        // every backend that does not set it is zero-initialized.
         void (*slab_stage_set)(ggml_backend_dev_t dev, bool arm);
 
         // (optional) wip/slab-ring-region: pin the always-resident narrow (decode/verify) work size, so
@@ -429,6 +457,7 @@ extern "C" {
         // on-disk source of a host-resident expert tensor.  Routed through the device API so libllama
         // does not forward-declare a ggml-cuda symbol (issue #130).  Appended like the fields above,
         // so every backend that does not set them is zero-initialized.
+        void (*moe_cache_set_host_pool)(ggml_backend_dev_t dev, bool on);
         void (*slab_compute_plain)(ggml_backend_dev_t dev, bool enable);
 
         // (optional) wip/slab-ring-region (issue #164): the size of the reserved transport region (the staging
@@ -466,6 +495,19 @@ extern "C" {
         // positional-initializer reason above; zero-initialized for backends that do not set them, so a
         // backend that does not answer simply leaves the loader in its own tensor order.
         void    (*moe_heat_open)(ggml_backend_dev_t dev, const char * model_path);
+        void (*moe_cache_set_host_fill_mode)(ggml_backend_dev_t dev, int direct);
+
+        // (optional) wip/apu-expert-gtt P2: the GTT EXPERT STORE -- a UMA-only resident expert tier (one
+        // registered anonymous region, `mmap` + MADV_HUGEPAGE + `cudaHostRegister(Mapped|ReadOnly)`, sliced into
+        // per-(tensor, expert) slots) that the resident MoE expert tables are placed in and that `MUL_MAT_ID`
+        // reads in place.  `open` accepts (or refuses) a budget of `extent_bytes` -- the model loader resolves
+        // `-lme` into that number, so the same flag sizes the discrete box's pinned tier and this one -- and
+        // answers the DEVICE buffer type the loader should place the resident expert tables in, or NULL when
+        // this device offers no GTT store (a discrete device, `MOE_EXPERT_GTT=0`, or a platform where the region
+        // cannot have one address for host and device).  `report` prints the once-per-load census with the bytes
+        // the loader read from the GGUF into the GTT store.  APPENDED at the very end for the positional-initializer
+        // reason above; zero-initialized for backends that do not set them, so a backend without a GTT store simply
+        // never answers and the loader keeps today's placement.
 
         // (optional) wip/apu-expert-gtt P3c follow-up: SIZE_MAX when no GTT store is open on this device (the
         // caller sizes its own), otherwise the largest run the LIVE store can still hand out.  A second model in
