@@ -34,6 +34,7 @@ void ggml_cuda_op_mul_mat_vec_q(
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
 void ggml_cuda_op_ssm_gate_beta(
+    ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0_alpha, const ggml_tensor * src0_beta, const ggml_tensor * src1,
     const ggml_tensor * dt, const ggml_tensor * ssm_a,
     struct ggml_cuda_gate_beta_q8_rows * defer = nullptr);   // see ggml_cuda_gate_beta_q8_rows
@@ -43,6 +44,7 @@ void ggml_cuda_op_ssm_gate_beta(
 // [0, H) read x_alpha and write softplus(v + dt[r]) * a[r] to dst_alpha, rows [H, 2H) read x_beta and write sigmoid(v)
 // to dst_beta, each exactly as mul_mat_vec_f<nv_bfloat16, float, 1, 256, false, false, true> computes it.
 void ggml_cuda_op_ssm_conv_l2_gatebeta(
+    ggml_backend_cuda_context & ctx,
     const ggml_tensor * conv_input, const ggml_tensor * conv_w,
     const ggml_tensor * src0_alpha, const ggml_tensor * src0_beta, const ggml_tensor * src1,
     const ggml_tensor * dt, const ggml_tensor * ssm_a,
@@ -52,6 +54,7 @@ void ggml_cuda_op_ssm_conv_l2_gatebeta(
     const int head_v_dim, const int n_v_heads, const float eps);
 
 void ggml_cuda_op_shexp_down_gate(
+    ggml_backend_cuda_context & ctx,
     const ggml_tensor * w_down, const ggml_tensor * swiglu,
     const ggml_tensor * w_gate, const ggml_tensor * x_gate,
     const ggml_tensor * moe_out, const ggml_tensor * ffn_residual,
@@ -62,6 +65,7 @@ void ggml_cuda_op_shexp_down_gate(
 // experts/weights/dst match the specialized kernel's shape fingerprint.
 bool ggml_cuda_mul_mat_id_weighted_rdna3_5_ok(const ggml_tensor * experts, const ggml_tensor * weights, const ggml_tensor * dst);
 void ggml_cuda_mul_mat_id_weighted_rdna3_5(
+    ggml_backend_cuda_context & ctx,
     const ggml_tensor * experts, const ggml_tensor * weights, ggml_tensor * dst);
 
 // scale_arm: the caller's only fusion is the weight-scale fold (fusion.x_scale), which the MMVQ epilogue applies itself

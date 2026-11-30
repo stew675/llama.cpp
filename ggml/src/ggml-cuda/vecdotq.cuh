@@ -1133,6 +1133,71 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_vdr4_dense(
 }
 #endif // defined(GGML_CUDA_Q4K_DENSE_VDR4) || defined(GGML_CUDA_Q4K_MOE_VDR4)
 
+// What one vec_dot_q4_K_q8_1_vdr4_dense call reads from the activation, in one place: 16 values of each of two
+// neighbouring block_q8_1 and, per block, the scale and the scale times the sum of these values.  Two records (the two
+// halves) replace two blocks.
+struct block_q8_1x2_half {
+    int   qs[2][4]; // of block i: ints h, h + 4, h + 1, h + 5, the order the weights are read in
+    float d[2];
+    float dsum[2];  // d * sum of the 16 values
+};
+static_assert(sizeof(block_q8_1x2_half) == 48, "wrong block_q8_1x2_half size");
+
+#if defined(GGML_CUDA_Q4K_DENSE_VDR4)
+// vec_dot_q4_K_q8_1_vdr4_dense with the activation from a record: the same operations in the same order, so the result
+// is bit-identical.  y: the record of block pair 0 of this weight block.
+static __device__ __forceinline__ float vec_dot_q4_K_q8_1x2_half(
+    const void * __restrict__ vbq, const block_q8_1x2_half * __restrict__ y, const int & kbx, const int & iqs) {
+
+    const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
+
+    const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
+    const int i8 = (iqs/2) % 4;
+
+    const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * i8);
+    const int v[4] = { q4[0], q4[4], q4[1], q4[5] };
+
+    const uint16_t * scales = (const uint16_t *)bq4_K->scales;
+    const int j  = bq8_offset/2;
+    const int jm = j & 1;
+
+    const uint32_t s02 = scales[jm + 0] | ((uint32_t) scales[jm + 2] << 16);
+    const uint32_t s4  = scales[jm + 4];
+
+    const uint32_t scm_lo = s02 & 0x3f3f3f3f;
+    const uint32_t scm_hi = ((s4 | (s4 << 12)) & 0x0f0f0f0f) | ((s02 & 0xc0c0c0c0) >> 2);
+    const uint32_t scm    = j >= 2 ? scm_hi : scm_lo;
+
+    // three 16-byte loads
+    const int    * r  = (const int *) (y + bq8_offset + i8/2);
+    const int4     q0 = *(const int4 *) (r + 0);
+    const int4     q1 = *(const int4 *) (r + 4);
+    const float4   ds = *(const float4 *) (r + 8);
+    const int    q8[2][4] = { { q0.x, q0.z, q0.y, q0.w }, { q1.x, q1.z, q1.y, q1.w } };
+    const float  d[2]     = { ds.x, ds.y };
+    const float  dsum[2]  = { ds.z, ds.w };
+
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        int dot1 = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            dot1 = ggml_cuda_dp4a((v[l] >> (4*i)) & 0x0F0F0F0F, q8[i][l], dot1);
+        }
+
+        sumf_d += d[i] * ggml_cuda_mul_small(dot1, (scm >> (8*i)) & 0xFF);
+        sumf_m += dsum[i] * (float) ((scm >> (8*i + 16)) & 0xFF);
+    }
+
+    const float2 dm4f = __half22float2(bq4_K->dm);
+
+    return dm4f.x*sumf_d - dm4f.y*sumf_m;
+}
+#endif // defined(GGML_CUDA_Q4K_DENSE_VDR4)
+
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 

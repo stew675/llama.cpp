@@ -4,6 +4,7 @@
 #include "gdn-conv.cuh"
 #include "unary.cuh"
 #include "mmvq.cuh"
+#include "ggml-cuda-gdn-arms.cuh"   // ggml_cuda_ssm_prescan_match_at (the pre-scan owns the node we step aside for)
 #include <cstdlib>
 #include <algorithm>
 #include <mutex>
@@ -473,6 +474,7 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
 // x and state alive until that SCALE stops the allocator from placing the outputs over them, which would make
 // gdn_conv_norm_match decline depending on the layout.  1..255 tokens only (decode and verify; a prefill x is large).
 // GGML_CUDA_GDN_CONV_NORM_HOLD=0: off.
+static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m) {
     if (m.T > 1) {
         return true;
     }
@@ -480,6 +482,15 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
         return false;
     }
     gdn_conv_norm_args na;
+    return gdn_conv_norm_match(cgraph, m, na) > 0 && !ggml_cuda_ssm_prescan_match_at(cgraph, m.conv_idx);
+}
+
+// Before allocation: the structural match plus the structural part of gdn_conv_decode_ok.  At one token the fold needs
+// the q / k l2 norm pair; where the graph has none that matches (NemoChonk: its k view is [d, h, r, T]) the fold declines
+// at every compute, and a claim built on the pattern alone only stood upstream's conv-state fusion and its node gathers
+// down (the plain CONCAT / SSM_CONV / CPY chain ran).  The overlap checks need the allocated graph: where only they decline,
+// the claim stays.  So GGML_CUDA_FUSE_GDN_CONV_DECODE=0 / GGML_CUDA_FUSE_GDN_CONV_NORM=0 also release the one-token claim
+// (upstream's gathers and conv-state fusion run), as GGML_CUDA_DISABLE_CONV_FUSION already did.
 int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const bool disable_conv_fusion = [] { const char * e = getenv("GGML_CUDA_DISABLE_CONV_FUSION"); return e != nullptr && std::atoi(e); }();
     if (disable_conv_fusion) {

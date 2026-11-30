@@ -18,7 +18,10 @@ static bool ggml_cuda_should_fuse_mul_q8_1(const ggml_tensor * mul,
 
     if (mrope) {
         int sections[4];
+        const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+        if ((sections[0] <= 0 && sections[1] <= 0 && sections[2] <= 0) || sect_dims <= 0) {
             return false;
+        }
     }
 
     if (gdn == nullptr || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {

@@ -10,3 +10,8 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
 // fusion: only the scalar weight scale of an NVFP4 or F8_E4M3 src0 (x_scale) and the requested src1 precision of the MUL_MAT, applied in the write-back.
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+
+// neighboring MUL_MATs with the same src1 (gate and up, or Q, K and V) in one launch
+static constexpr int GGML_CUDA_MMQ_FEW_MAX_MULTI = 3;
+bool ggml_cuda_mul_mat_q_few_multi_supported(const ggml_tensor * first, const ggml_tensor * dst, int cc);
+void ggml_cuda_mul_mat_q_few_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * dst, int n);

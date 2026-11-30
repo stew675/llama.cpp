@@ -45,10 +45,12 @@ void quantize_mmq_q8_1_cuda(
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, const int n_chunks, cudaStream_t stream);
 
 void quantize_mmq_q8_1_glu_cuda(
+        const float * gate, const float * up, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t gate_s01, const int64_t up_s01,
         const int64_t ne0, const int64_t ne1, const int n_chunks, cudaStream_t stream);
 
 void quantize_mmq_q8_1_swiglu_cuda(
+        const float * gate, const float * up, const int32_t * ids, void * vy, ggml_type type_src0,
         int64_t ne00, int64_t ne0, int64_t ne1, int logical_n1,
         int64_t gate_s1, int64_t gate_st, int64_t up_s1, int64_t up_st, cudaStream_t stream);
 
@@ -69,7 +71,11 @@ void quantize_mmq_few_q8_1_cuda(
 // Per channel, 256 values and group of MMQ_FEW_WMMA_NCOLS columns:
 //   qs: int4[8][16][2], [s][m][k] holds the values [16k, 16k + 16) of sub-block s of column m, the A fragments of lanes m and m + 16.
 //   ds: int4[8][2][2], [s][h][k] holds d (D4, float) or (d, sum) (DS4, half2) of sub-block s of the columns 2v + h, v = 4k .. 4k + 3.
+static constexpr int MMQ_FEW_WMMA_NCOLS     = 16;
+static constexpr int MMQ_FEW_WMMA_Q8_1_INT4 = 8*16*2 + 8*2*2;
+
 void quantize_mmq_few_wmma_q8_1_cuda(
+        const void * x, ggml_type type_src1, void * vy, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
 // src1 of the few-row MMQ for NVFP4 src0 with 4-bit src1 (Blackwell), quantized like quantize_mmq_nvfp4: a float scale per column, E2M1 values with a UE4M3 scale per 16 values.
@@ -116,17 +122,6 @@ void quantize_mmq_few_id_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,
         int64_t ne11, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens, int64_t si1, int64_t npairs_max,
         void * dst, int64_t nrows_dst, int64_t stride_channel_dst, int64_t stride_col_dst, ggml_type type_dst, cudaStream_t stream);
-
-// src1 of the few-row MMQ for RDNA3 WMMA, which multiplies 16 src1 columns and needs the same A and B data in both half-warps.
-// Per channel, 256 values and group of MMQ_FEW_WMMA_NCOLS columns:
-//   qs: int4[8][16][2], [s][m][k] holds the values [16k, 16k + 16) of sub-block s of column m, the A fragments of lanes m and m + 16.
-//   ds: int4[8][2][2], [s][h][k] holds d (D4, float) or (d, sum) (DS4, half2) of sub-block s of the columns 2v + h, v = 4k .. 4k + 3.
-static constexpr int MMQ_FEW_WMMA_NCOLS     = 16;
-static constexpr int MMQ_FEW_WMMA_Q8_1_INT4 = 8*16*2 + 8*2*2;
-
-void quantize_mmq_few_wmma_q8_1_cuda(
-        const void * x, ggml_type type_src1, void * vy, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
-        int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
 void quantize_mmq_fp4_cuda(const void *    x,
                              ggml_type       type_src1,

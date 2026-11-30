@@ -1344,6 +1344,58 @@ int ggml_cuda_scale_unary_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
 // zero padding blocks (quantize_q8_1 quantizes those from 0).  y == nullptr: the Q8_1 copy was already written.
 // Verify width (T tokens): blockIdx.y = token t; o's token stride o_s2, z / dst rows of row_len = nh*ncols, the norm
 // weight one row, and Q8_1 row t starting at block t*(nblk_data + npad) as quantize_q8_1 lays a T-column activation out.
+static __global__ void nc_gdn_tail_q8_1_kernel(const float * o, const int64_t o_s1, const int64_t o_s2, const float * z,
+        const float * w, const float eps, const int ncols, float * dst, block_q8_1 * y, const int nblk_data, const int npad) {
+    ggml_cuda_pdl_lc();
+    const int h   = blockIdx.x;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x;
+    extern __shared__ float s_sum[];
+    ggml_cuda_pdl_sync();
+    const int64_t row_len = (int64_t) gridDim.x*ncols;
+    const int64_t ew = (int64_t) h*ncols + tid;
+    const int64_t e  = (int64_t) t*row_len + ew;
+    float g = 0.0f;
+    if (tid < ncols) {
+        g = op_silu(z[e]) * o[h*o_s1 + t*o_s2 + tid];
+    }
+    float tmp = tid < ncols ? gdn_ng_sq(g) : 0.0f;
+    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+    const int lane = tid % 32;
+    float v = 0.0f;
+    int64_t ib = -1;
+    const int64_t ib0 = (int64_t) t*(nblk_data + npad);
+    if (tid < ncols) {
+        const float r = scale * g;
+        v = r * w[ew];
+        dst[e] = v;
+        ib = ib0 + ew / QK8_1;
+    } else {
+        const int p = h*((256 - ncols) / 32) + (tid - ncols) / 32;
+        if (p < npad) {
+            ib = ib0 + nblk_data + p;
+        }
+    }
+    if (y == nullptr || ib < 0) {
+        return; // whole warps: ncols % 32 == 0
+    }
+    float amax = fabsf(v);
+    amax = warp_reduce_max<QK8_1>(amax);
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+    y[ib].qs[lane] = q;
+    if (lane == 0) {
+        y[ib].ds = make_half2(d, d * sum);
+    }
+}
+
+// FFN activation build_relu_clamp + LLM_FFN_RELU_SQR (SCALE -> TANH -> SCALE -> RELU -> SQR) feeding a decode matmul
+// (ggml_cuda_ffn_act_q8_1_try_fuse): softcap_f32's expression, then op_relu_sqr's, stored F32 and quantized to Q8_1 as
+// quantize_q8_1 does (one warp = one 32-block; k is a multiple of 512, so whole blocks and no row padding).
+// y == nullptr: the Q8_1 copy was already written.
 static __global__ void ffn_act_q8_1_kernel(const float * x, const float scale, const float softcap, float * dst,
         block_q8_1 * y, const int64_t k) {
     ggml_cuda_pdl_lc();
@@ -1397,3 +1449,128 @@ void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor *
 }
 
 // F32-only variant of the chain above (no Q8_1 side output).
+static __global__ void ffn_act_f32_kernel(const float * x, const float scale, const float softcap, float * dst, const int64_t k) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float v = tanhf(scale * x[i]) * softcap;
+    const float r = fmaxf(v, 0.0f);
+    dst[i] = r * r;
+}
+
+void ggml_cuda_ffn_act_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const float scale, const float softcap,
+        ggml_tensor * dst) {
+    const int64_t k = ggml_nelements(dst);
+    const ggml_cuda_kernel_launch_params lp((dim3) ((k + 255) / 256), (dim3) 256, 0, ctx.stream());
+    ggml_cuda_kernel_launch(ffn_act_f32_kernel, lp, (const float *) x->data, scale, softcap, (float *) dst->data, k);
+}
+
+void ggml_cuda_nc_gdn_tail_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * o, const ggml_tensor * z,
+        const ggml_tensor * w, const float eps, ggml_tensor * dst, const ggml_tensor * mm) {
+    bool cached = false;
+    block_q8_1 * y = (block_q8_1 *) ggml_cuda_mm_q8_1_entry(ctx, mm, cached);
+    const int ncols = (int) o->ne[0];
+    const int nh    = (int) o->ne[1];
+    const int nt    = (int) o->ne[2];
+    const int64_t row_len = mm->src[1]->ne[0];
+    const int nblk_data = (int) (row_len / QK8_1);
+    const int npad = (int) (GGML_PAD(row_len, MATRIX_ROW_PADDING) / QK8_1) - nblk_data;
+    GGML_ASSERT(row_len == (int64_t) ncols*nh && ncols % QK8_1 == 0 && ncols <= 256 && npad <= nh*((256 - ncols) / 32) &&
+                mm->src[1]->ne[1] == nt && nt >= 1 && nt <= 4);
+    static std::atomic<long long> n_launch{0}, n_launch_v{0};
+    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+    if (log && (nt > 1 ? n_launch_v : n_launch).fetch_add(1) == 0) {
+        fprintf(stderr, "nc_gdn_tail: %d heads x %d, row %lld, %d pad blocks, %d tokens\n", nh, ncols, (long long) row_len,
+                npad, nt);
+    }
+    const ggml_cuda_kernel_launch_params lp(dim3(nh, nt), (dim3) 256, 32*sizeof(float), ctx.stream());
+    ggml_cuda_kernel_launch(nc_gdn_tail_q8_1_kernel, lp, (const float *) o->data, (int64_t) (o->nb[1] / sizeof(float)),
+        (int64_t) (o->nb[2] / sizeof(float)), (const float *) z->data, (const float *) w->data, eps, ncols,
+        (float *) dst->data, cached ? nullptr : y, nblk_data, npad);
+}
+
+// NemoChonk GDN front at one token (ggml_cuda_nc_gdn_front_try_fuse): blocks 0..nh-1 = the q head rows, nh..nh+nk-1 = the
+// k rows (k row j: head j % nh, step j / nh).  Each row's l2 norm is rms_norm_f32<256, 1, false, do_scale> at 128 columns
+// (0 + x*x on threads 0..127, gdn_ng_sq's shape, 0 on the rest, block_reduce, tmp / ncols, rsqrtf(mean + eps),
+// scale_out * (scale * x)).  q goes to the last of its r steps (pad_ext before: steps 0..r-2 are 0); a k block also copies
+// the value row of the same head and step into its 128-wide padded row (columns past nv are 0); block 0 writes the gate
+// padded to r steps (step 0 the gate, the rest 0).  The pads are copies of zeros and values, as pad_f32 writes them.
+// Verify width (T tokens): blockIdx.y = token t; the input views' token strides q_s3 / k_s3 / v_s3 and the gate's g_s2,
+// the contiguous outputs offset by one token's rows (q / k / v: r*nh*ncols, gate: nh*r).
+static __global__ void nc_gdn_front_kernel(
+        const float * q, const int64_t q_s1, const int64_t q_s3,
+        const float * k, const int64_t k_s1, const int64_t k_s2, const int64_t k_s3,
+        const float * v, const int64_t v_s1, const int64_t v_s2, const int64_t v_s3, const int nv,
+        const float * g, const int64_t g_s2, const int nh, const int r, const int ncols,
+        const float eps_q, const float sq, const float eps_k, const float sk,
+        float * q_out, float * k_out, float * v_out, float * g_out) {
+    ggml_cuda_pdl_lc();
+    const int b   = blockIdx.x;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x;
+    extern __shared__ float s_sum[];
+    ggml_cuda_pdl_sync();
+    {
+        const int64_t tok = (int64_t) t*r*nh*ncols;
+        q += t*q_s3;
+        k += t*k_s3;
+        v += t*v_s3;
+        g += t*g_s2;
+        q_out += tok;
+        k_out += tok;
+        v_out += tok;
+        g_out += (int64_t) t*nh*r;
+    }
+    const bool is_q = b < nh;
+    const int  j    = is_q ? b : b - nh;
+    const int  h    = j % nh;
+    const int  s    = j / nh;
+    const float * x = is_q ? q + h*q_s1 : k + h*k_s1 + s*k_s2;
+    const float xi  = tid < ncols ? x[tid] : 0.0f;
+    float tmp = tid < ncols ? gdn_ng_sq(xi) : 0.0f;
+    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + (is_q ? eps_q : eps_k));
+    if (tid < ncols) {
+        if (is_q) {
+            const float o = sq * (scale * xi);
+            for (int st = 0; st < r; ++st) {
+                q_out[((int64_t) st*nh + h)*ncols + tid] = st == r - 1 ? o : 0.0f;
+            }
+        } else {
+            k_out[((int64_t) s*nh + h)*ncols + tid] = sk * (scale * xi);
+            v_out[((int64_t) s*nh + h)*ncols + tid] = tid < nv ? v[h*v_s1 + s*v_s2 + tid] : 0.0f;
+        }
+    }
+    if (b == 0 && tid < nh*r) {
+        const int gh = tid % nh;
+        const int gs = tid / nh;
+        g_out[tid] = gs == 0 ? g[gh] : 0.0f;
+    }
+}
+
+void ggml_cuda_nc_gdn_front(ggml_backend_cuda_context & ctx, const ggml_tensor * q, const ggml_tensor * k,
+        const ggml_tensor * v, const ggml_tensor * g, const float eps_q, const float sq, const float eps_k, const float sk,
+        ggml_tensor * q_out, ggml_tensor * k_out, ggml_tensor * v_out, ggml_tensor * g_out) {
+    const int ncols = (int) q->ne[0];
+    const int nh    = (int) q->ne[1];
+    const int r     = (int) k->ne[2];
+    const int nt    = (int) q->ne[3];
+    static std::atomic<long long> n_launch{0}, n_launch_v{0};
+    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+    if (log && (nt > 1 ? n_launch_v : n_launch).fetch_add(1) == 0) {
+        fprintf(stderr, "nc_gdn_front: %d heads x %d, %d steps, value %d, %d tokens\n", nh, ncols, r, (int) v->ne[0], nt);
+    }
+    const ggml_cuda_kernel_launch_params lp(dim3(nh + nh*r, nt), (dim3) 256, 32*sizeof(float), ctx.stream());
+    ggml_cuda_kernel_launch(nc_gdn_front_kernel, lp,
+        (const float *) q->data, (int64_t) (q->nb[1] / sizeof(float)), (int64_t) (q->nb[3] / sizeof(float)),
+        (const float *) k->data, (int64_t) (k->nb[1] / sizeof(float)), (int64_t) (k->nb[2] / sizeof(float)),
+        (int64_t) (k->nb[3] / sizeof(float)),
+        (const float *) v->data, (int64_t) (v->nb[1] / sizeof(float)), (int64_t) (v->nb[2] / sizeof(float)),
+        (int64_t) (v->nb[3] / sizeof(float)), (int) v->ne[0],
+        (const float *) g->data, (int64_t) (g->nb[2] / sizeof(float)), nh, r, ncols, eps_q, sq, eps_k, sk,
+        (float *) q_out->data, (float *) k_out->data, (float *) v_out->data, (float *) g_out->data);
+}

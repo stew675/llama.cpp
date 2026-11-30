@@ -43,6 +43,8 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+void ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * unary_node);
+
 void ggml_cuda_op_hardsigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_exp(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
@@ -65,6 +67,8 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+bool ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * add, const ggml_tensor * sp,
+                                   ggml_tensor * mul);
 
 void ggml_cuda_op_elu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
@@ -94,6 +98,34 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
 
+// the quantize-cache entry of mm's activation (src1); cached: already written
+void * ggml_cuda_mm_q8_1_entry(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, bool & cached);
+
+// NemoChonk GDN front at one token: q / k (strided views [128, heads(, steps)]), the value view and the gate; writes the
+// padded q, k's l2 norm, the padded value and the padded gate (ggml_cuda_nc_gdn_front_try_fuse)
+void ggml_cuda_nc_gdn_front(ggml_backend_cuda_context & ctx, const ggml_tensor * q, const ggml_tensor * k,
+        const ggml_tensor * v, const ggml_tensor * g, float eps_q, float sq, float eps_k, float sk,
+        ggml_tensor * q_out, ggml_tensor * k_out, ggml_tensor * v_out, ggml_tensor * g_out);
+
+// NemoChonk GDN tail at one token: o = the last-step view [ncols, heads], z = the gate operand, w = the norm weight;
+// writes dst (the norm weight MUL's F32 output) and mm's Q8_1 input (ggml_cuda_nc_gdn_tail_try_fuse)
+void ggml_cuda_nc_gdn_tail_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * o, const ggml_tensor * z,
+        const ggml_tensor * w, float eps, ggml_tensor * dst, const ggml_tensor * mm);
+
+// SCALE -> TANH -> SCALE -> RELU -> SQR (x -> dst) as one kernel that also writes mm's Q8_1 input
+// (ggml_cuda_ffn_act_q8_1_try_fuse)
+void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * x, float scale, float softcap,
+        ggml_tensor * dst, const ggml_tensor * mm);
+
+// SCALE -> TANH -> SCALE -> RELU -> SQR (x -> dst) as one F32-only kernel
+// (ggml_cuda_ffn_act_f32_try_fuse)
+void ggml_cuda_ffn_act_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * x, float scale, float softcap,
+        ggml_tensor * dst);
+
+void ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx,
+                                 ggml_tensor * unary_node, ggml_tensor * mul_node,
+                                 const ggml_tensor * mm, const ggml_tensor * unary_view = nullptr,
+                                 const ggml_tensor * norm = nullptr);
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
@@ -138,3 +170,8 @@ __device__ __forceinline__ float ggml_cuda_op_glu_single(ggml_glu_op op, float g
             return up * gate;
     }
 }
+
+int ggml_cuda_add_softplus_mul_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+int ggml_cuda_scale_unary_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor * sig, ggml_tensor * mul, ggml_tensor * add);
+int  ggml_cuda_sigmoid_mul_add_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
