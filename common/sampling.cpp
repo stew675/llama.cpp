@@ -109,6 +109,9 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+static void topk_block_scan_avx2(const float * p, float & bm, bool & bn) {
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 struct common_sampler {
     common_params_sampling params;
 

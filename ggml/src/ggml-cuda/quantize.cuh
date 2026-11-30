@@ -12,6 +12,8 @@ static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk 
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
 
 // x holds the src1 values, type_src1 is GGML_TYPE_F32 or GGML_TYPE_BF16
+typedef void (*quantize_cuda_t)(
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, const int n_chunks, cudaStream_t stream);
 
 void quantize_row_q8_1_cuda(
         const void * x, ggml_type type_src1, void * vy,

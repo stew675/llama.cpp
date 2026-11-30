@@ -39,6 +39,7 @@ static __device__ __forceinline__ float mmvq_mul_rn(const float a, const float b
     float result;
     asm("v_mul_f32_e32 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
     return result;
+}
 
 static __device__ __forceinline__ float mmvq_add_rn(const float a, const float b) {
     float result;
@@ -77,7 +78,6 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
 #include "mmvq-vecdot.cuh"
 #include "mmvq-moe.cuh"
 
-    }
 
 #include "mmvq-rdna.cuh"
 #include "common-rdna-host.cuh"
