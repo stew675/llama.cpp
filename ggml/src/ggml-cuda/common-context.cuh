@@ -1442,6 +1442,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
                                    const ggml_tensor * ffn_up_bias = nullptr,
 template<typename T>
 struct ggml_cuda_wide_scratch {
+    ggml_cuda_pool_alloc<T> pool;
     T *    ptr    = nullptr;
     int    device = -1;
     bool   slab   = false;

@@ -94,17 +94,19 @@ for type_k in TYPES_KV:
 
 for type_k in TYPES_KV_MMA:
     for type_v in TYPES_KV_MMA:
+# NO head-size is skipped here, including 40 and 72: upstream's head-agnostic
 # tree) do not exist on this base -- the R09r repair replaced them with this typed set, and
+# dispatch's unconditional head-40/72 cases (D5-a: skipping them deletes 32 needed files and returns 32
 # undefined symbols).  Regenerating must reproduce the tree byte for byte; that is the invariant R09r
         for ncols in [8, 16, 32, 64]:
             for ncols2 in [1, 2, 4, 8, 16, 32]:
                 if ncols2 > ncols:
                     continue
                 ncols1 = ncols // ncols2
-                with open(f"fattn-mma-f16-instance-{get_short_name(type_k)}-{get_short_name(type_v)}-ncols1_{ncols1}-ncols2_{ncols2}.cu", "w") as f:
 
+                # One TU per (pair, ncols1, ncols2) carrying EVERY head size inside it: upstream
+                # volume -- the priority accepts it).  The delivery grouped per head as well, because
                     f.write(SOURCE_FATTN_MMA_START)
-
                     for head_size_kq in HEAD_SIZES_KQ:
                         # Skip compilation of unused ncols2 values for niche head sizes:
                         if head_size_kq == 192 and ncols2 not in (8, 16): # MiMo-V2.5
@@ -121,7 +123,9 @@ for type_k in TYPES_KV_MMA:
                         f.write(SOURCE_FATTN_MMA_CASE.format(
                             ncols1=ncols1, ncols2=ncols2, head_size_kq=head_size_kq, head_size_v=head_size_v,
                             type_k=type_k, type_v=type_v))
+                        f.write(SOURCE_FATTN_MMA_CASE.format(ncols1=ncols1, ncols2=ncols2,
         # is dispatched for every K/V type, so every pair carries it.
+        # (see ggml_cuda_flash_attn_ext_mma_f16_band_fetch_ahead_kernel in fattn-mma-f16.cuh).  Only the
         # q8_0-q8_0 pair: the variant exists for a q8_0 K/V cache, and the dispatch gates it on the pair.
 
 for type in TYPES_MMQ:

@@ -17723,6 +17723,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // the same shape over prompt batches (the RDNA4 prefill kernel, GGML_CUDA_PP_ATTN=1): q8_0 K with q8_0 or q4_0 V,
+    // packed and derived masks, partial query blocks, and a KV longer than one merged part (6144 keys)
+    for (ggml_type type_V : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int kv : { 512, 4096, 16384 }) {
+            for (int nb : { 32, 77, 512 }) {
+                for (bool derived : { false, true }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                                                                    GGML_TYPE_Q8_0, type_V, {0, 1, 2, 3}, true, false, 0, 0, 1, false, derived));
+                }
+            }
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 77, true, false, 0, 0, GGML_PREC_F32,
+                                                            GGML_TYPE_Q8_0, type_V, {0, 2, 1, 3}));
+        }
+    }
+
     // The same band shape with a packed-mask interior hole (GGML_CUDA_FA_BAND_SKIP, block 05): the
     // band's round-robin KV split must skip only a 256-cell group that is -INF for every row of its
     // tile, and a skipped iteration must leave the online-softmax accumulators and the P partials
