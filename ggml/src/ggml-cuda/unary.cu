@@ -398,6 +398,21 @@ static __global__ void sigmoid_mul_add_f32(const float * g, const float * x, con
     }
 }
 
+// BF16-stream form: sigmoid stays F32 (the gate is an F32 projection), while the MUL and ADD are BF16.
+// The chain rounds the MUL result to BF16 before the ADD, then rounds the ADD result to BF16.
+static __global__ void sigmoid_mul_add_bf16(const float * g, const nv_bfloat16 * x, const nv_bfloat16 * y, nv_bfloat16 * dst,
+        const int ne0, const int64_t g_s1, const int64_t x_s1, const int64_t y_s1, const int64_t dst_s1) {
+    const int64_t t = blockIdx.y;
+    const int     i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= ne0) {
+        return;
+    }
+    const float s = op_sigmoid(g[t*g_s1]);
+    const float prod = ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(ggml_cuda_cast<float>(x[t*x_s1 + i]) * s));
+    const float sum = ggml_cuda_cast<float>(y[t*y_s1 + i]) + prod;
+    dst[t*dst_s1 + i] = ggml_cuda_cast<nv_bfloat16>(sum);
+}
+
 void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor * sig, ggml_tensor * mul, ggml_tensor * add) {
     const ggml_tensor * g = sig->src[0];
     const ggml_tensor * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
@@ -405,9 +420,16 @@ void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int     ne0  = (int) add->ne[0];
     const int64_t nrow = add->ne[1];
     const dim3 grid((ne0 + 255) / 256, nrow);
-    sigmoid_mul_add_f32<<<grid, 256, 0, ctx.stream()>>>((const float *) g->data, (const float *) x->data, (const float *) y->data,
-            (float *) add->data, ne0, g->nb[1] / sizeof(float), x->nb[1] / sizeof(float), y->nb[1] / sizeof(float),
-            add->nb[1] / sizeof(float));
+    if (x->type == GGML_TYPE_BF16) {
+        sigmoid_mul_add_bf16<<<grid, 256, 0, ctx.stream()>>>((const float *) g->data,
+                (const nv_bfloat16 *) x->data, (const nv_bfloat16 *) y->data, (nv_bfloat16 *) add->data,
+                ne0, g->nb[1] / sizeof(float),
+                x->nb[1] / sizeof(nv_bfloat16), y->nb[1] / sizeof(nv_bfloat16), add->nb[1] / sizeof(nv_bfloat16));
+    } else {
+        sigmoid_mul_add_f32<<<grid, 256, 0, ctx.stream()>>>((const float *) g->data, (const float *) x->data, (const float *) y->data,
+                (float *) add->data, ne0, g->nb[1] / sizeof(float), x->nb[1] / sizeof(float), y->nb[1] / sizeof(float),
+                add->nb[1] / sizeof(float));
+    }
 }
 
 // UNARY(sigmoid) -> MUL -> ADD with a per-row gate (GGML_CUDA_FUSE_SIGMOID_MUL_ADD=0: off): one
@@ -416,7 +438,8 @@ int ggml_cuda_sigmoid_mul_add_try_fuse(ggml_backend_cuda_context & ctx, const gg
     static const bool fuse_sig_mul_add = [] { const char * e = getenv("GGML_CUDA_FUSE_SIGMOID_MUL_ADD"); return e == nullptr || atoi(e) != 0; }();
     ggml_tensor * node = cgraph->nodes[i];
     if (!fuse_sig_mul_add || node->op != GGML_OP_UNARY || i + 2 >= cgraph->n_nodes ||
-            !ggml_cuda_sigmoid_mul_add_fusable(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]) ||
+            !(ggml_cuda_sigmoid_mul_add_fusable(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]) ||
+              ggml_cuda_sigmoid_mul_add_fusable_bf16(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) ||
             !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 2 })) {
         return 0;
     }
@@ -597,6 +620,36 @@ static __global__ void unary_gated_q8_1_op_kernel(const T * x, const T * g, bloc
     }
 }
 
+// Gating MUL (unary BF16 result * F32 other -> BF16) feeding a single MMVQ matmul: writes the Q8_1 rows of the BF16
+// product for the per-graph arena.  The unary result was computed by its own node (the gate buffer can be reused by the
+// attention output before the MUL), so this reads the already-gated BF16 tensor and the F32 operand, rounds the product
+// to BF16 as the unfused MUL stores it, then quantizes the BF16-rounded value exactly as quantize_q8_1<bf16> does.
+static __global__ void unary_mul_bf16_f32_q8_1_kernel(const nv_bfloat16 * x, const float * g, block_q8_1 * y,
+        const int64_t k, const int64_t row_len) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const float v = ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(ggml_cuda_cast<float>(x[i]) * g[i]));
+
+    const int64_t blocks_per_row = (GGML_PAD(row_len, MATRIX_ROW_PADDING)) / QK8_1;
+    const int64_t ib = (i / row_len) * blocks_per_row + (i % row_len) / QK8_1;
+    const int lane = threadIdx.x % 32;
+
+    float amax = fabsf(v);
+    amax = warp_reduce_max<32>(amax);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+    const int sum = warp_reduce_sum<32, true>((int) q);
+
+    y[ib].qs[lane] = q;
+    if (lane == 0) {
+        y[ib].ds = make_half2(d, d * sum);
+    }
+}
+
 // unary_gated_q8_1_op_kernel whose `other` operand is the GDN output norm, RMS_NORM(xn) * w over 128-wide rows, computed
 // here instead of by rms_norm_f32<256, true>: a 256-thread block holds rows 2b and 2b+1 (warps 0-3, 4-7).  rms_norm_f32
 // puts 0 + x*x on threads 0..127 and 0 on 128..255, butterflies each warp, then butterflies the 8 warp sums (lanes 8..31
@@ -621,6 +674,52 @@ static __global__ void unary_gated_q8_1_norm_kernel(const float * x, const int64
         return;
     }
     gdn_ng_q8_1<op>(xc[tid], x[(r / nh)*o0 + (r % nh)*128 + tid], w[tid], scale, y, r*128 + tid, row_len, tid % 32);
+    GGML_UNUSED(k);
+}
+
+// unary_gated_q8_1_norm_kernel for a BF16 gate stream (qwen4exp/qwen35 GDN output gate with BF16 activations): the
+// norm input/formals are the F32 ones (rms_norm of the F32 GDN output, weight F32), the gate operand and the gated MUL
+// result are BF16, so the sigmoid and the product are rounded to BF16 at the chain's boundaries before the Q8_1 block is
+// built from the BF16-rounded value -- bit-identical to the separate rms_norm_f32 + unary + k_bin_bcast + quantize_q8_1
+// launches it replaces.
+template <float (*op)(float)>
+static __global__ void unary_gated_q8_1_norm_bf16_kernel(const nv_bfloat16 * x, const int64_t o0, const float * xn, const int nh,
+        const int64_t sn1, const int64_t sn2, const float * w, const float eps, block_q8_1 * y,
+        const int64_t k, const int64_t row_len) {
+    // one 128-wide row per 256-thread block, as unary_gated_q8_1_norm_kernel (the F32 gate) runs it
+    ggml_cuda_pdl_lc();
+    const int64_t r   = blockIdx.x;
+    const int     tid = threadIdx.x;
+    extern __shared__ float s_sum[];
+    const float * xc = xn + (r / nh)*sn2 + (r % nh)*sn1;
+    float tmp = tid < 128 ? gdn_ng_sq(xc[tid]) : 0.0f;
+    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
+    const float scale = gdn_ng_scale(tmp, eps);
+    if (tid >= 128) {
+        return;
+    }
+    const float xv  = xc[tid];
+    const float zv  = ggml_cuda_cast<float>(x[(r / nh)*o0 + (r % nh)*128 + tid]);
+    const float gb  = ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(op(zv)));
+    const float g   = scale * xv * w[tid];
+    const float v   = ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(gb * g));
+
+    const int64_t blocks_per_row = (GGML_PAD(row_len, MATRIX_ROW_PADDING)) / QK8_1;
+    const int64_t i  = r*128 + tid;
+    const int64_t ib = (i / row_len) * blocks_per_row + (i % row_len) / QK8_1;
+
+    float amax = fabsf(v);
+    amax = warp_reduce_max<32>(amax);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+    const int sum = warp_reduce_sum<32, true>((int) q);
+
+    const int lane = tid % 32;
+    y[ib].qs[lane] = q;
+    if (lane == 0) {
+        y[ib].ds = make_half2(d, d * sum);
+    }
     GGML_UNUSED(k);
 }
 
@@ -671,9 +770,15 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
     const ggml_tensor * unary_src = unary_view ? unary_view : unary_node->src[0];
     const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
 
-    GGML_ASSERT(unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32);
-    // the norm form reads its gate operand per (token, head) row: a token stride is fine there (see below)
-    GGML_ASSERT((norm != nullptr || ggml_is_contiguous_1(unary_src)) && ggml_is_contiguous_1(other_src));
+    const bool norm_bf16 = norm != nullptr && unary_src->type == GGML_TYPE_BF16 && other_src->type == GGML_TYPE_F32 &&
+                           mul_node->type == GGML_TYPE_BF16;
+    const bool mixed_bf16 = norm == nullptr && unary_src->type == GGML_TYPE_BF16 && other_src->type == GGML_TYPE_F32 &&
+                            mul_node->type == GGML_TYPE_BF16;
+    GGML_ASSERT(norm_bf16 || mixed_bf16 ||
+                (unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32));
+    // the norm form reads its gate operand per (token, head) row: a token stride is fine there (see below);
+    // the mixed BF16 form reads the already-gated BF16 tensor (the gate view buffer may alias the attention output)
+    GGML_ASSERT((norm != nullptr || mixed_bf16 || ggml_is_contiguous_1(unary_src)) && ggml_is_contiguous_1(other_src));
 
     const int64_t k  = ggml_nelements(mul_node);
     const int64_t nc = unary_src->ne[0];
@@ -690,7 +795,7 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
         const ggml_tensor * w  = other_src->src[1];
         float eps;
         memcpy(&eps, norm->op_params, sizeof(float));
-        GGML_ASSERT(nc == 128 && k % 128 == 0 && unary_stride == 128*(int64_t) sizeof(float) && unary_src->ne[3] == 1 &&
+        GGML_ASSERT(nc == 128 && k % 128 == 0 && unary_src->ne[3] == 1 &&
                     unary_src->ne[1] == xn->ne[1] &&
                     (unary_src->ne[2] == 1 || unary_src->nb[2] >= (size_t) unary_src->ne[1]*unary_src->nb[1]));
         // Stale-source guard (see q8_1_src_range_ok): abort loudly instead of faulting on a
@@ -700,6 +805,15 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
             GGML_ABORT("fatal error");
         }
         const ggml_cuda_kernel_launch_params lpn = ggml_cuda_kernel_launch_params((dim3) (k/128), 256, 32*sizeof(float), stream);
+        if (norm_bf16) {
+            GGML_ASSERT(unary_stride == 128*(int64_t) sizeof(nv_bfloat16) && xn->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
+            ggml_cuda_kernel_launch(unary_gated_q8_1_norm_bf16_kernel<op>, lpn,
+                    (const nv_bfloat16 *) unary_src->data, (int64_t) (unary_src->nb[2] / sizeof(nv_bfloat16)), (const float *) xn->data, (int) xn->ne[1],
+                    (int64_t) (xn->nb[1] / sizeof(float)), (int64_t) (xn->nb[2] / sizeof(float)), (const float *) w->data, eps,
+                    (block_q8_1 *) y, k, row_len);
+            return;
+        }
+        GGML_ASSERT(unary_stride == 128*(int64_t) sizeof(float));
         ggml_cuda_kernel_launch(unary_gated_q8_1_norm_kernel<op>, lpn,
                 (const float *) unary_src->data, (int64_t) (unary_src->nb[2] / sizeof(float)), (const float *) xn->data, (int) xn->ne[1],
                 (int64_t) (xn->nb[1] / sizeof(float)), (int64_t) (xn->nb[2] / sizeof(float)), (const float *) w->data, eps,
@@ -708,8 +822,18 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
     }
     // Stale-source guard (see q8_1_src_range_ok): abort loudly instead of faulting on a reallocated
     // compute buffer.
-    if (!ctx.q8_1_src_range_ok(unary_src, unary_src->data) || !ctx.q8_1_src_range_ok(other_src, other_src->data)) {
+    if (!ctx.q8_1_src_range_ok(mixed_bf16 ? unary_node : unary_src, mixed_bf16 ? unary_node->data : unary_src->data) ||
+        !ctx.q8_1_src_range_ok(other_src, other_src->data)) {
         GGML_ABORT("fatal error");
+    }
+    if (mixed_bf16) {
+        GGML_ASSERT(unary_node->nb[0] == sizeof(nv_bfloat16) && ggml_is_contiguous(unary_node) &&
+                    ggml_is_contiguous(other_src) && ggml_are_same_shape(unary_node, other_src) &&
+                    k % QK8_1 == 0 && row_len % QK8_1 == 0);
+        ggml_cuda_kernel_launch(unary_mul_bf16_f32_q8_1_kernel, lp,
+                (const nv_bfloat16 *) unary_node->data, (const float *) other_src->data, (block_q8_1 *) y,
+                k, row_len);
+        return;
     }
     ggml_cuda_kernel_launch(unary_gated_q8_1_op_kernel<op, float>, lp,
             (const float *) unary_src->data, (const float *) other_src->data, (block_q8_1 *) y,
@@ -1344,6 +1468,58 @@ int ggml_cuda_scale_unary_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
 // zero padding blocks (quantize_q8_1 quantizes those from 0).  y == nullptr: the Q8_1 copy was already written.
 // Verify width (T tokens): blockIdx.y = token t; o's token stride o_s2, z / dst rows of row_len = nh*ncols, the norm
 // weight one row, and Q8_1 row t starting at block t*(nblk_data + npad) as quantize_q8_1 lays a T-column activation out.
+static __global__ void nc_gdn_tail_q8_1_kernel(const float * o, const int64_t o_s1, const int64_t o_s2, const float * z,
+        const float * w, const float eps, const int ncols, float * dst, block_q8_1 * y, const int nblk_data, const int npad) {
+    ggml_cuda_pdl_lc();
+    const int h   = blockIdx.x;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x;
+    extern __shared__ float s_sum[];
+    ggml_cuda_pdl_sync();
+    const int64_t row_len = (int64_t) gridDim.x*ncols;
+    const int64_t ew = (int64_t) h*ncols + tid;
+    const int64_t e  = (int64_t) t*row_len + ew;
+    float g = 0.0f;
+    if (tid < ncols) {
+        g = op_silu(z[e]) * o[h*o_s1 + t*o_s2 + tid];
+    }
+    float tmp = tid < ncols ? gdn_ng_sq(g) : 0.0f;
+    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+    const int lane = tid % 32;
+    float v = 0.0f;
+    int64_t ib = -1;
+    const int64_t ib0 = (int64_t) t*(nblk_data + npad);
+    if (tid < ncols) {
+        const float r = scale * g;
+        v = r * w[ew];
+        dst[e] = v;
+        ib = ib0 + ew / QK8_1;
+    } else {
+        const int p = h*((256 - ncols) / 32) + (tid - ncols) / 32;
+        if (p < npad) {
+            ib = ib0 + nblk_data + p;
+        }
+    }
+    if (y == nullptr || ib < 0) {
+        return; // whole warps: ncols % 32 == 0
+    }
+    float amax = fabsf(v);
+    amax = warp_reduce_max<QK8_1>(amax);
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+    y[ib].qs[lane] = q;
+    if (lane == 0) {
+        y[ib].ds = make_half2(d, d * sum);
+    }
+}
+
+// FFN activation build_relu_clamp + LLM_FFN_RELU_SQR (SCALE -> TANH -> SCALE -> RELU -> SQR) feeding a decode matmul
+// (ggml_cuda_ffn_act_q8_1_try_fuse): softcap_f32's expression, then op_relu_sqr's, stored F32 and quantized to Q8_1 as
+// quantize_q8_1 does (one warp = one 32-block; k is a multiple of 512, so whole blocks and no row padding).
+// y == nullptr: the Q8_1 copy was already written.
 static __global__ void ffn_act_q8_1_kernel(const float * x, const float scale, const float softcap, float * dst,
         block_q8_1 * y, const int64_t k) {
     ggml_cuda_pdl_lc();
@@ -1397,3 +1573,165 @@ void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor *
 }
 
 // F32-only variant of the chain above (no Q8_1 side output).
+static __global__ void ffn_act_f32_kernel(const float * x, const float scale, const float softcap, float * dst, const int64_t k,
+        uint16_t * dst16, const bool write_dst) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float v = tanhf(scale * x[i]) * softcap;
+    const float r = fmaxf(v, 0.0f);
+    const float xi = r * r;
+    if (write_dst) {
+        dst[i] = xi;
+    }
+    if (dst16 != nullptr) {
+        dst16[i] = unary_f2bf(xi);
+    }
+}
+
+void ggml_cuda_ffn_act_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const float scale, const float softcap,
+        ggml_tensor * dst, uint16_t * dst16, bool write_dst) {
+    const int64_t k = ggml_nelements(dst);
+    const ggml_cuda_kernel_launch_params lp((dim3) ((k + 255) / 256), (dim3) 256, 0, ctx.stream());
+    ggml_cuda_kernel_launch(ffn_act_f32_kernel, lp, (const float *) x->data, scale, softcap, (float *) dst->data, k, dst16, write_dst);
+}
+
+void ggml_cuda_nc_gdn_tail_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * o, const ggml_tensor * z,
+        const ggml_tensor * w, const float eps, ggml_tensor * dst, const ggml_tensor * mm) {
+    bool cached = false;
+    block_q8_1 * y = (block_q8_1 *) ggml_cuda_mm_q8_1_entry(ctx, mm, cached);
+    const int ncols = (int) o->ne[0];
+    const int nh    = (int) o->ne[1];
+    const int nt    = (int) o->ne[2];
+    const int64_t row_len = mm->src[1]->ne[0];
+    const int nblk_data = (int) (row_len / QK8_1);
+    const int npad = (int) (GGML_PAD(row_len, MATRIX_ROW_PADDING) / QK8_1) - nblk_data;
+    GGML_ASSERT(row_len == (int64_t) ncols*nh && ncols % QK8_1 == 0 && ncols <= 256 && npad <= nh*((256 - ncols) / 32) &&
+                mm->src[1]->ne[1] == nt && nt >= 1 && nt <= 4);
+    static std::atomic<long long> n_launch{0}, n_launch_v{0};
+    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+    if (log && (nt > 1 ? n_launch_v : n_launch).fetch_add(1) == 0) {
+        fprintf(stderr, "nc_gdn_tail: %d heads x %d, row %lld, %d pad blocks, %d tokens\n", nh, ncols, (long long) row_len,
+                npad, nt);
+    }
+    const ggml_cuda_kernel_launch_params lp(dim3(nh, nt), (dim3) 256, 32*sizeof(float), ctx.stream());
+    ggml_cuda_kernel_launch(nc_gdn_tail_q8_1_kernel, lp, (const float *) o->data, (int64_t) (o->nb[1] / sizeof(float)),
+        (int64_t) (o->nb[2] / sizeof(float)), (const float *) z->data, (const float *) w->data, eps, ncols,
+        (float *) dst->data, cached ? nullptr : y, nblk_data, npad);
+}
+
+// NemoChonk GDN front at one token (ggml_cuda_nc_gdn_front_try_fuse): blocks 0..nh-1 = the q head rows, nh..nh+nk-1 = the
+// k rows (k row j: head j % nh, step j / nh).  Each row's l2 norm is rms_norm_f32<256, 1, false, do_scale> at 128 columns
+// (0 + x*x on threads 0..127, gdn_ng_sq's shape, 0 on the rest, block_reduce, tmp / ncols, rsqrtf(mean + eps),
+// scale_out * (scale * x)).  q goes to the last of its r steps (pad_ext before: steps 0..r-2 are 0); a k block also copies
+// the value row of the same head and step into its 128-wide padded row (columns past nv are 0); block 0 writes the gate
+// padded to r steps (step 0 the gate, the rest 0).  The pads are copies of zeros and values, as pad_f32 writes them.
+// Verify width (T tokens): blockIdx.y = token t; the input views' token strides q_s3 / k_s3 / v_s3 and the gate's g_s2,
+// the contiguous outputs offset by one token's rows (q / k / v: r*nh*ncols, gate: nh*r).
+template <int NTHREADS>
+static __global__ void nc_gdn_front_kernel(
+        const float * q, const int64_t q_s1, const int64_t q_s3,
+        const float * k, const int64_t k_s1, const int64_t k_s2, const int64_t k_s3,
+        const float * v, const int64_t v_s1, const int64_t v_s2, const int64_t v_s3, const int nv,
+        const float * g, const int64_t g_s2, const int nh, const int r, const int ncols,
+        const float eps_q, const float sq, const float eps_k, const float sk,
+        float * q_out, float * k_out, float * v_out, float * g_out) {
+    ggml_cuda_pdl_lc();
+    const int b   = blockIdx.x;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x;
+    extern __shared__ float s_sum[];
+    ggml_cuda_pdl_sync();
+    {
+        const int64_t tok = (int64_t) t*r*nh*ncols;
+        q += t*q_s3;
+        k += t*k_s3;
+        v += t*v_s3;
+        g += t*g_s2;
+        q_out += tok;
+        k_out += tok;
+        v_out += tok;
+        g_out += (int64_t) t*nh*r;
+    }
+    const bool is_q = b < nh;
+    const int  j    = is_q ? b : b - nh;
+    const int  h    = j % nh;
+    const int  s    = j / nh;
+    const float * x = is_q ? q + h*q_s1 : k + h*k_s1 + s*k_s2;
+    const float xi  = tid < ncols ? x[tid] : 0.0f;
+    float tmp = tid < ncols ? gdn_ng_sq(xi) : 0.0f;
+    tmp = block_reduce<block_reduce_method::SUM, NTHREADS>(tmp, s_sum);
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + (is_q ? eps_q : eps_k));
+    if (tid < ncols) {
+        if (is_q) {
+            const float o = sq * (scale * xi);
+            for (int st = 0; st < r; ++st) {
+                q_out[((int64_t) st*nh + h)*ncols + tid] = st == r - 1 ? o : 0.0f;
+            }
+        } else {
+            k_out[((int64_t) s*nh + h)*ncols + tid] = sk * (scale * xi);
+            v_out[((int64_t) s*nh + h)*ncols + tid] = tid < nv ? v[h*v_s1 + s*v_s2 + tid] : 0.0f;
+        }
+    }
+    if (b == 0 && tid < nh*r) {
+        const int gh = tid % nh;
+        const int gs = tid / nh;
+        g_out[tid] = gs == 0 ? g[gh] : 0.0f;
+    }
+}
+
+void ggml_cuda_nc_gdn_front(ggml_backend_cuda_context & ctx, const ggml_tensor * q, const ggml_tensor * k,
+        const ggml_tensor * v, const ggml_tensor * g, const float eps_q, const float sq, const float eps_k, const float sk,
+        ggml_tensor * q_out, ggml_tensor * k_out, ggml_tensor * v_out, ggml_tensor * g_out) {
+    const int ncols = (int) q->ne[0];
+    const int nh    = (int) q->ne[1];
+    const int r     = (int) k->ne[2];
+    const int nt    = (int) q->ne[3];
+    static std::atomic<long long> n_launch{0}, n_launch_v{0};
+    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+    if (log && (nt > 1 ? n_launch_v : n_launch).fetch_add(1) == 0) {
+        fprintf(stderr, "nc_gdn_front: %d heads x %d, %d steps, value %d, %d tokens\n", nh, ncols, r, (int) v->ne[0], nt);
+    }
+    // WIP STEP 6 bit 2: the fold's rows are ncols = 128 wide, so the 256-thread norm block left half its
+    // threads idle.  A 128-thread block reduces the same four warp sums in the same order (warps 4..7 of the
+    // 256 form are the zero sentinel), so the result is bit-identical; only where the gate row fits.
+    static const bool step6_128 = (ggml_cuda_nemochonk_step6_mode() & 4) != 0;
+    const bool use128 = step6_128 && ncols == 128 && nh*r <= 128;
+    if (use128) {
+        static const bool census = [] {
+            const char * e = getenv("LLAMA_NEMOCHONK_STEP6_CENSUS");
+            return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+        }();
+        if (census) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("NEMOCHONK_STEP6 gdn_front_b128 nt=%d heads=%d steps=%d ncols=%d nthreads=128\n",
+                    nt, nh, r, ncols);
+            }
+        }
+        const ggml_cuda_kernel_launch_params lp(dim3(nh + nh*r, nt), (dim3) 128, 32*sizeof(float), ctx.stream());
+        ggml_cuda_kernel_launch(nc_gdn_front_kernel<128>, lp,
+            (const float *) q->data, (int64_t) (q->nb[1] / sizeof(float)), (int64_t) (q->nb[3] / sizeof(float)),
+            (const float *) k->data, (int64_t) (k->nb[1] / sizeof(float)), (int64_t) (k->nb[2] / sizeof(float)),
+            (int64_t) (k->nb[3] / sizeof(float)),
+            (const float *) v->data, (int64_t) (v->nb[1] / sizeof(float)), (int64_t) (v->nb[2] / sizeof(float)),
+            (int64_t) (v->nb[3] / sizeof(float)), (int) v->ne[0],
+            (const float *) g->data, (int64_t) (g->nb[2] / sizeof(float)), nh, r, ncols, eps_q, sq, eps_k, sk,
+            (float *) q_out->data, (float *) k_out->data, (float *) v_out->data, (float *) g_out->data);
+    } else {
+        const ggml_cuda_kernel_launch_params lp(dim3(nh + nh*r, nt), (dim3) 256, 32*sizeof(float), ctx.stream());
+        ggml_cuda_kernel_launch(nc_gdn_front_kernel<256>, lp,
+            (const float *) q->data, (int64_t) (q->nb[1] / sizeof(float)), (int64_t) (q->nb[3] / sizeof(float)),
+            (const float *) k->data, (int64_t) (k->nb[1] / sizeof(float)), (int64_t) (k->nb[2] / sizeof(float)),
+            (int64_t) (k->nb[3] / sizeof(float)),
+            (const float *) v->data, (int64_t) (v->nb[1] / sizeof(float)), (int64_t) (v->nb[2] / sizeof(float)),
+            (int64_t) (v->nb[3] / sizeof(float)), (int) v->ne[0],
+            (const float *) g->data, (int64_t) (g->nb[2] / sizeof(float)), nh, r, ncols, eps_q, sq, eps_k, sk,
+            (float *) q_out->data, (float *) k_out->data, (float *) v_out->data, (float *) g_out->data);
+    }
+}
