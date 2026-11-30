@@ -1,5 +1,6 @@
 #include "common-reduce.cuh"
 #include <vector>
+#include <atomic>
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "unary.cuh"
