@@ -1244,16 +1244,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
 
     // the draft context is created from the same base params and follows the main context, fit both together
-    const bool has_draft = params.speculative.has_dft();
-    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     common_params params_dft = common_base_params_to_speculative(params);
 
     auto mparams_dft = common_model_params_to_llama(params_dft);
     auto cparams_dft = common_context_params_to_llama(params_dft);
     if (spec_mtp) {
-        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
     cparams_dft.n_rs_seq = 0;
 
@@ -1273,7 +1269,6 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
-common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -1286,7 +1281,6 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     pimpl->model.reset(model);
-
     if (model_only) {
         return;
     }
@@ -1434,23 +1428,18 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
-common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
-    common_init_result_ptr res(new common_init_result(params, model_only));
 
     llama_model * model = res->model();
     if (model == NULL) {
         COM_ERR("failed to load model '%s'\n", params.model.path.c_str());
-        return res;
     }
 
     if (model_only) {
-        return res;
     }
 
     llama_context * lctx = res->context();
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
-        return res;
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -1466,7 +1455,6 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
         const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
         if (cvec.n_embd == -1) {
-            return res;
         }
 
         int err = llama_set_adapter_cvec(
@@ -1477,7 +1465,6 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
                 params.control_vector_layer_start,
                 params.control_vector_layer_end);
         if (err) {
-            return res;
         }
     }
 
@@ -1501,7 +1488,6 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         }
 
         if (!ok) {
-            return res;
         }
     }
 
@@ -1552,7 +1538,6 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         res->reset_samplers();
     }
 
-    return res;
 }
 
 common_init_result::~common_init_result() = default;
@@ -1597,7 +1582,6 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
     }
 
-    common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
     llama_memory_clear(mem, true);
 
@@ -1630,7 +1614,6 @@ done:
     llama_memory_clear(mem, true);
     llama_synchronize(ctx);
 
-    return res;
 }
 
 static void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -1722,7 +1705,6 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;
 }
@@ -2269,7 +2251,6 @@ bool common_batch::set_embd_state_row(int32_t idx, int32_t row) {
 }
 
 int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output) {
-    token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, embd, { nullptr, 0, 0 }, {} };
     for (int32_t j = 0; j < n_pos; ++j) {
         t.pos[j] = pos[j];
     }
@@ -2278,7 +2259,6 @@ int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq
 }
 
 int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output) {
-    token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, { nullptr, 0, 0 }, { nullptr, 0, 0 }, {} };
     t.embd_row = row;
     for (int32_t j = 0; j < n_pos; ++j) {
         t.pos[j] = pos[j];
@@ -2291,7 +2271,6 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     GGML_ASSERT(batch && "common_batch was not initialized with a context");
     GGML_ASSERT(off >= 0 && n >= 0 && off + n <= size());
 
-    llama_batch_ext * res = batch.get();
     llama_batch_ext_clear(res);
 
     for (int32_t i = off; i < off + n; ++i) {
@@ -2344,7 +2323,6 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
     }
 
-    return res;
 }
 
 common_batch common_batch_get_one(llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {

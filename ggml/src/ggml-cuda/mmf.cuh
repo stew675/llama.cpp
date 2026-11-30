@@ -651,7 +651,6 @@ static void mul_mat_f_switch_cols_per_block(
         const int64_t nsamples_dst, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
         cudaStream_t stream, const mmf_ids_data * ids_data) {
 
-    const int ncols_case = ids ? 16 : ncols_dst;
 
     GGML_ASSERT(ids || ncols_dst <= 16);
 

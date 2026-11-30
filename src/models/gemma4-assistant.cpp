@@ -185,7 +185,6 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
-    ggml_tensor * logits = build_lora_mm(model.output, cur);
     cb(logits, "result_output", -1);
     res->t_logits = logits;
 

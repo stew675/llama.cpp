@@ -32,8 +32,6 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     GGML_ASSERT(b->ne[0] == 1   && b->ne[1] == H_v && b->ne[2] == n_tokens && b->ne[3] == n_seqs);
     GGML_ASSERT(s->ne[0] == S_v && s->ne[1] == S_v && s->ne[2] == H_v      && s->ne[3] == n_seqs);
 
-    // output carries the final state. state s is 4D [S_v, S_v, H_v, n_seqs].
-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
     ggml_tensor * output = ggml_view_4d(ctx0, result,
             S_v, H_v, n_tokens, n_seqs,
             ggml_row_size(result->type, S_v),
@@ -265,7 +263,6 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     };
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
 
     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
             ggml_row_size(result->type, S_v),
@@ -298,22 +295,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
     }
 
-    // a rollback replays the kept tokens, the gdn op does not write state snapshots
-    GGML_ASSERT(cparams.n_rs_seq == 0);
 
-    const auto    kv_head = inp->mctx->get_head();
-    const int64_t n_seqs  = s->ne[3];
 
-    auto attn_out = build_delta_net(q, k, v, g, b, s);
-    ggml_tensor * output    = attn_out.first;
-    ggml_tensor * new_state = attn_out.second;
     cb(output, "attn_output", il);
-    cb(new_state, "new_state", il);
 
-    ggml_build_forward_expand(gf,
-            ggml_cpy(ctx0, new_state,
-                ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
-                    kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
 
     return output;
 }

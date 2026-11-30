@@ -68,7 +68,6 @@ struct llama_model_loader {
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
-    static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -94,7 +93,6 @@ struct llama_model_loader {
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
 
         bool any() const {
-            return !ranges.empty();
         }
 
         bool has(const ggml_tensor * t) const {
@@ -137,7 +135,6 @@ struct llama_model_loader {
 
     size_t size_done = 0;
     size_t size_data = 0;
-    std::vector<std::pair<size_t, size_t>> mmaps_used;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -146,7 +143,6 @@ struct llama_model_loader {
         }
     };
 
-    // lazy tensors need dedicated context
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
@@ -157,7 +153,6 @@ struct llama_model_loader {
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
             }
-            return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
         }
     };
 

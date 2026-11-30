@@ -1,6 +1,5 @@
 #include "common.cuh"
 #include "fattn-tile.cuh"
-
 template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
@@ -63,13 +62,8 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    if constexpr (GGML_CUDA_FA_F16_F16) {
-        if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
-            ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
-            return;
         }
     }
 
-    // Fallback: convert K and V to F16.
     ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
 }

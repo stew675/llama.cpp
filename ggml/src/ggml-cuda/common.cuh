@@ -1,5 +1,4 @@
 #pragma once
-
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
@@ -17,8 +16,6 @@
 #if defined(GGML_USE_MUSA)
 #define GGML_COMMON_DECL_MUSA
 #define GGML_COMMON_IMPL_MUSA
-#endif
-#endif
 
 #include <array>
 #include <algorithm>
@@ -412,9 +409,6 @@ static bool ggml_cuda_is_aligned(const ggml_tensor * tensor, const size_t alignm
            tensor->nb[3] % alignment == 0;
 }
 
-static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
-    return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
-           t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
 }
 
 static constexpr __device__ int ggml_cuda_get_physical_warp_size() {
@@ -459,7 +453,6 @@ static __device__ __forceinline__ ggml_cuda_thread_mask_t ggml_cuda_ballot(int p
 
 static __device__ __forceinline__ int ggml_cuda_popc(ggml_cuda_thread_mask_t x) {
     static_assert(sizeof(ggml_cuda_thread_mask_t) == 4 || sizeof(ggml_cuda_thread_mask_t) == 8, "unsupported thread mask type");
-    if constexpr (sizeof(ggml_cuda_thread_mask_t) == 4) {
         return __popc(x);
     } else {
         return __popcll(x);
@@ -517,44 +510,40 @@ struct ggml_cuda_unroll<1> {
     }
 };
 
+//     butterfly with DPP `row_xmask` for offsets 1-8 and `permlanex16` for 16, i.e. the same partner,
+//     `row_bcast`+`wave_ror:1` on wave64.  The same butterfly with the offsets applied in the OPPOSITE
+//   * the plain `__shfl_xor` loop: every non-HIP backend, and what `-DGGML_HIP_NO_DPP_XOR` selects.  That
 // If only_lane0_is_used is set to true, then the performance can be better but only lane 0 is guaranteed to have the correct result.
 template<typename T, int width, bool only_lane0_is_used = false>
 static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
-#if defined(GGML_USE_HIP)
-    if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
         static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
         x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
-        if constexpr (width >= 4) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
         }
-        if constexpr (width >= 8) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x);
         }
-        if constexpr (width >= 16) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
         }
-        if constexpr (width == 64) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31>(x);
-            if constexpr (only_lane0_is_used) {
                 return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
             } else {
                 return ggml_cuda_shfl(x, 63, 64);
             }
         }
-        if constexpr (width == 32) {
             return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
         }
         return x;
-    } else
-#endif // defined(GGML_USE_HIP)
-    {
-#pragma unroll
         for (int offset = width/2; offset > 0; offset >>= 1) {
             x += ggml_cuda_shfl_xor(x, offset, width);
         }
         return x;
     }
+    GGML_UNUSED(only_lane0_is_used); // this arm already leaves every lane with the correct result
+#else
+    // __shfl_xor -- every non-HIP backend, and -DGGML_HIP_NO_DPP_XOR
+    GGML_UNUSED(only_lane0_is_used); // every lane receives the correct result
+#pragma unroll
 }
 
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
@@ -691,7 +680,6 @@ inline constexpr bool ggml_cuda_dependent_false_v = false;
 
 template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
     static __device__ T reduce(T val) {
-        if constexpr(is_any<T, float, float2, half2, int>) {
             return warp_reduce_sum(val);
         } else {
             static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce sum");
@@ -699,7 +687,6 @@ template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
     }
 
     static __device__ T sentinel() {
-        if constexpr (std::is_same_v<T, float>) {
             return 0.0f;
         } else if constexpr (std::is_same_v<T, float2>) {
             return make_float2(0.0f, 0.0f);
@@ -715,7 +702,6 @@ template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
 
 template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
     static __device__ T reduce(T val) {
-        if constexpr (is_any<T, float, half2>) {
             return warp_reduce_max(val);
         } else {
             static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce max");
@@ -723,7 +709,6 @@ template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
     }
 
     static __device__ T sentinel() {
-        if constexpr (std::is_same_v<T, float>) {
             return -INFINITY;
         } else if constexpr (std::is_same_v<T, half2>) {
             return make_half2(-INFINITY, -INFINITY);
@@ -898,14 +883,12 @@ static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * __restrict__ ds
         "The intent is for the parameter is only as a workaround if either one of the pointers is not properly aligned. "
         "If you use it to do more bytes per copy than ggml_cuda_max_cpy_bytes() the reads and writes may not be coalesced. "
         "Call ggml_cuda_memcpy_1 in a loop instead.");
-    if constexpr (alignment != 0) {
         static_assert(nbytes % alignment == 0, "bad alignment");
     }
     constexpr int nb_per_cpy = alignment == 0 ? nbytes : alignment;
 
 #pragma unroll
     for (int i = 0; i < nbytes/nb_per_cpy; ++i) {
-        if constexpr (nb_per_cpy == 1) {
             ((char *) dst)[i] = ((const char *) src)[i];
         } else if constexpr (nb_per_cpy == 2) {
             ((short *) dst)[i] = ((const short *) src)[i];
@@ -1430,6 +1413,7 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+void * ggml_cuda_slab_arena_alloc_transient(int device, size_t size);
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1446,15 +1430,10 @@ struct ggml_backend_cuda_context {
     int curr_stream_no = 0;
 
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
-    // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
@@ -1466,11 +1445,12 @@ struct ggml_backend_cuda_context {
 
     explicit ggml_backend_cuda_context(int device);
 
+        size_t size   = 0;
+    };
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
 
     ~ggml_backend_cuda_context();
 
-    cudaStream_t stream(int device, int stream) {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
@@ -1478,7 +1458,6 @@ struct ggml_backend_cuda_context {
         return streams[device][stream];
     }
 
-    cudaStream_t stream() { return stream(device, curr_stream_no); }
 
     ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
 
@@ -1531,6 +1510,10 @@ struct ggml_backend_cuda_context {
     }
 };
 
+    return t != nullptr && (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(t, 0) != nullptr;
+}
+                                   const ggml_tensor * ffn_gate_bias = nullptr);
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;
@@ -1562,7 +1545,6 @@ struct ggml_cuda_kernel_launch_params {
     dim3 block_nums;
     dim3 block_dims;
     size_t shmem;
-    cudaStream_t stream;
 
     // size_t shmem
     ggml_cuda_kernel_launch_params(const dim3& block_nums_, const dim3& block_dims_, const size_t shmem_, const cudaStream_t stream_)

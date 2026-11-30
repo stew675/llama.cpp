@@ -3483,11 +3483,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         };
 
         std::string model_name;
-        std::string tokenizer_pre;
         std::string general_arch;
 
         ml.get_key(LLM_KV_GENERAL_NAME,  model_name,    false);
-        ml.get_key(LLM_KV_TOKENIZER_PRE, tokenizer_pre, false);
         ml.get_key(LLM_KV_GENERAL_ARCHITECTURE, general_arch, false);
 
         // model name to lowercase
@@ -3499,7 +3497,6 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
 
         // set attributes by model/tokenizer/architecture name
         if (false
-                || _contains_any(tokenizer_pre, {"jina-v2-de", "jina-v2-es", "jina-v2-code", "mmbert"})
                 || _contains_any(general_arch, {"nomic-bert-moe", "jina-bert-v3"})
            ) {
             if (token_to_id.count("<mask>") == 0) {
@@ -3609,10 +3606,6 @@ llama_token_attr llama_vocab::impl::token_get_attr(llama_token id) const {
     return id_to_token.at(id).attr;
 }
 
-void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
-    LLAMA_LOG_DEBUG("%s: initializing tokenizer for type %d\n", __func__, type);
-
-    switch (type) {
         case LLAMA_VOCAB_TYPE_SPM:
             tokenizer = std::make_unique<llm_tokenizer_spm>(vocab);
             break;
@@ -4085,19 +4078,15 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
 
     // copy piece chars to output text buffer
     // skip up to 'lstrip' leading spaces before copying
-    auto _try_copy = [=] (const char * token, size_t size) -> int32_t {
         if (size >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             GGML_ABORT("invalid token size: %zu exceeds int32_t limit", size);
         }
 
-        for (int32_t i = 0; i < lstrip && size && *token == ' '; ++i) {
-            token++;
             size--;
         }
         if (length < (int32_t)size) {
             return -(int32_t) size;
         }
-        memcpy(buf, token, size);
         return (int32_t) size;
     };
 
@@ -4107,7 +4096,6 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
 
         if (!cache.empty()) {
             const auto & result = cache.at(token);
-            return _try_copy(result.data(), result.size());
         }
     }
 
@@ -4120,16 +4108,13 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
                 // NOTE: we accept all unsupported token types,
                 // suppressing them like CONTROL tokens.
                 if (attr & (attr_special | LLAMA_TOKEN_ATTR_USER_DEFINED)) {
-                    return _try_copy(token_text.data(), token_text.size());
                 }
                 if (attr & LLAMA_TOKEN_ATTR_NORMAL) {
                     std::string result = token_text;
                     llama_unescape_whitespace(result);
-                    return _try_copy(result.data(), result.size());
                 }
                 if (attr & LLAMA_TOKEN_ATTR_BYTE) {
                     char byte = (char) token_to_byte(token);
-                    return _try_copy((char*) &byte, 1);
                 }
                 break;
             }
@@ -4137,24 +4122,19 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
                 // NOTE: we accept all unsupported token types,
                 // suppressing them like CONTROL tokens.
                 if (attr & (attr_special | LLAMA_TOKEN_ATTR_USER_DEFINED)) {
-                    return _try_copy(token_text.data(), token_text.size());
                 }
                 if (attr & LLAMA_TOKEN_ATTR_NORMAL) {
                     if (pre_type == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
-                        return _try_copy(token_text.data(), token_text.size());
                     }
                     if (escape_whitespaces) {
                         // SPM-style BPE: tokens contain ▁ for spaces
                         std::string result = token_text;
                         llama_unescape_whitespace(result);
-                        return _try_copy(result.data(), result.size());
                     }
                     std::string result = llama_decode_text(token_text);
-                    return _try_copy(result.data(), result.size());
                 }
                 if (attr & LLAMA_TOKEN_ATTR_BYTE) {
                     char byte = (char) token_to_byte(token);
-                    return _try_copy((char*) &byte, 1);
                 }
                 break;
             }
@@ -4172,7 +4152,6 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
             case LLAMA_VOCAB_TYPE_TEST: {
                 // tokens -> text: simply stringify the token id in hex
                 std::string result = format("%x", token);
-                return _try_copy(result.data(), result.size());
             }
             case LLAMA_VOCAB_TYPE_PLAMO2:
             case LLAMA_VOCAB_TYPE_PLAMO3: {
@@ -4194,7 +4173,6 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
 
                 // Normal token - just copy the text
                 std::string result = token_text;
-                return _try_copy(result.data(), result.size());
             }
             default:
                 GGML_ABORT("fatal error");

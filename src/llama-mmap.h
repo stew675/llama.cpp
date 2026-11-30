@@ -24,6 +24,7 @@ struct llama_file {
 
     size_t tell() const;
     size_t size() const;
+    const std::string & path() const;
 
     int file_id() const; // fileno overload
 
@@ -71,6 +72,10 @@ struct llama_mlock {
 
     void init(void * ptr);
     void grow_to(size_t target_size);
+
+    void release();
+
+    static size_t granularity();
 
     static const bool SUPPORTED;
 

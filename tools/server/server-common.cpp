@@ -1677,7 +1677,6 @@ json oaicompat_chat_params_parse(
     session_params.echo = json_value(body, "echo", false);
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
-    llama_params["prompt"] = out_session.prompt().str();
 
     // Reasoning budget: pass parameters through to sampling layer
     {
@@ -1804,7 +1803,6 @@ json format_response_rerank(
     });
 
     elements.resize(std::min(top_n, (int)elements.size()));
-    json results = elements;
 
     if (is_tei_format) return results;
 
@@ -2328,7 +2326,6 @@ server_subproc::waiter::~waiter() {
 
 void server_subproc::waiter::wake() {
 #ifndef _WIN32
-    char c = 1;
     (void) !write((int) wake_fd[1], &c, 1);
 #endif
 }

@@ -116,9 +116,7 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
 
-    ~llama_kv_cache() = default;
 
     //
     // llama_memory_i
@@ -192,7 +190,6 @@ public:
     // graph_build API
     //
 
-    uint32_t get_n_kv(const slot_info & sinfo) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -347,6 +344,8 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+    void park_move(uint32_t src, uint32_t dst, uint32_t n);
+
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -426,7 +425,6 @@ public:
     // llama_kv_cache_context specific API
     //
 
-    uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
     ggml_type type_k() const;

@@ -8,10 +8,18 @@ extern "C" {
 
 #define RPC_PROTO_MAJOR_VERSION    10
 #define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    2
+// The fork's op set diverges from upstream's (block 11 adds 6 ops -- the qwen4exp hyper-connection pair/quad and
+// the QSA/indexer family; block 12 adds ALL_GATHER and the seqpar TOKEN_SCATTER; block 14 adds the KV_POOL region
+// op), so the patch version stays non-zero: an RPC peer must already refuse a mismatched op table.
+// GGML_OP_COUNT below is the MERGED enum's value, never either side's literal one:
+// upstream's 100 at this base + 6 (block 11) + 2 (block 12) + 1 (block 14) = 109, plus upstream's
+// SIGMOID_BACK (re-base 261130, upstream ad50351f5) = 110.
+// 12 (re-base 261130, D101 option A): GGML_MAX_SRC 10 -> 12, so `rpc_tensor.src[]` is two entries wider
+// and the wire layout changes even though the op table does not -- a peer must refuse that too.
+#define RPC_PROTO_PATCH_VERSION    12
 
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

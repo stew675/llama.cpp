@@ -1059,6 +1059,7 @@ ggml_backend_buffer_i ggml_backend_vk_buffer_interface = {
     /* .set_tensor_n    = */ ggml_backend_vk_buffer_set_tensor_n,
     /* .get_tensor_n    = */ ggml_backend_vk_buffer_get_tensor_n,
     /* .cpy_tensor_n    = */ ggml_backend_vk_buffer_cpy_tensor_n,
+    /* .get_tensor_split_plan = */ NULL,
 };
 
 vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t size) {
