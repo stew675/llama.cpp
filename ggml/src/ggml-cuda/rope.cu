@@ -270,6 +270,7 @@ static __global__ void rope_multi(const T *            x,
     int       idst = i0 / 2 + i1 * s1  + i2 * s2  + i3 * s3;
     const int ix   = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
 
+
     ggml_cuda_pdl_sync();
 
     // Fusion optimization: ROPE + VIEW + SET_ROWS.
@@ -292,6 +293,7 @@ static __global__ void rope_multi(const T *            x,
     const int iw = i0 - n_offs; // relative idx
 
     const float theta_base = pos[rope_mrope_pos_idx(iw, i2, ne02, sections, is_imrope)] * powf(theta_scale, iw / 2.0f);
+    const float theta_pow  = powf(theta_scale, iw / 2.0f);
 
     const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
 
@@ -878,6 +880,7 @@ static void rms_norm_mul_rope_cuda(
         const mrope_sections sections,
         const int64_t * row_indices, const int set_rows_stride,
         const bool is_neox, const bool is_mrope, const bool is_imrope, cudaStream_t stream) {
+        const bool no_norm = false) {
     GGML_ASSERT(ncols % 2 == 0);
 
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
@@ -982,6 +985,7 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     const int32_t * pos = (const int32_t *) rope->src[1]->data;
 
     const float * freq_factors = rope->src[2] != nullptr ? (const float *) rope->src[2]->data : nullptr;
+
 
     rope_corr_dims corr_dims;
     ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), corr_dims.v);

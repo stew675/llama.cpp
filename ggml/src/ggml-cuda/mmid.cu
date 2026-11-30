@@ -249,6 +249,7 @@ static __global__ void mm_ids_helper(
 
         col_low  = col_high;
         col_high = min(col_high + int(tile_width.z), nex_prev + n_dumped);
+
     }
 
     if (expert < 0) {

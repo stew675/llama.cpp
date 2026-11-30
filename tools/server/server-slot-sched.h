@@ -94,6 +94,12 @@ struct server_prompt_cache {
     size_t size() const;
 
     size_t n_tokens() const;
+    common_state_data take(size_t n);
+    void recycle(common_state_data && buf);
+
+    // the cached prompt that load() would restore for tokens_new into a slot holding prompt (states.end(): none).
+    // Split out of load() so the residency/parking policy can hold that entry out of the eviction its own save may
+    // cause (block 12).
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
@@ -132,6 +138,7 @@ struct server_slot_plan {
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;

@@ -34,6 +34,8 @@ static std::string canonical_tag(const std::string & tag) {
     return upper;
 }
 
+}
+
 std::vector<std::string> common_preset::to_args(const std::string & bin_path) const {
     std::vector<std::string> args;
 
@@ -145,6 +147,7 @@ void common_preset::apply_to_params(common_params & params, const std::set<std::
             if (!opt.env || handled_keys.find(opt.env) == handled_keys.end()) {
                 continue;
             }
+        }
         }
         // apply each option to params
         if (opt.handler_string) {

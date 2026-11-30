@@ -2,6 +2,7 @@
 #include "convert.cuh"
 #include <cstdint>
 
+
 template <int block_size, bool do_multiply = false, bool do_add = false>
 static __global__ void norm_f32(const float * x,
                                 float *       dst,
@@ -184,6 +185,8 @@ static __global__ void rms_norm_f32(const T *     x,
                 addc = add + add_sample * add_stride_sample + add_channel * add_stride_channel + add_row * add_stride_row;
             }
 
+            }
+
             if constexpr (do_vec) {
                 const int      ncols4 = ncols / 4;
                 const float4 * mul4   = (const float4 *) mulc;
@@ -231,6 +234,8 @@ static __global__ void rms_norm_f32(const T *     x,
                     }
                 }
             } else {
+                    }
+                }
                 float tmp = 0.0f; // partial sum for thread in warp
 
                 for (int col = tid; col < ncols; col += block_size) {
@@ -257,6 +262,7 @@ static __global__ void rms_norm_f32(const T *     x,
                         dstc[col] = ggml_cuda_cast<T>(scale_out * (scale * xi));
                     } else {
                         dstc[col] = ggml_cuda_cast<T>(scale * xi);
+                    } else {
                     }
                 }
             }
@@ -791,6 +797,8 @@ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     group_norm_f32_cuda(src0_d, dst_d, num_groups * src0->ne[3], eps, group_size, ggml_nelements(src0), stream);
 }
 
+}
+
 void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     cudaStream_t stream = ctx.stream();
@@ -864,6 +872,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(mul_tensor->type == rms_norm_src->type);
     GGML_ASSERT(mul_src->type == GGML_TYPE_F32);
     GGML_ASSERT(eps >= 0.0f);
+
 
     const int64_t ne00 = rms_norm_src->ne[0];
     const int64_t ne01 = rms_norm_src->ne[1];

@@ -406,6 +406,7 @@ struct server_chat_params {
     std::string json_schema;
 };
 
+
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
 

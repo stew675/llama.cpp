@@ -201,11 +201,22 @@ set   (GGML_CUDA_CCCL_VERSION "" CACHE STRING "ggml: CCCL git tag to fetch, empt
 option(GGML_MUSA                            "ggml: use MUSA"                                  OFF)
 option(GGML_CUDA_FORCE_MMQ                  "ggml: use mmq kernels instead of cuBLAS"         OFF)
 option(GGML_CUDA_FORCE_CUBLAS               "ggml: always use cuBLAS instead of mmq kernels"  OFF)
+# RDNA3_0 (gfx1100-1103) escapes for two default-on kernel choices that are MEASURED wins but are not
+# bit-identical to the kernels they replaced, so they move the greedy text once on that arch.  Both are
+# off by default (i.e. the fast path is on); see ENVIRONMENT.md.
+option(GGML_HIP_RDNA3_Q5K_DENSE_VDR2   "ggml: RDNA3_0 dense Q5_K mmvq: restore the pre-r368 16-element (VDR 2) dot product (GitHub issue #403)" OFF)
+option(GGML_HIP_FA_RDNA3_Q256_REG      "ggml: RDNA3_0 head-256 mma flash attention: restore the generic Q-in-registers prefill row (GitHub issue #401)" OFF)
 option(GGML_CUDA_NO_PEER_COPY               "ggml: do not use peer to peer copies"            OFF)
 option(GGML_CUDA_NO_VMM                     "ggml: do not try to use CUDA VMM"                OFF)
 option(GGML_CUDA_FA                         "ggml: compile ggml FlashAttention CUDA kernels"  ON)
 option(GGML_CUDA_FA_ALL_QUANTS              "ggml: compile all quants for FlashAttention"     OFF)
-set   (GGML_CUDA_FA_QUANTS "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3" CACHE STRING
+# The default K/V pair set: one pair per cache type a consumer can pass to -ctk/-ctv, EXCEPT q4_1 and
+# q5_0, which are measured to be dominated (q4_1 by iq4_nl: 11 % more KV for a 34 % higher KLD at depth;
+# q5_0 by q5_1: smaller, better quality and 2.4 % faster decode at d98304) -- see the delivery repo's
+# benchmarks/2026-12-05-kv-type-size-speed-quality.md.  Both pairs stay in the tree, so
+# -DGGML_CUDA_FA_QUANTS=... and "all" still reach them; an uncompiled pair takes the F16 staging
+# fallback with a warning (correct, slow -- the issue-#412 class).
+set   (GGML_CUDA_FA_QUANTS "q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3" CACHE STRING
                                             "ggml: FlashAttention K-V type combinations to compile, \"all\" or a list such as \"q8_0-q8_0;q8_0-q4_0\"")
 option(GGML_CUDA_GRAPHS                     "ggml: use CUDA graphs (llama.cpp only)"          ${GGML_CUDA_GRAPHS_DEFAULT})
 option(GGML_CUDA_NCCL                       "ggml: use NVIDIA Collective Comm. Library"       ON)

@@ -1,0 +1,1 @@
+typedef __bf16 gdn_v8bf __attribute__((ext_vector_type(16)));

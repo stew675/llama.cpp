@@ -620,6 +620,7 @@ struct common_params {
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)
@@ -664,6 +665,7 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+
 
     // llama-connect params
     bool        server_connect      = false;
@@ -945,6 +947,7 @@ std::string common_get_env(const std::string & name);
 void        common_set_env(const std::string & name, const std::string & value);
 
 //
+//
 // Filesystem utils
 //
 
@@ -1027,6 +1030,7 @@ struct common_init_result {
 
     llama_model * model();
     llama_context * context();
+
 
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();

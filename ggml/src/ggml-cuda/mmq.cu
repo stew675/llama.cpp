@@ -165,6 +165,9 @@ static int ggml_cuda_mmq_get_J_best(
         }
     }
     return J_best;
+void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
+                              const ggml_tensor * ids_o) {
+    }
 }
 
 void ggml_cuda_mul_mat_q(

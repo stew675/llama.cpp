@@ -219,6 +219,8 @@ static bool host_experts_test(const llm_arch arch) {
     }
 }
 
+}
+
 // writes arch-resolved GGUF keys into the fixture context, the test-side equivalent of llama_model_saver
 struct kv_writer {
     struct gguf_context * gguf_ctx;
@@ -1684,6 +1686,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 LOG(template_row_res.c_str(), status_nmse.c_str(), nmse_str, status_roundtrip.c_str(), status_mixed.c_str(), mixed_str);
             }
         }
+    }
+
     }
 
     if (n_tests == 0) {

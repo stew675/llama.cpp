@@ -536,6 +536,7 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
 template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool scatter>
+// operand is const float *, D105/T-33) and only ever instantiated with src_t = float.
 static __global__ void quantize_mmq_q8_1(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -604,6 +605,7 @@ static __global__ void quantize_mmq_q8_1(
 
     // write the block once (normal) or to each of the token's compact rows (scatter)
     const int nwrite = scatter ? n_expert_used : 1;
+
 #pragma unroll
     for (int slot = 0; slot < nwrite; ++slot) {
         int64_t ib;
@@ -624,6 +626,7 @@ static __global__ void quantize_mmq_q8_1(
                 y[ib].d2s6[2 + iqs/16] = sum;
                 if (iqs % 64 == 0) {
                     y[ib].d2s6[iqs/64] = d;
+
                 }
             }
         } else if (iqs % 32 == 0) {
@@ -1144,6 +1147,12 @@ void quantize_mmq_few_id_q8_1_cuda(
     });
 }
 
+        case MMQ_Q8_1_DS_LAYOUT_D4:
+            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D4, false, true>
+        case MMQ_Q8_1_DS_LAYOUT_DS4:
+            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_DS4, false, true>
+        case MMQ_Q8_1_DS_LAYOUT_D2S6:
+            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D2S6, false, true>
 // scatter=true reuses the quant kernel: grid over tokens, ids = inverse map (token slot -> compact row)
 template <typename src_t>
 static void quantize_scatter_mmq_q8_1_cuda(

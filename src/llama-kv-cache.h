@@ -242,6 +242,7 @@ public:
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
 
+
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
@@ -301,6 +302,7 @@ private:
     // SWA
     const uint32_t n_swa = 0;
 
+
     const bool is_indexer = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
@@ -347,6 +349,10 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+    void park_move(uint32_t src, uint32_t dst, uint32_t n);
+
+    // moves the parked sequences up so that they sit together at the top of the cache, in their order: a sequence that
+    // leaves the stack would otherwise leave a hole that the next one to come down cannot use
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;

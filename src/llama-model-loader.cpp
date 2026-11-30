@@ -1210,6 +1210,10 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+static void moe_host_expert_account(std::map<ggml_backend_dev_t, size_t> & acc,
+        const buft_list_t * buft_list_layer) {
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1394,6 +1398,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
+                            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
                         if (use_mmap) {
                             static std::once_flag once;
                             std::call_once(once, [] {
@@ -1522,6 +1527,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (buft == nullptr) {
         return nullptr;
     }
+    if (ggml_backend_buft_is_host(buft) && tn.str().find("exps") != std::string::npos) {
+    }
 
     ggml_context * ctx = ctx_for_buft(buft);
 
@@ -1625,6 +1632,8 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
     for (const auto & it : weights_map) {
         size_data += ggml_nbytes(it.second.tensor);
     }
+}
+
 }
 
 using mapping_ranges = std::vector<llama_model_loader::mapping_range>;
@@ -1766,6 +1775,8 @@ bool llama_model_loader::load_all_data(
         if (use_mmap || check_tensors) {
             return nullptr;
         }
+            return nullptr;
+        }
         // When not using mmaped io use async uploads from pinned memory to GPU memory.
         // First determine if the backend supports the necessary features for async uploads.
         auto * buf = bufs.empty() ? nullptr : bufs[0];
@@ -1797,6 +1808,7 @@ bool llama_model_loader::load_all_data(
         }
 
         auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (!host_buft) {
         if (!host_buft) {
             LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
                 ggml_backend_dev_name(dev));
@@ -1999,6 +2011,7 @@ bool llama_model_loader::load_all_data(
                         if (!read_buf) {
                             throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
                         }
+                        }
                     }
                     uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
                     file->seek(aligned_offset, SEEK_SET);
@@ -2015,6 +2028,7 @@ bool llama_model_loader::load_all_data(
 
         size_done += n_size;
     }
+
 
     // free temporary resources used for async uploads
     for (auto * event : events) {

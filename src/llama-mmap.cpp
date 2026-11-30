@@ -649,10 +649,10 @@ llama_file::~llama_file() = default;
 size_t llama_file::tell() const { return pimpl->tell(); }
 size_t llama_file::size() const { return pimpl->size; }
 
+const std::string & llama_file::path() const { return pimpl->fname; }
+
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
-
-const char * llama_file::path() const { return pimpl->fname.c_str(); }
 
 int llama_file::file_id() const {
 #ifdef _WIN32
@@ -1055,6 +1055,14 @@ llama_mlock::~llama_mlock() = default;
 
 void llama_mlock::init(void * ptr) { pimpl->init(ptr); }
 void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
+size_t llama_mlock::size() const { return pimpl->size; }
+
+// Release the pin without dropping the pages: `munlock` only clears the VM_LOCKED flag, so everything the
+// mlock pulled in stays in the page cache and stays hot -- it just becomes reclaimable again, which is what a
+// box that is over-committed (a full expert arena + the model mapping beside a multi-GiB lazy table) needs.
+void llama_mlock::release() {
+}
+size_t llama_mlock::granularity() { return impl::lock_granularity(); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mlock::SUPPORTED = true;

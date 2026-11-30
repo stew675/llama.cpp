@@ -1005,6 +1005,7 @@ struct llama_model {
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
+
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 
@@ -1038,10 +1039,19 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    size_t max_host_expert_slice_bytes() const;
+
+    // TODO #124: true when a tensor split MIRRORS this model's KV cache on every device instead of sharding
+    // it along the KV-head axis -- the same rule the split-state callback applies to `cache_k_*`/`cache_v_*`
+    // (dsv4-in-DFLASH / DEEPSEEK4 / DEEPSEEK41, and HRM_TEXT which mirrors every cache tensor).  A mirrored
+    // cache costs `n_devices x` per resident cell, so the windowed KV declines it rather than booking a
+    // pinned spill it cannot honour.
     // total number of parameters in the model
     uint64_t n_elements() const;
 
+
     void print_info() const;
+
 
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;

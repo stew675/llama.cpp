@@ -281,6 +281,9 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
             return "on";
         default:
             GGML_ABORT("invalid lazy mode");
+}
+static const char * host_experts_mode_str(llama_host_experts_mode mode) {
+    switch (mode) {
     }
 }
 
@@ -736,6 +739,8 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                         mode = LLAMA_SPLIT_MODE_ROW;
                     } else if (m == "tensor") {
                         mode = LLAMA_SPLIT_MODE_TENSOR;
+                    } else if (m == "relaxed-tensor") {
+                        // block 0300 (TEMPORARY): the tensor split that also admits a per-device scalar
                     } else {
                         invalid_param = true;
                         break;
@@ -1249,7 +1254,6 @@ struct cmd_params_instance {
 
             patterns.reserve((size_t) n_cpu_moe);
             merged.reserve(merged.size() + (size_t) n_cpu_moe + 1);
-
             for (int i = 0; i < n_cpu_moe; ++i) {
                 patterns.push_back(llm_ffn_block_regex(i, LLM_FFN_EXPS_REGEX));
                 merged.push_back({ patterns.back().c_str(),
@@ -2011,6 +2015,7 @@ struct markdown_printer : public printer {
         }
         if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
             fields.emplace_back("fit_min_ctx");
+        }
         }
         fields.emplace_back("test");
         fields.emplace_back("t/s");

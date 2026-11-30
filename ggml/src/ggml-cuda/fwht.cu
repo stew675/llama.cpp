@@ -60,6 +60,7 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
     for (int i = 0; i < el_w; ++i) {
         dst[i * warp_size + lane] = reg[i];
     }
+    }
 }
 
 // Wide blocks: one row per thread block instead of per warp, so each thread keeps N/NT

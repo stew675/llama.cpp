@@ -5,6 +5,102 @@
 
 #include <algorithm>
 #include <cinttypes>
+    static const bool enabled = [] {
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+static int qwen4exp_seqpar_rs_mask() {
+    static const int mask = [] {
+        const char * env = getenv("LLAMA_SEQPAR_RS");
+        return env != nullptr ? std::atoi(env) : 3;
+    }();
+    return mask;
+}
+
+// Once per context and message: the key is the context's cparams, not the process, because common's --fit builds a
+// trial context with the log silenced first, and a process-wide flag would be spent there.
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lock(mtx);
+static bool qwen4exp_seqpar_not_engaged(const llama_cparams & cparams, int reason, const std::function<std::string()> & why) {
+        LLAMA_LOG_INFO("%s: sequence parallelism not engaged: %s (logged once per reason)\n", __func__, why().c_str());
+    }
+    return false;
+}
+
+static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cparams & cparams, int64_t n_tokens) {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_SEQPAR");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    static const int64_t min_tokens_req = [] {
+        const char * env = getenv("LLAMA_SEQPAR_MIN");
+        return env != nullptr ? (int64_t) std::atoll(env) : (int64_t) 512;
+    }();
+    // The band's floor is the GRAPH's, not an arbitrary number: at or below the fused hyper-connection decode band
+    // (`nt <= HC_BF16_MAX_TOKENS`; the fused mixer and the combine ASSERT mirrored inputs in
+    // `ggml_backend_meta_get_split_state`, and `GGML_OP_HC_MIX`/`HC_COMBINE` have no token-split form), so a
+    // token-split ubatch that small builds a graph with an op the split cannot serve.  One floor for both mixer
+    // families (the Q8_0 band ends at 8) keeps the per-layer weight-type decision out of this predicate; the
+    // 9..16 band is simply not split.  Decode and verify graphs (1..n_draft+1 tokens) are below it by
+    // construction, so they can never split either.
+    static constexpr int64_t seqpar_floor = HC_BF16_MAX_TOKENS + 1;
+    static const int64_t min_tokens = min_tokens_req < seqpar_floor ? seqpar_floor : min_tokens_req;
+        LLAMA_LOG_WARN("%s: LLAMA_SEQPAR_MIN=%lld is below the supported floor of %lld tokens (a token-split "
+                       "ubatch inside the fused hyper-connection band selects ops the split cannot serve); "
+                       "using %lld\n", __func__, (long long) min_tokens_req, (long long) seqpar_floor,
+                       (long long) min_tokens);
+    }
+    // LLAMA_SEQPAR_ODD=0: even token counts only (the step-1 rule); default: odd counts split ceil/floor
+    static const bool odd_ok = [] { const char * e = getenv("LLAMA_SEQPAR_ODD"); return e == nullptr || atoi(e) != 0; }();
+    if (!on) {
+        return qwen4exp_seqpar_not_engaged(cparams, 0, [] { return std::string("LLAMA_SEQPAR=0"); });
+    }
+    if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not -sm tensor"); });
+    }
+    // checked before the per-layer walk below: decode and verify graphs stop here
+    if (n_tokens < std::max<int64_t>(min_tokens, 2) || (!odd_ok && n_tokens % 2 != 0)) {
+        return qwen4exp_seqpar_not_engaged(cparams, 4, [&] {
+            return "ubatch of " + std::to_string(n_tokens) + " tokens (below LLAMA_SEQPAR_MIN = " + std::to_string(min_tokens) +
+                   ", or odd with LLAMA_SEQPAR_ODD=0); decode and verify never split";
+        });
+    }
+    for (int il = 0; il < (int) model.hparams.n_layer(); ++il) {
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (dev == nullptr || !ggml_backend_dev_is_meta(dev) || ggml_backend_meta_dev_n_devs(dev) < 2) {
+            return qwen4exp_seqpar_not_engaged(cparams, 2, [&] {
+                const std::string where = dev == nullptr ? "no device" : !ggml_backend_dev_is_meta(dev) ? "1 device" :
+                                          std::to_string(ggml_backend_meta_dev_n_devs(dev)) + " devices";
+                return "layer " + std::to_string(il) + " is on " + where + ", the split needs at least 2";
+            });
+        }
+    }
+    // the drafter taps read the per-layer residual of every token
+    for (bool tap : cparams.embeddings_layer_inp) {
+        if (tap) {
+            return qwen4exp_seqpar_not_engaged(cparams, 3, [] { return std::string("a drafter reads the per-layer inputs (embeddings_layer_inp)"); });
+        }
+    }
+    return true;
+}
+
+    return false;
+
+// wip/kv-residency (TODO #118) B2: does the ATTENTION cache stream at this extent?
+//
+// A windowed KV (block 15, `--kv-window`) keeps only its newest W cells in VRAM and the older
+// tail in pinned host RAM.  When the used extent has passed W, every read of a spilled cell comes over the
+// PCIe link instead of VRAM, so the DENSE decode arm -- which reads the whole used extent every step -- pays
+// `bytes/55.7 GB/s` where the sparse arm reads ~top_k cells.  Measured on Flash-Next IQ3_XXS (`-ncmoe 48`,
+// q8_0, 1 GPU, `-n 400`): a streamed KV decodes **+34 % (51k) / +32.5 % (103k) / +49 % (180k)** faster with the
+// sparse arm, while a RESIDENT KV is the other way round (dense +18 / +23 / +46 %, because VRAM is ~10x the
+// link and the sparse arm adds the `O(depth)` indexer score + top-k).  So the arm depends on PLACEMENT, not
+// depth alone -- which is what the arch policy's `qsa_dense_decode_until` could not see
+// (../llama-cpp-rdna-boosts/wip/kv-residency/B1-STRATA-PLAN.md §3.2).
+//
+// Default ON.  `LLAMA_QSA_DENSE_DECODE_STREAM=0` keeps the pre-B2 behaviour (the dense decode arm on a
+// streaming cache) for A/B.  This is a DECODE ARM choice, i.e. a different attention regime, so its greedy
+// text differs from the dense arm by construction (a config difference, GREEDY-PURITY.md §45/§63); prefill is
+// untouched (always QSA), so the prefill-logit gate is unaffected.
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -338,6 +434,7 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const 
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(params);
     }
+    }
     return std::make_unique<graph>(params);
 }
 
@@ -369,6 +466,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
+
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
@@ -438,6 +536,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, inject);
     w = ggml_scale(ctx0, w, 2.0f);
+
 
     ggml_tensor * cur = nullptr;
     if (cparams.fused_dsv4_hc_post && il >= 0) {
@@ -533,6 +632,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        }
+
             // everything below is per token, so drop the rows that produce no output
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
@@ -669,8 +770,17 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
+    ggml_tensor * Qcur_full = build_lora_mm(layer.wq, cur);
 
     hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
+
+    ggml_tensor * Kcur = build_lora_mm(layer.wk, cur);
+    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    ggml_tensor * Vcur = build_lora_mm(layer.wv, cur);
+    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+                nullptr, nullptr,
+    cur = build_lora_mm(layer.wo, cur);
+
             layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
             nullptr, nullptr, il);
     cur = head_mix.cur;
@@ -739,6 +849,36 @@ public:
                               ubatch, new_pool_pos);
     }
 
+    bool can_reuse(const llm_graph_params & params) override {
+        mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+
+        const auto * idx = mctx->get_idx();
+        if (idx == nullptr) {
+            return false;
+        }
+
+        return env == nullptr || std::atoi(env) != 0;
+        return env == nullptr || std::atoi(env) != 0;
+    static const bool enabled = []() {
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    // The fused sparse kernel reads the K/V cache rows itself - F16/BF16 natively, and
+    // Q8_0/q4_0/q4_1/q5_0/q5_1/iq4_nl by dequantizing them while a tile is staged.  Whether the
+    // acting device accepts the op is asked of the back-end itself (qsa_op_supported, which
+    // reaches ggml_cuda_flash_attn_qsa_supported through ggml_backend_dev_supports_op) rather
+    // than mirrored here: a stale mirror is not a fallback but an abort, because an unsupported
+    // qsa op is not split across the tensor-parallel devices, so its output stays mirrored while
+    // the attention gate remains hidden-split and the meta splitter aborts on the attn_gated MUL
+    // (observed with qwen4exp + --cache-type-k q4_0/q4_1 + -sm tensor before the query replaced
+    // the hand-maintained list).  Under -sm tensor model.dev_layer(il) is the Meta device, whose
+    // supports_op requires EVERY tensor-parallel device to accept the op, so the query covers
+    // the meta split as well.  Any cache type it rejects takes the dense masked path instead
+    // (the same path as LLAMA_QSA_SPARSE_FA=0): that path reads the kq mask, so the
+    // derived-visibility/mask-elision arm is off with it (qwen4exp_want_derived_vis below).
+        if (env != nullptr && atoll(env) <= 0) {
+            return false;
+        }
+class llama_model_qwen4exp::llm_graph_input_qsa : public llm_graph_input_i {
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
 
@@ -839,6 +979,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
 
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
+        return env == nullptr || std::atoi(env) != 0;
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
     cb(k_raw, "indexer_k_raw", il);
 
@@ -960,6 +1101,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 }
 
 // Dense GQA self-attention over the cells that the QSA mask keeps.
+            return false;
+
+// qsa3 works on F16 packs.  Materialize the cache view as F16 from its *natural* (contiguous)
+// layout before any permute: a quantized tensor cannot be permuted, and the backend dup only
+// dequantizes to F32, so those route through an F32 intermediate.  The permute/cont that follows
+// is then a plain F16 copy.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             q_cur,
@@ -998,6 +1145,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
+
+
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
@@ -1022,7 +1171,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         const llama_memory_hybrid_idx_context * mctx_hyb,
-        llm_graph_input_kpool *   inp_kpool,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
         int                       il) {
@@ -1240,6 +1388,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1380,6 +1529,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
+        }
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
@@ -1397,6 +1547,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     if (cparams.rs_replay) {
         return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
     }
+
 
     const int64_t n_seqs    = ubatch.n_seqs;
     const int64_t row_total = conv_states_all->ne[0];

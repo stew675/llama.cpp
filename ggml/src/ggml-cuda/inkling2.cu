@@ -1,5 +1,6 @@
 #include "inkling2.cuh"
 
+
 // the fused kernels keep the operation order of the unfused graph where it is cheap to do so,
 // __fmul_rn/__fadd_rn stop the compiler from contracting a separate MUL and ADD into one FMA
 

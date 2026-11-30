@@ -4,6 +4,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+namespace {
 
 #if !defined(GGML_USE_MUSA)
 
@@ -323,6 +324,8 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+        const ggml_tensor * Q = dst->src[0];
+        const ggml_tensor * K = dst->src[1];
 
     switch (ncols2) {
         case 8:
@@ -501,6 +504,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     // Fallback: convert K and V to F16.
     ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
 }
+
 
 #define FATTN_VEC_CASE(D, type_K_case, type_V_case)                                                                                \
     if constexpr (GGML_CUDA_FA_##type_K_case##_##type_V_case) {                                                                    \
@@ -740,6 +744,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // the tile and vec kernels implement the indexed bias, the mma kernel does not
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        if (dst->src[5] != nullptr) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
         float logit_softcap;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
@@ -767,6 +774,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
+        // The rows form is a compacted per-mask-column cell list, which only the MMA kernel's tile
+        // loader follows (flash_attn_ext_f16_load_tile_rows).  On AMD that kernel exists for MFMA
+        // (CDNA) and WMMA (RDNA3/3.5/4), but every one of its AMD instances is compiled out unless
+        // the GQA-optimised layout is chosen (ncols2 >= 2, ncols >= 16 -- see the
+        // AMD_WMMA_AVAILABLE/AMD_MFMA_AVAILABLE guards in flash_attn_ext_f16 and the ncols dispatch in
+        // fattn.cu), and that layout is exactly what gqa_opt_applies selects.  Require it rather than
+        // launch an instance that would silently do nothing.
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
@@ -938,4 +952,5 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+}
 }

@@ -1287,7 +1287,6 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     pimpl->model.reset(model);
-
     if (model_only) {
         return;
     }
@@ -1398,6 +1397,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+
     set_process_priority(params.cpuparams.priority);
 
     pimpl->threadpools.init(lctx, params);
@@ -1405,6 +1405,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
 llama_model * common_init_result::model() {
     return pimpl->model.get();
+}
+
+llama_model * common_init_result::take_draft_model() {
 }
 
 llama_context * common_init_result::context() {
@@ -1692,6 +1695,7 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
+
 
     if (!params.devices.empty()) {
         mparams.devices = params.devices.data();

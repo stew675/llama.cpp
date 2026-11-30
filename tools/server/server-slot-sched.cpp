@@ -6,6 +6,7 @@
 
 #include <algorithm>
 
+
 //
 // server_prompt
 //
@@ -81,6 +82,11 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
+common_state_data server_prompt_cache::take(size_t n) {
+    // the smallest spare that holds n bytes; resizing it down keeps the memory, resizing it up zero-fills only the tail
+}
+void server_prompt_cache::recycle(common_state_data && buf) {
+}
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -210,6 +216,11 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     }
 
     return it_best;
+}
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::find(const server_prompt & prompt, const server_tokens & tokens_new,
+        const std::vector<common_adapter_lora_info> & lora_new) {
+    int lcp = 0;
+
 }
 
 bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
@@ -362,6 +373,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             if (ret->is_processing) {
                 return { ret->id, false };
             }
+
 
             SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
         }

@@ -40,6 +40,8 @@
 
 #include "ggml-common.h"
 
+static inline bool ggml_cuda_work_alloc_debug() {
+static inline bool ggml_cuda_cache_geom_debug() {
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
 #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
 
@@ -206,6 +208,7 @@ static int ggml_cuda_highest_compiled_arch(const int arch) {
 #define MATRIX_ROW_PADDING 512 // last row of quant. matrices is a multiple of this to avoid out-of-bounds memory accesses
 
 #define GGML_CUDA_MAX_STREAMS 8
+
 
 [[noreturn]]
 void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
@@ -562,6 +565,11 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
         }
         return x;
     }
+    GGML_UNUSED(only_lane0_is_used); // this arm already leaves every lane with the correct result
+#else
+    // __shfl_xor -- every non-HIP backend, and -DGGML_HIP_NO_DPP_XOR
+    GGML_UNUSED(only_lane0_is_used); // every lane receives the correct result
+#pragma unroll
 }
 
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
@@ -904,6 +912,9 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v,
     acc += tmpv.y * tmpu.y;
 #endif // FAST_FP16_AVAILABLE
 #endif // V_DOT2_F32_F16_AVAILABLE
+}
+
+    r = ((a >> 16) & 0xFFFF) | (b & 0xFFFF0000);
 }
 
 static __device__ __forceinline__ void ggml_cuda_mad(half2 & acc, const half2 v, const half2 u) {
@@ -1357,7 +1368,6 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS> {
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
     static constexpr int qk = QK_K;
-    static constexpr int qr = QR3_S;
     static constexpr int qi = QI3_S;
     static constexpr int bs = sizeof(block_iq3_s);
 };
@@ -1398,11 +1408,13 @@ int ggml_cuda_get_device();
 
 bool ggml_cuda_pool_debug_enabled();
 
+
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    // is RELEASED at the prefill -> decode transition (its bytes go back to the arena), so anything that
 };
 
 template<typename T>
@@ -1466,10 +1478,16 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+void * ggml_cuda_slab_arena_alloc_transient(int device, size_t size);
+// wip/flash-next-prefill: reset the transport region's bump cursor; call ONLY when no stage slot is live.  A slot
+// block sits inside the work band, which `arena_free` cannot reclaim, so this is what makes the region reusable
+// across the many prefills one server process issues.
+bool ggml_cuda_fusion_disabled();
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
@@ -1502,7 +1520,10 @@ struct ggml_backend_cuda_context {
 
     explicit ggml_backend_cuda_context(int device);
 
+        size_t size   = 0;
+    };
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+
 
     ~ggml_backend_cuda_context();
 
@@ -1567,12 +1588,20 @@ struct ggml_backend_cuda_context {
     }
 };
 
+// row).  Every validated model here is unscaled, so this costs the delivery nothing; threading the scale into
+    return t != nullptr && (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(t, 0) != nullptr;
+}
+
+                                   const ggml_tensor * ffn_gate_bias = nullptr);
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;
     const ggml_tensor * gate_bias = nullptr;
     const ggml_tensor * x_scale = nullptr;
     const ggml_tensor * gate_scale = nullptr;
+    // when set (with glu_op == GGML_GLU_OP_NONE), the gate result is written
+    // to this separate destination instead of being combined into the main output
     ggml_glu_op glu_op;
     float glu_limit = 0.0f;
     ggml_prec prec_src1 = GGML_PREC_UNDEFINED; // src1 precision requested by the fused MUL_MATs (MMQ)

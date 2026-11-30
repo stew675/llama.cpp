@@ -1,5 +1,9 @@
 #include "moe-weighted-reduction.cuh"
 
+typedef float moe_nt_f4 __attribute__((ext_vector_type(4)));
+
+// The reduction's arithmetic, one knob (see moe-weighted-reduction.cuh).  Reading it also names the arm under
+// GGML_CUDA_MWR_DEBUG, so a census can never grade an arm the run did not take.
 static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
                                                   const float * __restrict__ expert_scale,
                                                   const float * __restrict__ weights,
@@ -56,6 +60,7 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     const int64_t n_expert_used = experts->ne[1];
     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
     cudaStream_t  stream        = ctx.stream();
+
 
     launch_moe_weighted_reduction((const float *) experts->data,
                                   expert_scale ? (const float *) expert_scale->data : nullptr,

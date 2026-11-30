@@ -277,6 +277,8 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
     return model_other->output;
 }
 
+}
+
 // DFlash decoder, dual-mode by batch type:
 //   * embd batch  -> fused target features: project + inject K/V into the cache.
 //   * token batch -> noise-block diffusion: attend over [committed, MASK...] to generate draft tokens

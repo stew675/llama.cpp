@@ -50,6 +50,7 @@ def test_clear_and_restore():
     # verify feature is enabled
     assert "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__" in log.drain()
 
+
     res = server.make_request("POST", "/completion", data={
         "prompt": LONG_PROMPT,
         "id_slot": 0,
