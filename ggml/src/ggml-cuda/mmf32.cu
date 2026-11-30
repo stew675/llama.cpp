@@ -14,6 +14,7 @@ namespace {
 // sequentially and the chunks are summed in increasing z, so the result is a fixed reduction tree --
 // deterministic across runs by construction, and no atomics.
 template<int BM, int BN, int BK, int TMR, int TNC>
+static __global__ __launch_bounds__((BM/TMR)*(BN/TNC)) void mul_mat_f32_skinny_kernel(
         const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ tmp,
         const int m, const int n, const int k, const int ldc, const int kchunk) {
     constexpr int GX = BM/TMR;     // thread row-groups
@@ -101,6 +102,7 @@ template<int BM, int BN, int BK, int TMR, int TNC>
 }
 
 // Sum the k chunks in increasing z: a fixed order, so the whole GEMM is a fixed reduction tree.
+static __global__ void mmf32_reduce_kernel(const float * __restrict__ tmp, float * __restrict__ dst,
                                            const int total, const int per_chunk, const int ks) {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= total) {
@@ -114,6 +116,7 @@ template<int BM, int BN, int BK, int TMR, int TNC>
 
 
 template<int BM, int BN, int BK, int TMR, int TNC>
+static void mmf32_launch(const float * x, const float * y, float * dst, float * tmp,
                          int m, int n, int k, int ldc, int ks, cudaStream_t stream) {
     const dim3 block(BM/TMR, BN/TNC, 1);
     const dim3 grid((m + BM - 1)/BM, (n + BN - 1)/BN, ks);
@@ -155,6 +158,7 @@ bool ggml_cuda_mmf32_supported(int cc, int64_t m, int64_t n, int64_t k, int64_t 
            k >= 256 && k <= 8192 && ldc == m;
 }
 
+void ggml_cuda_mul_mat_f32_skinny(ggml_backend_cuda_context & ctx, int64_t m_, int64_t n_, int64_t k_,
                                   int64_t ldc_, const float * x, const float * y, float * dst) {
     const int m = (int) m_, n = (int) n_, k = (int) k_, ldc = (int) ldc_;
     // Tiles and the k split are the campaign's measured picks (wip/hipblaslt-bypass, archived after r104):

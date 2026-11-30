@@ -448,6 +448,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // cache prompts only for the tasks that reuse them
     if (prompt_cache == nullptr || task.is_stateless()) {
+        // `why` must stay `none`: a slot WAS chosen, and the caller reads the refusal reason off the plan
+        return { ret->id, false, server_slot_refusal::none };
     }
 
     // the checks above only tell if the outgoing state is worth saving

@@ -34,6 +34,7 @@
 //   XL = 2: WMMA 0 on k = g*16 + i, WMMA 1 on g*16 + 8 + i (Q4_K, Q5_K: 16 contiguous bytes per lane).
 // - activation scale d (block_q8_1.ds): each lane reads one, then a DPP row_share broadcast to the 8 columns
 //   the lane accumulates. The min term (Q4_K, Q5_K) uses d.SUM(xq), the sum of the QUANTIZED activations,
+//   through one more WMMA against a ones matrix: as vec_dot_q4_K_q8_1 does, and consistent with the main term
 //   (ds.y = the float SUM(x) moves the outputs by ~1 % and drops the DFlash2 acceptance).
 // - Q8_0 (r290, ours): no dequantization, no min term, no table -- the stored int8 IS the B operand. It has
 //   the smallest win (+3.7..+4.2 % at 8 columns) because its K-split kernel is already 74 % of the perfect
@@ -63,6 +64,7 @@ struct Act { v2i a0, a1; float dx[8]; };
 static constexpr v2i ONES = {0x01010101, 0x01010101};
 
 template <int XL>
+static __device__ __forceinline__ void load_act(Act & A, const block_q8_1 * __restrict__ y, const int stride_col_y,
                                                 const int kb, const int lane, const int N) {
     const int c = lane & 15, g = lane >> 4;
     A.a0 = v2i{0, 0}; A.a1 = v2i{0, 0};
@@ -115,6 +117,7 @@ struct Q4K {
 #pragma unroll
         for (int p = 0; p < 4; ++p) R.q[p] = *(const uint4 *) (b + 16 + p*32 + g*16);
     }
+    static __device__ __forceinline__ void compute(const Regs & R, const int s, const int lane, const block_q8_1 * y,
                                                    const int stride_col_y, const int N, float acc[8]) {
         const float d = h_lo(R.hdr.x), dmin = h_lo(R.hdr.x >> 16);
 #pragma unroll
@@ -146,6 +149,7 @@ struct Q5K {
 #pragma unroll
         for (int p = 0; p < 4; ++p) R.q[p] = *(const uint4 *) (b + 48 + p*32 + g*16);
     }
+    static __device__ __forceinline__ void compute(const Regs & R, const int s, const int lane, const block_q8_1 * y,
                                                    const int stride_col_y, const int N, float acc[8]) {
         const float d = h_lo(R.hdr.x), dmin = h_lo(R.hdr.x >> 16);
 #pragma unroll
@@ -190,6 +194,7 @@ struct Q6K {
         const uint32_t v = ((lo >> sl) & 0x0F0F0F0Fu) | ((qt <= 1 ? (h << (4 - 2*qt)) : (h >> (2*qt - 4))) & 0x30303030u);
         return sext6(v ^ 0x20202020u);
     }
+    static __device__ __forceinline__ void compute(const Regs & R, const int s, const int lane, const block_q8_1 * y,
                                                    const int stride_col_y, const int N, float acc[8]) {
         const float d = h_lo(R.dd);
         const uint32_t sw[4] = {R.sc.x, R.sc.y, R.sc.z, R.sc.w};
@@ -220,6 +225,7 @@ struct IQ4XS {
         for (int j = 0; j < 8; ++j) R.q[j] = *(const uint2 *) (b + 8 + j*16 + g*8);
     }
     // 8 nibbles -> 8 signed kvalues_iq4nl bytes (low -> lo, high -> hi), as get_int_from_table_16.
+    static __device__ __forceinline__ void lut(const uint32_t q, uint32_t & lo, uint32_t & hi) {
 #ifdef WMMV_DEVICE
         constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
         const uint32_t qe = q & 0x07070707u, qo = (q >> 4) & 0x07070707u;
@@ -231,6 +237,7 @@ struct IQ4XS {
         lo = q; hi = q;
 #endif
     }
+    static __device__ __forceinline__ void compute(const Regs & R, const int s, const int lane, const block_q8_1 * y,
                                                    const int stride_col_y, const int N, float acc[8]) {
         const float d = h_lo(R.hdr.x);
 #pragma unroll
@@ -263,6 +270,7 @@ struct Q80 {
             R.dd[j] = *(const uint16_t *) (b + j*34);
         }
     }
+    static __device__ __forceinline__ void compute(const Regs & R, const int s, const int lane, const block_q8_1 * y,
                                                    const int stride_col_y, const int N, float acc[8]) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -281,6 +289,7 @@ struct Q80 {
 
 template <class F, int WAVES>
 __launch_bounds__(32*WAVES, 1)
+static __global__ void mmvq_wmma(const uint8_t * __restrict__ vx, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
                                  const int nsb, const int64_t row_bytes, const int stride_col_y, const int64_t stride_col_dst, const int N) {
 #ifdef WMMV_DEVICE
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, tile = blockIdx.x;
@@ -313,6 +322,7 @@ __launch_bounds__(32*WAVES, 1)
 }
 
 template <class F>
+static bool launch(const void * vx, const void * vy, float * dst, const int64_t ncols_x, const int64_t nrows_x,
                    const int64_t stride_row_x, const int N, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
     const int nsb = (int) (ncols_x / 256);
     const dim3 grid((unsigned) (nrows_x / 16));
@@ -388,6 +398,7 @@ void ggml_cuda_mmvq_wmma_set_min_cols(const int n) {
     }
 }
 
+bool ggml_cuda_mmvq_wmma(ggml_type type, const void * vx, const void * vy, float * dst,
                          int64_t ncols_x, int64_t nrows_x, int64_t stride_row_x, int ncols_dst,
                          int64_t stride_col_y, int64_t stride_col_dst, cudaStream_t stream) {
     const int min_cols = wmmv_min_cols(type);

@@ -793,6 +793,7 @@ struct ggml_backend_meta_simple_tensor_container {
         return ctxs[j][0].get();
     }
     // one, so one large generation does not pin its peak for the rest of the run
+    void reset() {
             for (ggml_context_ptr & ctx : ctxs[j]) {
                 if (ctx != nullptr) {
                     ggml_reset(ctx.get());
@@ -1682,6 +1683,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_split_state single_dev_ss = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+                continue;
+            }
+            const bool sentinel = src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE && !names_device(src_ss[i]);
                 continue;
             }
             if (src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
@@ -2901,6 +2905,7 @@ static bool ggml_backend_meta_buffer_get_tensor_split_plan(ggml_backend_buffer_t
 // backend's simple backends (`get_tensor_async`), so a caller can batch many reads behind one sync.
 // Fold (r96, PR #189): this shared implementation is what lets `get_tensor_async` read an arbitrary row range
 // (a context checkpoint's per-sequence recurrent-state cells) instead of asserting `offset == 0` and one segment.
+static void ggml_backend_meta_get_tensor_impl(ggml_backend_t backend, ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
         GGML_ASSERT(simple_tensor != nullptr);
 }
 
@@ -3160,6 +3165,9 @@ struct ggml_backend_meta_context {
     // once the child graphs are launched.
     struct stage_chunk {
         ggml_backend_t backend = nullptr; // the simple backend that owns the slot
+        void *         slot    = nullptr; // that backend's ring slot for this upload
+        void *         orig    = nullptr; // the simple tensor's data, restored after the launch
+    };
     struct stage_entry {
         ggml_tensor * tensor = nullptr;   // the split input (a tensor of this backend)
         int            slot   = 0;
@@ -3532,6 +3540,7 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
 // split tensor's `data`, so neither the scheduler's single slot nor its data-pointer redirect can
 // reach the op.  This backend therefore owns the whole lifecycle: each device's chunk goes into that
 // device's own ring on the device's auxiliary copy stream, `graph_compute` waits for the copies on
+// each device's main stream and points the simple tensors at the slots, and the slots are freed once
 // the child graphs have been launched (see `ggml_backend_meta_stage_guard`).
 static ggml_backend_event_t ggml_backend_meta_stage_ev(ggml_backend_meta_context * backend_ctx,
     if (evs[device][slot] == nullptr) {
@@ -3605,6 +3614,7 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * 
             simple_backend->iface.stage_wait == nullptr ||
         if (chunk_size_j == 0) {
             continue;
+        void * slot_ptr = simple_backend->iface.stage_buffer(simple_backend, slot, copy_bytes);
         if (slot_ptr == nullptr) {
             return false;
         }
@@ -3626,6 +3636,9 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * 
             ggml_backend_meta_stage_ev(backend_ctx, backend_ctx->stage_free_ev, chunk.device, slot) == nullptr) {
             return false;
         }
+    }
+
+    // Issue the copies on each device's auxiliary copy stream: they are independent of the main
     // streams, so they run concurrently with the previous split's compute.
     //
     // WIP r42 (stage-1 item 2): is the source weight pinned (a GPU host buffer) rather than the
@@ -3679,6 +3692,7 @@ static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
 // allocator) never runs for graphs owned by this backend. Walk the graph for
 // the same structural patterns here so the gallocr keeps the sources alive
 // until the fused kernel's destination is written.
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend,
                                              struct ggml_cgraph * cgraph,
                                              struct ggml_backend_graph_optimize_params * params) {
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
@@ -3823,6 +3837,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
 
         // op-offload H2D staging (issue #50 WIP): the inputs `stage_input` took over are in flight on
+        // each device's auxiliary copy stream.  Make that device's main stream wait for its copy and
         // point its simple tensor at the slot so the child graphs consume the staged bytes; both
         // happen before any child graph is launched, and the guard below undoes them once they all
         // are.  The lookup is redone here rather than cached because a rebuild replaces the simple
@@ -4202,6 +4217,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         // consumer reading through its BF16 activation cache are always on the same device.
         {
             struct ggml_backend_graph_optimize_params mark_params = {
+                /* .add_alloc_dep     = */ [](void *, ggml_tensor *, ggml_tensor *) {},
+                // No scratch reservation in the MARKING pass: allocation has already happened, so a marks-only
                 // asks anyway fails its own NULL check instead of silently reserving memory.  (The
                 /* .add_scratch       = */ nullptr,
                 /* .user_data         = */ nullptr,
@@ -4894,6 +4911,7 @@ static bool ggml_backend_meta_moe_cache_pool_backed(ggml_backend_t backend, cons
 // wip/flash-next-prefill: the transport selector's input, summed over the children.  A tensor split
 // keeps each device's shard in that device's own arena, so the per-device sums are the aggregate coverage --
 // and the exposure the selector computes from them is the bytes the whole split would pull over N links.
+static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_t * covered, int64_t * host,
                                                   int64_t * gather_read) {
     GGML_ASSERT(ggml_backend_is_meta(backend));
     if (covered != nullptr) { *covered = 0; }

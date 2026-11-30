@@ -1599,6 +1599,7 @@ struct ggml_backend_sched {
     // 0..pipe_n_buf-1, with one done/free event pair each; the count comes from `sched_pipe_choose_bufs` and is
     // fixed for the process.
     bool    pipe_on;
+    void *  pipe_base[GGML_SCHED_PIPE_MAX_BUFS];   // the buffers (backend stage slots 0..n-1)
     int     pipe_backend[GGML_SCHED_PIPE_MAX_BUFS];// which backend owns each buffer (device-local!)
     int     pipe_n_ent[GGML_SCHED_PIPE_MAX_BUFS];  // entries laid out in each buffer
     int     pipe_cur;                              // buffer being consumed by the current split
@@ -3058,6 +3059,7 @@ static bool sched_pipe_issue(ggml_backend_sched_t sched, struct ggml_backend_sch
     const int prev_owner = (sched->pipe_held && sched->pipe_base[buf] != nullptr) ? sched->pipe_backend[buf]
                                                                                  : split->backend_id;
     backend->iface.stage_wait(backend, sched_stage_ev(sched, prev_owner, buf, false));
+    void * base = backend->iface.stage_buffer(backend, buf, sched->pipe_size);
     if (base == NULL) {
         if (getenv("GGML_SCHED_STAGE_SELECT_DEBUG") != nullptr) {
             static int warned = 0;

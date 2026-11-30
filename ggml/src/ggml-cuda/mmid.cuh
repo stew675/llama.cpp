@@ -12,6 +12,7 @@ static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile
 // Re-emit a tile_spec's seams at a different tile width from the per-expert bounds the compaction wrote.
 // The ids mapping is tile-width independent, so a caller that needs two layouts (the sparse-MoE gate+up pair,
 // whose two weights may land in different J bands) compacts ONCE and retiles the second arm (TODO #301).
+void ggml_cuda_launch_mm_id_retile(
         ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int tile_width, cudaStream_t stream);
 

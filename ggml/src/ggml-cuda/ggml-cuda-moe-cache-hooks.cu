@@ -74,6 +74,7 @@ void * ggml_backend_cuda_stage_buffer(ggml_backend_t backend, int slot, size_t s
     static cudaEvent_t order_ev[GGML_CUDA_MAX_DEVICES] = {};
     const int dev = cuda_ctx->device;
     if (order_ev[dev] == nullptr && cudaEventCreateWithFlags(&order_ev[dev], cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
         order_ev[dev] = nullptr;
         return false;
     }
@@ -133,6 +134,7 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
     if (src_pinned && ops->source_pageable != nullptr && ops->source_pageable(src)) {
         src_pinned = false;
     }
+    void * dst = cuda_ctx->h2d_stage_buffer(slot, total);
     if (dst == nullptr) {
         return false;
     }
@@ -155,6 +157,7 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
     // ROCm stages through a shared internal bounce (it tears).
     const bool host_gather = n_copies <= 4096 || (ops->source_pageable != nullptr && ops->source_pageable(src));
     if (host_gather) {
+        void * pin = cuda_ctx->h2d_pin_buffer(slot, total);
         if (pin == nullptr) {
             return false;
         }
@@ -167,6 +170,7 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
     } else {
         // stage the whole contiguous range, then pick this device's `width`-byte block out of every
         // `stride_src` (the F2D compaction runs on the copy stream, so it hides with the H2D)
+        void * scratch = cuda_ctx->h2d_scratch(whole);
         if (scratch == nullptr) {
             return false;
         }
@@ -209,6 +213,8 @@ static float cuda_h2d_gbps(int dev) {
     done[dev] = true;
     bw[dev] = 0.0f;
 
+    void * h = malloc(sz);
+    void * d = nullptr;
     // it from the slab's arena (allocated before the cache sizes itself, then freed) removes a 512 MiB
     // spike from the outside reserve -- the single largest reason a low GGML_CUDA_SLAB_HEADROOM_MIB is
     // is released immediately, so it cannot be evicted mid-flight.
@@ -218,6 +224,7 @@ static float cuda_h2d_gbps(int dev) {
         d_slab = d != nullptr;
     }
     if (h == nullptr || (d == nullptr && cudaMalloc(&d, sz) != cudaSuccess)) {
+        (void) cudaGetLastError(); // clear the sticky error
         if (d != nullptr) {
             if (d_slab) {
                 ggml_cuda_slab_arena_free(dev, d, sz);
@@ -289,13 +296,19 @@ float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
     g_h2d_fill_piece[device] = piece;
     g_h2d_fill_bw[device]   = 0.0f;
 
+    void * h = nullptr;
+    void * d = nullptr;
     // Pinned on the host side: the host-expert tier's source is the pinned pool, so this is the copy the fill
     // really issues.  A failure falls back to pageable (which measures the same above 1 MiB on both boxes).
     const bool pinned = hipHostMalloc(&h, piece, hipHostMallocDefault) == hipSuccess;
     if (!pinned) {
+        (void) hipGetLastError();
         h = malloc(piece);
     }
     if (h == nullptr || cudaMalloc(&d, piece) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (d != nullptr) { (void) cudaFree(d); }
+        if (h != nullptr) { if (pinned) { (void) hipHostFree(h); } else { free(h); } }
         GGML_LOG_INFO("%s: device %d: fill-rate probe REFUSED (allocation), the transport keeps the pre-existing "
                       "rule\n", __func__, device);
         return 0.0f;
@@ -325,6 +338,8 @@ float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
                   "ceiling\n", __func__, device, best, (double) piece / 1048576.0,
                   pinned ? "pinned" : "pageable", (long long) us[0], (long long) us[1], (long long) us[2],
                   (long long) us[3], (long long) us[4]);
+    (void) cudaFree(d);
+    if (pinned) { (void) hipHostFree(h); } else { free(h); }
     return g_h2d_fill_bw[device];
 }
 
@@ -343,6 +358,7 @@ bool ggml_backend_cuda_moe_cache_take_over(ggml_backend_t backend, const ggml_te
 // TODO #133: the side-effect-free pre-staging query (see the iface comment).  Answers for the host master
 // backend's COMPUTE stream: that is the stream that read `input_cpy` for the previous ubatch, so the write needs
 bool ggml_backend_cuda_moe_cache_prefill_stream(ggml_backend_t backend, const ggml_tensor * weight,
+        const ggml_tensor * weight_cpy, const void * used, int64_t n_expert, int64_t n_tok) {
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(ctx->device);
     return moe_cache_prefill_stream(weight, weight_cpy, used, n_expert, n_tok, ctx->stream(), ctx->device);

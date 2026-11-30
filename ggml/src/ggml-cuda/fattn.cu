@@ -353,6 +353,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
 
     // mask, so ncols2 is the largest power of two that DIVIDES the group; everywhere else it is the
     // tests computed.  Both are capped by head size (upstream 786da8594).
+    const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
             ncols2 *= 2;
         }
@@ -935,6 +936,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // the tile and vec kernels implement the indexed bias, the mma kernel does not
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
         // arm: the op takes the CPU backend (ggml_cuda_flash_attn_ext_supported -> false), exactly as a
+        // delivery model reaches.
         if (dst->src[5] != nullptr) {
             return BEST_FATTN_KERNEL_NONE;
         }
@@ -1147,19 +1149,24 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE: {
             // TODO 71: the same ggml_cuda_fattn_tile_type the dispatch (ggml_cuda_flash_attn_ext_tile,
+            // fattn-tile.cu) chooses its typed instance by, so the scratch exists exactly when
             // the launcher stages into it.  The bf16 arm reaches beyond RDNA2:
             // bf16_mma_hardware_available is also false on RDNA1 and on pre-Ampere NVIDIA / older
             // MUSA, where the tile is the F16 instantiation and the launcher converts -- the scratch
             // must be reserved there too (otherwise the conversion writes past the node's allocation
             // into the neighbouring buffer).
+            // which stages BOTH operands through the classic conversion -- so the scratch is
             // reserved for both then.  ggml_cuda_fattn_type_pair_compiled is the same set the
+            const bool      tile_ok   = ggml_cuda_fattn_type_pair_compiled(tile_type);
             need_f16_K = !tile_ok || K->type != tile_type;
             need_f16_V = !tile_ok || V->type != tile_type;
         } break;
         case BEST_FATTN_KERNEL_MMA_F16: {
             // V4 / block 15: a q8_0 (dequantized) or bf16 (converted) K/V cache is read natively by
+            // into THIS scratch, so the scratch must exist for both operands then.  Getting that wrong
             // is a write past the node's allocation: the sentinel clobber the 7581-case
             const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+            const bool native_pair = K->type == V->type && ggml_cuda_fattn_type_pair_compiled(K->type);
             need_f16_K = !(native_pair && ggml_cuda_fattn_kv_native_type(K) != FATTN_KV_NATIVE_NONE);
             need_f16_V = !(native_pair && (V_is_K_view ? ggml_cuda_fattn_kv_native_type(K)
                                                        : ggml_cuda_fattn_kv_native_type(V)) != FATTN_KV_NATIVE_NONE);
@@ -1280,7 +1287,9 @@ uint32_t * ggml_cuda_fattn_kq_blocks_reuse(ggml_backend_cuda_context & ctx, cons
             s.fb_capture++;
             return nullptr;
         }
+        if (ggml_cuda_device_malloc((void **) &s.buf, FATTN_KQ_BLOCKS_REUSE_WORDS*sizeof(uint32_t), ctx.device) != cudaSuccess) {
             // a cache must never abort a run that would otherwise work: decline and build into the pool
+            (void) cudaGetLastError();
             s.buf = nullptr;
             if (s.fb_nomem++ == 0) {
                 GGML_LOG_WARN("%s: device %d: no 64 KiB for the shared FA KV-group bitmap; building it per layer\n",

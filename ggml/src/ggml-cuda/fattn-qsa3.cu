@@ -46,6 +46,7 @@ static __device__ __forceinline__ qsa3_frag_t qsa3_frag_row(const uint16_t * row
     const uint16_t * p = row + 4 * hi;
     return __builtin_bit_cast(qsa3_frag_t, (uint2[2]){*reinterpret_cast<const uint2 *>(p), *reinterpret_cast<const uint2 *>(p + 8)});
 #else
+    (void) hi;
     return __builtin_bit_cast(qsa3_frag_t, (uint4[2]){*reinterpret_cast<const uint4 *>(row), *reinterpret_cast<const uint4 *>(row + 8)});
 #endif
 }
@@ -74,6 +75,7 @@ static __device__ __forceinline__ v8f qsa3_wmma_f16(const qsa3_frag_t a, const q
 // union builder, kernel A: per query row, check that the (validity-transformed) row is non-decreasing; if not,
 // rank-sort it into srow[q] and set sflag[q]. Sentinel 0x7FFFFFFF for invalid (-1 / >= nk) entries.
 #define QSA3_SENT 0x7FFFFFFF
+__global__ __launch_bounds__(256) void qsa3_rows_kernel(
         int * __restrict__ srow, int * __restrict__ sflag) {
     extern __shared__ int ent[];   // [ns] normalized keys (the sortedness check and the fallback sort)
     // 256 per-lane scan offsets, carved out of the same dynamic smem right after ent.
@@ -153,6 +155,7 @@ static __device__ __forceinline__ bool qsa3_cell_visible(const int * cell_vis, c
     const int cv = cell_vis[c];
     return cv >= 0 && cv <= qv;
 }
+__global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
         const int * __restrict__ srow, const int * __restrict__ sflag,
         const int * __restrict__ cell_vis, const int * __restrict__ q_vis,
         uint16_t * __restrict__ ublk, uint16_t * __restrict__ umask, int * __restrict__ ucount, const int cap) {
@@ -282,6 +285,7 @@ static __device__ __forceinline__ bool qsa3_cell_visible(const int * cell_vis, c
 //   pk[a + 16*k + 64*b + 1024*m] = nat[(a + 16*b) + 256*h + 256*H*n],  m = n/4 + (N/4)*h, k = n&3
 //   pv[k + 4*d + 1024*m]         = nat[ d            + 256*h + 256*H*n]
 // (D = 16*16 fixes the two 16-wide dims `a` and `b`; both kernels write 32 B / 8 B per thread.)
+__global__ __launch_bounds__(256) void qsa3_pack_keys_kernel(
         const uint16_t * __restrict__ nat, uint16_t * __restrict__ pk, const int H, const int N) {
     const int q = N >> 2;                     // 4-key groups per head
     const int total = H * q * 64;             // H * (N/4) * 16 (b) * 4 (k)
@@ -296,6 +300,7 @@ static __device__ __forceinline__ bool qsa3_cell_visible(const int * cell_vis, c
     *reinterpret_cast<uint4 *>(d + 8) = *reinterpret_cast<const uint4 *>(s + 8);
 }
 
+__global__ __launch_bounds__(256) void qsa3_pack_values_kernel(
         const uint16_t * __restrict__ nat, uint16_t * __restrict__ pv, const int H, const int N) {
     const int q = N >> 2;
     const int total = 256 * q * H;
@@ -315,6 +320,7 @@ struct qsa3_layout {
     float scale;
 };
 
+__global__ __launch_bounds__(256) void qsa3_attn_kernel(
         const float * __restrict__ q, const uint16_t * __restrict__ pk, const uint16_t * __restrict__ pv,
         const uint16_t * __restrict__ mask,
         const uint16_t * __restrict__ ublk, const uint16_t * __restrict__ umask,
@@ -571,6 +577,7 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
     // never measured end-to-end (the campaign's gfx1100 record left it "trust-RDNA3_5"), and on a
     // A/B.  The same policy is what makes it safe to skip building the natural F16 K/V packs on
     // RDNA3_0 (they are two full F16 copies of the cache when this returns false): the model probes
+    // this predicate through qsa3_op_supported() in src/models/qwen4exp.cpp.
     static const int qsa3_env = []() {
         const char * e = getenv("GGML_CUDA_QSA3");
         return e ? atoi(e) : -1;
@@ -637,6 +644,7 @@ struct qsa3_scratch {
     bool   slab   = false;
 
         if (n > 0 && ggml_cuda_slab_active(device)) {
+            void * p = ggml_cuda_slab_wide_aux_alloc(device, n * sizeof(T), &gen);
             if (p != nullptr) {
                 ptr  = (T *) p;
                 slab = true;

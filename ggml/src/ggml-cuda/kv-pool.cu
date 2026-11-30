@@ -38,6 +38,7 @@
 //   The epoch is a device counter incremented once per launch (in FILL), so nothing on the host is
 //   involved and a captured graph replays correctly.
 
+static __global__ void kv_pool_mark_kernel(
         const int     * __restrict__ ids,
         const int       n_ids,
         const int64_t * __restrict__ wids,
@@ -90,6 +91,7 @@
 
 // Phase 2: one claim per missing BLOCK.  The table CAS is the dedupe: a thread that finds -1 becomes the
 // block's leader (and only leaders consume a cursor value); the others see -2 (or the winner's slot).
+static __global__ void kv_pool_claim_kernel(
         const int     * __restrict__ ids,
         const int       n_ids,
         int           * __restrict__ tbl,
@@ -144,6 +146,7 @@
 
 // Phase 3 + 4: map every selected cell to its slot, then fill what phase 1/2 listed (mirror page -> pool
 // page, K and V).
+static __global__ void kv_pool_map_fill_kernel(
         const int      * __restrict__ ids,
         const int        n_ids,
         int            * __restrict__ ctr,
@@ -199,6 +202,7 @@
 // byte, at the moment the attention is about to read it.  Mismatches land in ctr[7] (reported by the
 // cache's stats line).  It separates "the pool holds the wrong bytes" from "the reader looks in the wrong
 // place"; never a timing arm.
+static __global__ void kv_pool_verify_kernel(
         const int      * __restrict__ ids,
         const int        n_ids,
         int            * __restrict__ ctr,
@@ -240,6 +244,7 @@
 // claim and fill them from the mirror.  The slot's inverse entry may keep naming the block: a later claim of that
 // slot only clears tbl[prev] when it still points at the slot (atomicCAS), so a stale inverse is harmless.
 template <typename T>
+static __global__ void kv_pool_drop_kernel(const T * __restrict__ wids, const int n_wids, int * __restrict__ tbl,
         const int page_cells, const int n_blocks) {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n_wids) {

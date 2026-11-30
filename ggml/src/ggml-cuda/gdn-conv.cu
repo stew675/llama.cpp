@@ -1,6 +1,7 @@
 #include "gdn-conv.cuh"
 #include "unary.cuh"
 #include "mmvq.cuh"
+#include "ggml-cuda-gdn-arms.cuh"   // ggml_cuda_ssm_prescan_match_at (the pre-scan owns the node we step aside for)
 #include <cstdlib>
 #include <algorithm>
 // The direct kernel is bit-identical to the CONCAT+SSM_CONV+SILU reference: same 4-tap reduction
@@ -27,6 +28,7 @@ static bool gdn_conv_enabled() {
     return !disabled;
 
 // tail-only materialization of the concat: columns [tail_from, T+3) of every channel row
+static __global__ void gdn_concat_tail(const float * __restrict__ state, const float * __restrict__ x, float * __restrict__ out,
                                        const int C, const int T, const int tail_from, const int row_stride) {
     const int ncols = T + 3 - tail_from;
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -51,6 +53,7 @@ struct gdn_conv_norm_args {
 };
 
 template <bool apply_silu, int TT, bool fuse_norm = false>
+static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float * __restrict__ state, const float * __restrict__ x,
         const float * __restrict__ w, float * __restrict__ y, const int C, const int T, const gdn_conv_snap_args snap,
         const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row) {
     const int c  = blockIdx.x * 256 + threadIdx.x;
@@ -140,7 +143,9 @@ static bool gdn_conv_noop(const ggml_tensor * t) {
            t->op == GGML_OP_NONE;
 }
 
+// the read is ordered ahead of the write inside one thread -- the same order the CPY it replaces would give.  Refusing
 // here is what does NOT work: it leaves the CONCAT fold in place with the snapshot CPY still in the graph, so the store
+// refused.
 static bool gdn_conv_dst_is_state(const ggml_tensor * dst, const ggml_tensor * state) {
 
 // The fold moves the snapshot writes from the CPY nodes to the SSM_CONV node and reads state / x there.  It is taken only
@@ -249,6 +254,7 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
     m.n_snap = n_snap;
     m.snap = snap_ok && n_snap > 0 && gdn_conv_snap_safe(cgraph, m);
     // arm, or a destination the fold refuses) the store would run first and the conv would read the row it has already
+    // replaced.  Decline the whole match there -- the chain materializes the CONCAT before the store, which is the order
     if (!m.snap) {
         for (int a = 0; a < n_snap; ++a) {
     }
@@ -413,6 +419,7 @@ static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
         return false;
     }
     gdn_conv_norm_args na;
+    return gdn_conv_norm_match(cgraph, m, na) > 0 && !ggml_cuda_ssm_prescan_match_at(cgraph, m.conv_idx);
 }
 
 // Depthwise causal conv1d fusion entry point (GDN).  Returns the number of graph nodes to skip

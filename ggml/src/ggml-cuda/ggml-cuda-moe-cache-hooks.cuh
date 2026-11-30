@@ -40,6 +40,7 @@ bool   ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_t
 // wip/apu-expert-gtt P5 (prefill streaming): fill the split-input copy for a prefill-band routed op from the GTT
 // arena + a coalesced storage read of only what is not resident.  True = the caller skips its used-expert copy.
 bool   ggml_backend_cuda_moe_cache_prefill_stream(ggml_backend_t backend, const ggml_tensor * weight,
+        const ggml_tensor * weight_cpy, const void * used, int64_t n_expert, int64_t n_tok);
 int64_t ggml_backend_cuda_moe_cache_band(ggml_backend_t backend);
 bool   ggml_backend_cuda_moe_cache_pending(ggml_backend_t backend);
 bool   ggml_backend_cuda_moe_cache_register(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, size_t slice_off, int split_axis, const struct ggml_backend_moe_slice * slices, int n_slices);
@@ -68,8 +69,10 @@ size_t ggml_backend_cuda_h2d_stage_bound(ggml_backend_t backend, size_t max_tabl
 //
 // pageability probes answer `false`, `serves_in_place`/`residency` answer `false`, `evict_slab_range` and
 // `resident_bytes` answer `0`, and `ggml_backend_cuda_fattn_stage_bound` answers `0` (no FA family -- no
+// staging arena to reserve -- and 0 is also the native-pair answer).  Writers run before `main`; a reader takes
 // the (never-NULL) table once per call, so no lock is needed.
 struct ggml_cuda_moe_cache_ops {
+    bool    (* source_pageable)          (const void * p);
     bool    (* serves_in_place)          (const struct ggml_tensor * weight, int64_t n_tok, int device);
     int64_t (* resident_bytes)           (int device);
     bool    (* residency)                (int device, int64_t * covered, int64_t * host, int64_t * gather_read);
@@ -87,4 +90,5 @@ void ggml_cuda_moe_cache_ops_set_residency                (bool    (* fn)(int de
 void ggml_cuda_moe_cache_ops_set_fattn_kv_pair_native_host(bool    (* fn)(int cc, ggml_type type_k, ggml_type type_v));
 
 // The one table, zero-initialised (so every entry means "absent" before any layer fills it).  Never NULL: check
+// the entry, not the pointer.  Setters run before `main`, so a reader needs no synchronisation.
 const struct ggml_cuda_moe_cache_ops * ggml_cuda_moe_cache_ops(void);

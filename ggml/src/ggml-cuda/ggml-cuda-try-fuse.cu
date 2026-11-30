@@ -4,12 +4,16 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     if (ggml_cuda_mm_scaled(tensor)) {
         return false;   // the weight scale is a matmul operand now, and these arms do not apply it (#405)
     // D105 / T-33: this predicate gates the DELIVERY's fused MMVF arms (a MUL / GLU / scale epilogue
+    // folded into the launch, including the shared-expert gate/beta pair), and those read src1 as scalar
+    // floats.  A BF16 src1 therefore declines the FUSION and takes the plain MMVF launch upstream
     // 09c141064 added for it (which reads the pairs through its T_y template parameter) -- no delivery
     if (src1->type != GGML_TYPE_F32) {
     const int64_t ne11  = is_mul_mat_id ? src1->ne[2] : src1->ne[1];
     return true;
     // zero (or select no row), so refuse it here and leave the chain unfused.
         int sections[4];
+        const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+        if ((sections[0] <= 0 && sections[1] <= 0 && sections[2] <= 0) || sect_dims <= 0) {
             return false;
 const ggml_tensor * ggml_cuda_gdn_gather_candidate(const ggml_cgraph * cgraph, int node_idx) {
 bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx) {
@@ -18,10 +22,14 @@ void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_
 bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx) {
 bool ggml_cuda_gdn_conv_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx) {
         //check RESHAPE->SUM_ROWS->CLAMP|SCALE->DIV->RESHAPE
+        const bool          is_clamp = denom->op == GGML_OP_CLAMP;
+        const bool          is_bias  = denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
             return true;
         }
+static bool ggml_cuda_kv_fold_type_ok(const ggml_type t, const int warp_size) {
 static int ggml_cuda_qk_pair_k_at(const ggml_cgraph * cgraph, const int i, const bool allow) {
 static int ggml_cuda_fa_had_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+static int ggml_cuda_gdn_norm_gate_skip(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
     const ggml_tensor *     denom;  // CLAMP, or SCALE(sum + bias) -- upstream 51ab45e3c
         const ggml_tensor * denom   = nullptr;
 static const ggml_tensor * ggml_cuda_get_mul_mat_scale(const ggml_tensor * scale_node, const ggml_tensor * mm_node) {
@@ -35,6 +43,7 @@ static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor *
     const char * b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
 static bool ggml_cuda_can_bcast_to(const ggml_tensor * src, const ggml_tensor * dst, int first_dim) {
 static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const bool          has_w = node->op == GGML_OP_MUL;
     if (!has_w && node->op != GGML_OP_L2_NORM) {
         return 0;
     }
@@ -48,6 +57,8 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
                   w->ne[0] != x->ne[0] || !ggml_cuda_can_bcast_to(w, x, 1))) {
         return 0;
     }
+
+    for (const bool has_f : { true, false }) {
         ggml_op ops[4];
         int     n = 0;
         ggml_tensor *       dst = cgraph->nodes[i + n - 1];
@@ -59,6 +70,7 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
             if (dst->src[0] != sc || f->type != GGML_TYPE_F32 || f->ne[0] != 1 || f->ne[1] != 1 || !ggml_cuda_can_bcast_to(f, dst, 2)) {
                 continue;
             }
+        const bool x_in_place = x->data == dst->data && ggml_is_contiguous(x);
         if ((!x_in_place && ggml_cuda_tensors_overlap(x, dst)) || (w && ggml_cuda_tensors_overlap(w, dst)) ||
             (f && ggml_cuda_tensors_overlap(f, dst))) {
             continue;
@@ -88,6 +100,8 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
 
     ggml_cuda_op_situ(*cuda_ctx, gate, up, s, b, nd[9]);
 static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const bool          has_norm = node->op == GGML_OP_RMS_NORM;
+
     if (cc->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cc, 0) != 1 || (has_norm && cc->src[1] != node) ||
     ggml_op ops[8];
     int     n = 0;
@@ -158,6 +172,9 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         return 0;
     }
     const ggml_tensor * cur = xin->src[0]->src[0];
+        cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur) || cur->ne[0] != C || ggml_nelements(cur) != C*Ts*S) {
+        return 0;
+    }
 
     int     idxs[MAX_NODES];
     ggml_op ops[MAX_NODES];
@@ -176,6 +193,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     int64_t             ch_s    = K1;
     int64_t             seq_s   = 0;
         const int64_t n_slots = ar->ne[0];
+        // the slot order {n_slots - 1, ..., 0}, its last kw entries
             ggml_get_op_params_f32(sb, 0) != -1.0f || ggml_get_op_params_f32(sb, 1) != (float) (n_slots - 1) ||
             cs->src[0] != sb || cs->type != GGML_TYPE_I32 || ord->view_src != cs ||
             ord->view_offs != (size_t) (n_slots - kw)*sizeof(int32_t) || kw < 1 || kw > n_slots || kw > Ts) {
@@ -221,6 +239,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     }
     add_node(k);
     add_node(k + 1);
+    // the residual add that follows the attention and FFN output convs
     ggml_tensor *       dst   = sc;
     const ggml_tensor * resid = nullptr;
         ggml_tensor *       add = cgraph->nodes[k];
@@ -233,6 +252,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
             }
         }
     const int outs[] = { cpy_idx, k - 1 };
+    const bool cur_in_place = cur->data == dst->data;
     if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
         (resid && resid->data != dst->data && ggml_cuda_tensors_overlap(resid, dst)) ||
         for (const ggml_tensor * src : { past, w, dyn }) {

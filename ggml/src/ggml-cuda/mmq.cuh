@@ -1661,6 +1661,7 @@ static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ4_NL, MMQ_IQ_ID_J_MID));
 
 // one descriptor per real (expert, J-tile) pair; the builder runs as a single block with one thread per expert
 template <int J>
+static __global__ void build_mmq_routed_descriptors(
         const int32_t * expert_bounds, uint32_t * descriptors, int n_experts, int max_descriptors) {
     __shared__ int tile_counts[MMQ_ROUTED_MAX_EXPERTS];
     const int expert = threadIdx.x;
@@ -1702,6 +1703,9 @@ struct mmq_routed_src {
     int             last;        // n_experts - 1
 };
 
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
+static __global__ void mul_mat_q_routed_compact(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, const uint32_t * __restrict__ descriptors,
         const int max_descriptors, float * __restrict__ dst, const float * __restrict__ y_scale,
@@ -2035,6 +2039,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
     template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
 
 #define DECL_MMQ_CASE_GATE(type)                                                   \
+    template void mul_mat_q_case<type, GGML_PREC_Q8, false, true>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
 
 extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
@@ -2081,12 +2086,15 @@ void ggml_cuda_mul_mat_q(
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const ggml_tensor * swiglu = nullptr, bool swiglu_dense = false);
 
 // Dense SWIGLU -> MUL_MAT (prefill mmq): the down projection quantizes silu(gate) * up directly.
+void ggml_cuda_mul_mat_q_swiglu_dense(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * dst, const ggml_tensor * swiglu);
 
+void ggml_cuda_mul_mat_q_swiglu(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * swiglu);
 
 // `src0_0`/`src0_1`/`ids_o` (TODO #327): optional arena-backed replacements for the two expert tables and the
 // routing, as resolved by `moe_cache_fusion_serve()`.  Null keeps the graph's own (staged) tensors.
+void ggml_cuda_mul_mat_q_pair(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
         const ggml_tensor * src0_0 = nullptr, const ggml_tensor * src0_1 = nullptr,
         const ggml_tensor * ids_o = nullptr);

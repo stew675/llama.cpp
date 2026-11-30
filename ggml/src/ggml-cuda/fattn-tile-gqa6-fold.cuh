@@ -48,6 +48,7 @@ static inline int ggml_cuda_fattn_tile_gqa6_pick_parallel_blocks(
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, ggml_type type_KV, bool fold_gqa6, typename T_Q, typename T_KV, typename T_KV_tmp>
+static __device__ __forceinline__ void flash_attn_tile_gqa6_fold_iter_KQ(
         const half2 * __restrict__ Qg_base, // Q as half2 in global memory (see launch_fattn), or nullptr
         const int   * __restrict__ q_row,   // per Q column of this warp: row index into Qg_base
         T_Q        * const Q_tmp,
@@ -196,8 +197,10 @@ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, in
     }
 }
 
+// Function that performs a single iteration of the main loop over up to nbatch_fa tokens.
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, ggml_type type_KV, bool fold_gqa6, typename T_Q, typename T_KV, typename T_KQ, typename T_acc, typename T_KV_tmp>
+static __device__ __forceinline__ void flash_attn_tile_gqa6_fold_iter(
         const half2 * __restrict__ Qg_base,
         const int   * __restrict__ q_row,
         T_Q       * const Q_tmp,
@@ -616,6 +619,7 @@ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, in
 #endif // __clang__
 __launch_bounds__(fold_gqa6 ? 256 : ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols1*ncols2),
                        ggml_cuda_fattn_tile_get_occupancy(DKQ, DV, ncols1*ncols2))
+static __global__ void flash_attn_tile_gqa6_fold(
         [[maybe_unused]] const char * Q_h2_ptr,
         const char * K_ptr,
         const char * V_ptr,
@@ -1191,7 +1195,9 @@ void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case(ggml_backend_cuda_context & ct
 }
 
 #define DECL_FATTN_TILE_GQA6_FOLD_CASE()                                  \
+    template void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<false>     \
         (ggml_backend_cuda_context & ctx, ggml_tensor * dst);             \
+    template void ggml_cuda_flash_attn_ext_tile_gqa6_fold_case<true >     \
         (ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 

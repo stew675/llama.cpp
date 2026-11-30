@@ -543,6 +543,7 @@ __global__ void topk_moe_cuda(const float *         logits,
         } else {
             wt_sum = warp_reduce_sum(wt_sum);
         }
+        // reduction order and its division below are unchanged: the bias arm makes the denominator
         // sum + bias, which is what the unfused chain computes (0.0f on the CLAMP arm, so exact)
         wt_sum = max(wt_sum, clamp_val) + config.norm_bias;
     }
@@ -800,6 +801,8 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
     }
     return block_size_best == TOPK_MOE_ROWS_PER_BLOCK * 32;
 }
+
+void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
                                   const ggml_tensor *             router,
                                   ggml_tensor *                   weights,
                                   ggml_tensor *                   ids,

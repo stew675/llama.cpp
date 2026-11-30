@@ -41,6 +41,7 @@ static constexpr __device__ int ggml_cuda_fattn_qsa_get_nthreads_device() {
 }
 
 __launch_bounds__(ggml_cuda_fattn_qsa_get_nthreads_device(), 1)
+static __global__ void flash_attn_qsa(
         const char * Q_ptr,
         const char * K_ptr,
         const char * V_ptr,
@@ -241,6 +242,8 @@ __launch_bounds__(ggml_cuda_fattn_qsa_get_nthreads_device(), 1)
                         const int cell = i / (D/32);
                         const int blk  = i % (D/32);
                         const int cell_g = qsa_kv_pos(tile0 + cell);
+                        const void * Kb = K + (int64_t) cell_g*nb11;
+                        const void * Vb = V + (int64_t) cell_g*nb21;
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
                             const int64_t e = blk*32 + 4*j; // element index within the row
@@ -655,6 +658,7 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
 // an unsupported qsa op is not split across the tensor-parallel devices, so the
 // two lists drifting apart aborts in the meta splitter).
 template <ggml_type type_KV>
+static void ggml_cuda_flash_attn_qsa_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const bool identity, const int D) {
     switch (D) {
         case 64:  ggml_cuda_flash_attn_qsa_case< 64, type_KV>(ctx, dst, identity); break;
@@ -751,6 +755,7 @@ bool ggml_cuda_flash_attn_qsa_supported(int device, const ggml_tensor * dst) {
 
     // A packed (qsa3) op is only supported where the packed kernel is.  This is what lets the
     // model decide whether to materialise the natural F16 K/V packs by probing the backend
+    // (qsa3_op_supported in src/models/qwen4exp.cpp) instead of mirroring the arch policy, and it
     // keeps a packed op from being scheduled onto a backend that would silently run the VEC kernel
     // while the packs still consume memory.
     if (dst->src[7] != nullptr || dst->src[8] != nullptr) {

@@ -36,4 +36,7 @@ static inline bool ggml_cuda_sigmoid_mul_add_fusable(const ggml_tensor * sig, co
         sig->ne[1] == mul->ne[1] && mul->ne[0] <= INT_MAX &&
         // each thread reads x[i], y[i] and then writes dst[i]: dst may be x or y exactly (the allocator's in-place ADD),
         // but must not overlap the gate (read by every thread of a row) or partially overlap x / y
+        ggml_cuda_sigmoid_mul_add_disjoint(add, g) &&
+        (add->data == x->data ? add->nb[1] == x->nb[1] : ggml_cuda_sigmoid_mul_add_disjoint(add, x)) &&
+        (add->data == y->data ? add->nb[1] == y->nb[1] : ggml_cuda_sigmoid_mul_add_disjoint(add, y));
 }
