@@ -672,12 +672,19 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_written;
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
+    bool ev_h_nextn_written_synced   = false;
     bool ev_h_nextn_read_recorded    = false;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
     bool has_evaluated_once = false;
+
+    // OPEN 2: per host-expert device, the size of the movable-boundary slab's WORK region as it stood right
+    // after the last compute-reserve drop.  That is the narrow layout this workload settled on, and the
+    // value the next pass compares the live region against to decide whether the wide reserve is being held
+    // without need (see the drop decision in `process_ubatch`).  Only written when a backend reports a slab
+    // (`ggml_backend_dev_slab_work_size` != 0), so it stays empty on non-slab backends.
     std::map<ggml_backend_dev_t, size_t> slab_narrow_boundary;
     // wip/slab-ring-region: the narrow (decode/verify) work floor was pinned before the first wide view
     // was placed, so the slab could carve the H2D staging ring for the first prefill (not only after the

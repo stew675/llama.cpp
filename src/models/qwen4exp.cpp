@@ -68,6 +68,7 @@ static constexpr int64_t QSA_DECODE_BAND = 8;
 // LLAMA_QSA_DENSE_* values: a token count, optionally K/M/G suffixed.  -1 when unset or invalid.
 static int64_t qsa_env_tokens(const char * name) {
     const char * env = getenv(name);
+    if (env != nullptr && env[0] != '\0') {
         char * end = nullptr;
         const long long v = std::strtoll(env, &end, 10);
         if (end != env && v >= 0) {
@@ -101,6 +102,7 @@ static int qsa_arch_gfx() {
             }
         }
         break;   // homogeneous GPU set in practice
+    }
     return gfx;
 }
 
@@ -115,6 +117,7 @@ static int qsa_arch_gfx() {
 // depth text diverge -- was fixed by the per-context HC16 state + whole-graph consumer scan
 // (patches/0023), so the feature is pure with HC16 on.  LLAMA_MTP_SPARSE=0 disables it (plain KV
 // cache + dense draft attention); the decode/verify arm stays opt-in (LLAMA_MTP_SPARSE_DECODE=1).
+static bool qwen4exp_mtp_sparse_enabled() {
     static const bool enabled = [] {
         return env == nullptr || std::atoi(env) != 0;
     }();
@@ -149,7 +152,19 @@ static bool qwen4exp_qsa_off() {
 // measured the same direction on their Flash-Next head and the other direction on the OLDER Qwen4 head
 // (neutral with the current one), which is what keeps the switch: a head file that prefers upstream's form is
 // one `=0` away.
+static bool qwen4exp_mtp_hnorm_grouped() {
+    static const bool grouped = [] {
+        const char * env = getenv("LLAMA_MTP_HNORM_GROUPED");
+        const bool g = env == nullptr || std::atoi(env) != 0;
+        // the arm taken is logged once, so a mechanism arm can prove which one ran (neither form can be seen
+        // in the target's text)
         LLAMA_LOG_INFO("qwen4exp_mtp_hnorm_grouped: MTP h norm: %s\n", g
+                ? "the GROUPED per-stream form (the default; LLAMA_MTP_HNORM_GROUPED=0 restores upstream's whole-width form)"
+                : "the WHOLE-WIDTH form (LLAMA_MTP_HNORM_GROUPED=0)");
+        return g;
+    }();
+    return grouped;
+}
 
 // Sequence parallelism (default on, LLAMA_SEQPAR=0: off): in a 2-GPU -sm tensor prefill ubatch the
 // per-token hyper-connection work (DSV4_HC_POST/PRE, their norms and BF16 GEMMs, the shared expert, the residual
@@ -268,6 +283,7 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
     return true;
 }
 
+static ggml_tensor * qsa_get_cell_kq_mask(
         const llm_graph_context & gctx,
         const llama_kv_cache_context * mctx_attn,
         const llm_attn_mask & self_attn_mask,
@@ -996,6 +1012,7 @@ llama_memory_i * llama_model_qwen4exp::create_memory(const llama_memory_params &
         // LLAMA_MTP_SPARSE=0 restores the plain cache + dense draft attention;
         // graph_mtp reads the same env, so the memory type and the graph routing cannot
         // disagree.
+        const bool mtp_sparse = qwen4exp_mtp_sparse_enabled();
         if (mtp_sparse && hparams.indexer_head_size > 0) {
             llama_memory_hybrid_idx::layer_filter_cb f_attn =
                 [&](uint32_t il) { return il >= hparams.n_layer(); };

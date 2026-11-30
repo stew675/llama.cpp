@@ -172,6 +172,7 @@ struct ggml_backend_meta_event_context {
     std::vector<ggml_backend_event_t> simple_events;
 };
 
+static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_t dev) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
     auto * ev_ctx = new ggml_backend_meta_event_context();
@@ -193,6 +194,7 @@ static void ggml_backend_meta_device_event_free(ggml_backend_dev_t /*dev*/, ggml
     auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
     for (ggml_backend_event_t e : ev_ctx->simple_events) {
         ggml_backend_event_free(e);
+    }
     delete ev_ctx;
     delete event;
 }
