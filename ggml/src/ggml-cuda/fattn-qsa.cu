@@ -164,10 +164,12 @@ static __global__ void flash_attn_qsa(
     // read directly from L2 in the VKQ pass (4 half2 per lane per cell,
     // L1-absorbed across the heads) to keep the smem footprint small enough
     // for 3 blocks per CU.
+    // smem holds F16 for F16 and every quantized input (the load dequantizes
     // them); BF16 keeps its native type.  Every supported type therefore lands
     // in one of these two arms, and the score/VKQ arithmetic below is shared.
     using kv2_t = std::conditional_t<type_KV == GGML_TYPE_BF16, nv_bfloat162, half2>;
 
+    // The quantized types whose rows are dequantized to F16 on load.
     constexpr bool kv_dequant_f16 = type_KV == GGML_TYPE_Q8_0 || type_KV == GGML_TYPE_Q4_0 ||
                                     type_KV == GGML_TYPE_Q4_1 || type_KV == GGML_TYPE_Q5_0 ||
                                     type_KV == GGML_TYPE_Q5_1 || type_KV == GGML_TYPE_IQ4_NL;

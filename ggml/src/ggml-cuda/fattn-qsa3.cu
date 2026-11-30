@@ -152,6 +152,7 @@ static __device__ __forceinline__ int qsa3_get(const int * __restrict__ p, const
 
 // Per-cell visibility (the derived-visibility predicate the VEC kernel applies): a cell is visible
 // for a query iff 0 <= cell_vis[c] <= q_vis[q].  It is folded into the per-(query,cell) `umask` bit
+// here, at merge time, so the attention kernel needs no per-cell load/branch in its hot loop: the
 // block-level `kv` test it already does then carries the same -inf.  Bit-identical to applying the
 // predicate in the attention kernel (the umask bit indexes the same cell: 4*block + cc).
 static __device__ __forceinline__ bool qsa3_cell_visible(const int * cell_vis, const int qv, const int c) {

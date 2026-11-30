@@ -14,6 +14,7 @@
 // `-ub 4096 -c 131072` and 4 000 MiB at `-ub 6144 -c 204800` -- the flat 3 584 constant is exactly the
 // first and ~416 MiB short for the second, which is why a long-context run needs a bigger reserve than the
 // constant implies.  The weights are 2 647 MiB of it (the draft GGUF's tensor bytes, exact); the rest is KV
+// + compute + load transients.
 //
 // This estimate is deliberately CONSERVATIVE where the metadata is ambiguous (it returns `ok = false`
 // rather than guessing when a key it needs is missing, and the caller then keeps the constant).

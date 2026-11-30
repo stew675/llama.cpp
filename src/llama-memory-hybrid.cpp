@@ -25,7 +25,6 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
-                 uint32_t   n_rs_batch,
                  bool       rs_replay,
                      bool   offload,
                      bool   unified,
@@ -69,7 +68,6 @@ llama_memory_hybrid::llama_memory_hybrid(
         rs_size,
         n_seq_max,
         n_rs_seq,
-        n_rs_batch,
         rs_replay,
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }

@@ -94,6 +94,7 @@ int ggml_cuda_ssm_conv_in_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
 // Fuse the SSM pre-scan chain: conv+silu, l2_norm(q,k) and the gate/beta projections (decode only).
 // One kernel instead of ssm_conv, l2_norm_pair and ssm_gate_beta.  Returns 15 when fused.
 // GGML_CUDA_DISABLE_SSM_PRESCAN=1 turns it off.
+// The decode-only conv + l2 norm + gate / beta prescan fusion at SSM_CONV node i: whether it would take the node
 // (ggml_cuda_ssm_prescan_try_fuse with launch = false).  Also consulted by the GDN direct conv, which steps aside for it.
 static int ggml_cuda_ssm_prescan_impl(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i);
 
@@ -207,6 +208,7 @@ static int ggml_cuda_ssm_prescan_impl(ggml_backend_cuda_context * ctx, const ggm
 // count must select the same small_m for one weight and for both) and a row does not depend on the rows per block.
 int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
+    // at most 256 rows: the fused and the unfused launches both take one row per block (no block straddles the segments)
     if (node->op != GGML_OP_MUL_MAT || i + 1 >= cgraph->n_nodes || node->ne[1] < 2 || node->ne[1] > MMVQ_MAX_BATCH_SIZE || node->ne[0] > 256 ||
             !mmvq_gdn_epi_type(node->src[0]->type) || !ggml_cuda_gdn_epi_enabled()) {
         return 0;

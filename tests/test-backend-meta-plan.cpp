@@ -1,6 +1,7 @@
 // tests/test-backend-meta-plan.cpp
 //
 // The split plan of a meta (tensor-split) buffer: ggml_backend_buffer_get_tensor_split_plan() must describe EXACTLY
+// the row-block copies the buffer's own read of the same window issues, for every shape a split can take.
 //
 // WHY THIS EXISTS (wip/state-stage-per-device, STEP 1)
 //   A state copy's destination was always ONE device's pinned allocation, which every device of a `-sm tensor` split

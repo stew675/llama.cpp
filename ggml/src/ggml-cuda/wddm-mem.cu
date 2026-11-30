@@ -172,6 +172,7 @@ int64_t ggml_hip_win_available_ram_bytes() {
 // than a made-up number.
 // The HIP runtime module that is ACTUALLY loaded, on Windows.  `amdhip64_7.dll` is normally resolved from
 // the directory of the executable (the ROCm/TheRock tree dropped beside llama-server), but Windows will
+// silently load the Adrenalin driver's copy from `C:\Windows\System32` instead when that directory has no
 // copy.  The two are NOT interchangeable for the pinned host tier: the driver-shipped runtime (measured
 // 10.0.3661.0 on issue #278's box) refuses a pinned allocation at ~9.3 GiB of adapter shared (aperture)
 // usage even on a 64 GiB machine, latches the pinned tier off, and on that box spins two threads inside its

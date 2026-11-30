@@ -1747,6 +1747,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
 
 // Chunk-aligned arena allocation from [boundary, size).
 //
+// PLACEMENT IS THE EVICTION POLICY.  A boundary move can only take a CONTIGUOUS range of chunks at the
 // bottom of the arena, so there is no "evict the coldest table" decision to make at move time -- the
 // only lever is where a table sits.  Filling from the TOP DOWN therefore keeps the band just above the
 // boundary free for as long as the arena has slack, and a boundary move walks through empty chunks and
@@ -1762,6 +1763,7 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
         return nullptr;
     }
     const size_t want = ggml_cuda_slab_up(size, s.unit);
+    // Highest run that fits, and take its TOP.  (Erase by key: the run's offset is unique.)
     for (auto it = s.arena_free.rbegin(); it != s.arena_free.rend(); ++it) {
         if (it->second < want) {
             continue;
@@ -1774,6 +1776,7 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
         }
         return (void *) (uintptr_t) ((char *) s.base + (run_off + run_sz - want));
     }
+    return nullptr;   // the arena region is full (the work pool may take more, or the cache is capped)
 }
 
 void ggml_cuda_slab_arena_free(int device, void * ptr, size_t size) {

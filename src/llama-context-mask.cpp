@@ -47,6 +47,7 @@ bool llama_context::kq_mask_packed_reachable() const {
     // several sequences in one batch: on a single-stream cache they derive their mask too (each in its own position
     // range, llama_kv_cache::kq_mask_derivable_seqs); a batch they cannot serve latches `kq_mask_multiseq_seen` in
     // decode() and re-reserves once.  Without the multi-sequence form (LLAMA_KQ_MASK_DERIVED_MULTISEQ=0, or a memory
+    // it does not cover) such batches take the packed mask.
     const bool multiseq_packed = cparams.n_seq_max > 1 &&
             (kq_mask_multiseq_seen || !cparams.kq_mask_derived || kq_mask_kvs().empty() ||
              !llama_kv_cache::kq_mask_derived_multiseq_enabled());

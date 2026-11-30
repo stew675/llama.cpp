@@ -79,6 +79,7 @@ struct llama_mlock {
 
     // Lock [offset, offset+len) of the range `init` was given, independently of the contiguous grow_to()
     // sweep.  grow_to() locks everything from the start of the mapping up to its target, which is the right
+    // shape for a load that pins a whole file and the wrong one where a range in between must stay
     // UNLOCKED -- the `-lme` host-expert holes, which are pageable by contract and are the reason the tier
     // fits at all (TODO #333).  Granularity-aligned outwards, like grow_to(); the two modes are not mixed
     // on one object.  `size()` is the pinned byte count in both modes.

@@ -366,11 +366,12 @@ public:
     bool kq_mask_packed_reachable() const;
 
     // TODO #96: the width of the decode/verify layout the slab must keep always-resident.
-    // `cparams.n_rs_batch` is the CORRECTNESS bound (the widest per-seq batch a partial rollback can land
+    // `cparams.n_rs_seq + 1` is the CORRECTNESS bound (the widest per-seq batch a partial rollback can land
     // in) and is set from the UNCLAMPED speculator config, because whether the draft may stay wide is
     // decided after the context exists.  The layout this run will actually issue is capped by the MoE
     // expert cache's verify band when the arena is live (`common` clamps a draftless speculator to
-    // forbids.  Returns `cparams.n_rs_batch` when there is no band (no arena: nothing to reserve for).
+    // `band - 1`), and reserving the unclamped width would take ~5 GiB of arena for a verify the band
+    // forbids.  Returns `cparams.n_rs_seq + 1` when there is no band (no arena: nothing to reserve for).
     uint32_t verify_batch_width() const;
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
@@ -405,6 +406,30 @@ private:
 
     // swap the second scheduler (and its graph-reuse state) in or out of `sched`, creating it on first use
     void sched_alt_select(bool alt);
+
+    // The Meta backend keeps, per (buffer, view slot), a rotating pair of view containers, and a graph must be
+    // built AND resolved under the same slot (see `g_meta_view_slot` in ggml-backend-meta.cpp).  Each CONTEXT
+    // owns a pair -- `meta_slot_base` and `meta_slot_base + 1` -- from a process-wide counter assigned once at
+    // construction, so the identity is a context and never a role: a target plus a drafter is two contexts, and
+    // a role-derived slot (`alt ? 1 : 0`) makes them share one pair.  `alt` picks which of the pair: this
+    // context's main scheduler or its second one.
+    //
+    // Contract: a llama_context is never inside two graphs at once, so its two slots suffice; what must be
+    // unique per context is the SLOT IDENTITY.  Bound on every path that can build, reserve or resolve a graph,
+    // on the thread that does it (`sched_reserve`, `sched_alt_select`, `graph_compute`).
+    //
+    // `LLAMA_META_VIEW_SLOT_ROLE=1` is the BUG-REPRODUCTION arm (a diagnostic, never a configuration): it posts
+    // the pre-fix role-derived slot (`alt ? 1 : 0`), which makes a target and its draft share one pair again, so
+    // a gate can prove its own arm is not vacuous without holding a pre-fix build (`scripts/gate-meta-slot.sh`).
+    int  meta_slot_pair = -1;   // the pair this context holds, -1 before/after the holding
+    int  meta_slot_base = 0;    // = 2 * meta_slot_pair, i.e. the context's two view slots
+    void meta_bind_view_slot(bool alt) const {
+        static const bool role_slot = [] {
+            const char * e = getenv("LLAMA_META_VIEW_SLOT_ROLE");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        ggml_backend_meta_set_view_slot(role_slot ? (alt ? 1 : 0) : meta_slot_base + (alt ? 1 : 0));
+    }
 
     // whether this ubatch is the draft context's second graph (the draft step) rather than its ingest /
     // KV-injection graph; the batch kind, not `n_outputs`, is the discriminator for DFlash/DFlash2

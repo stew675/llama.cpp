@@ -202,6 +202,7 @@ static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32
 // MoE archs that are also tested with the experts in host memory.
 // Run ONE host-expert arch per process (`-a deepseek2`, `-a deepseek4`, `-a deepseek41`): the row arms the
 // movable-boundary slab, and a slab holds its VRAM for the rest of the process (ROCm cannot unmap a
+// sub-range), so a later arch's model would only have the slab headroom to load into.  The dsv4 arches are
 // here for the raw cache's synthetic reserve probe (its full-cache context and its write-index shape,
 // issue #300), which only runs when the model has host-resident experts.
 static bool host_experts_test(const llm_arch arch) {
@@ -992,11 +993,13 @@ static llama_model_ptr get_model(
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr,
+        // block 11: the managed PLE reader's budget, handed over as LLAMA_LAZY_BUF_MB around the load
         const size_t lazy_buf_size = 0) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
     // the managed PLE reader budget is driven by LLAMA_LAZY_BUF_MB now (LAZY_MODE_AUTO); keep this
+    // parameter as an override by exporting the equivalent MiB value around the load.
     // The export has to build on Windows too: clang-cl under the Windows HIP SDK uses the MSVC CRT,
     // which has no setenv/unsetenv (only _putenv_s), and a Windows build that includes the tests
     // would stop here otherwise (issue: reported in PR #310, caught by

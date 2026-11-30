@@ -53,6 +53,9 @@ public:
     size_t   budget()         const { return budget_bytes; }
 
     // counters
+    uint64_t hits()        const { return n_hits.load(); }
+    uint64_t misses()      const { return n_misses.load(); }
+    uint64_t bytes_read()  const { return n_bytes_read.load(); }
 
 private:
     void ensure_page(uint32_t page);                 // called with mtx held

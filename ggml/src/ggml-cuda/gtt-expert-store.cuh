@@ -56,12 +56,14 @@ size_t ggml_cuda_gtt_store_lockable();
 
 // Open the GTT store on `device` with `extent_bytes` of capacity and record the budget's source string (the
 // census prints it verbatim).  Does NOT allocate or register yet: `--fit` loads with `no_alloc`, and a probe
+// load must not reserve 40 GiB of non-swappable RAM.  The region is created at the first real carve.
 // Returns false (and fills `err`) when the GTT store is unavailable, already open with a different extent, or
 // the platform cannot give it the one address the design needs.
 bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * source, char * err, size_t errn);
 
 // Carve `size` bytes out of the GTT store (first fit; page-aligned; never released).  NULL when the GTT store is
 // not open or the request does not fit -- the caller then declines the tensor rather than over-committing.
+// This is the ALL-RESIDENT placement arm (P2): one carve per load, holding whole expert tensors.
 //
 // `reserve`/`release` are the ARENA arm (P3): the expert cache allocates a table's slot storage here at sizing
 // time and gives it back when the table stands down or its arena is evicted, so the region is a real allocator
@@ -74,6 +76,7 @@ void   ggml_cuda_gtt_store_release(int device, void * p, size_t size);
 // avoid a failed allocation, and the census prints it.
 size_t ggml_cuda_gtt_store_largest_free(int device);
 
+// For a SECOND load in the same process: how many bytes it may still place in the live store (SIZE_MAX when no
 // store is open, i.e. "size your own").  See `ggml_cuda_gtt_store_free_bytes` in the .cu.
 size_t ggml_cuda_gtt_store_free_bytes(int device);
 

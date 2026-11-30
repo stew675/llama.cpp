@@ -1,15 +1,19 @@
 // RDNA/ROCm flash-attention predicates: the native-KV staging policy and selectors, and
 // the RDNA4 decode/verify band (WMMA) helpers.  Split out of fattn-common.cuh (an upstream
 // hub) so an upstream re-base collides with the predicate call points, not their bodies.
+//
 // Include-order requirement: this header must be included AFTER `FATTN_KQ_STRIDE` is defined
 // (fattn-common.cuh line 9) -- it relies on the includer's definition.
 #pragma once
+
 #include "common.cuh"
+
 #include <algorithm>
 #include <cstdint>
 
 // -------------------------------------------------------------------------------------------------
 // V4: native q8_0 K/V in the flash-attention kernels.
+//
 // With a quantized KV cache the MMA/TILE kernels used to read an F16 copy of the *whole* cache that
 // the launcher staged into a scratch region appended to the FA node (see get_f16_extra_data above),
 // i.e. up to ~800 MiB per GPU at a 200k context.  The kernels can instead dequantize while staging
@@ -55,10 +59,12 @@ static inline int ggml_cuda_fattn_kv_native_policy() {
         return atoi(env) != 0 ? (int) FATTN_KV_NATIVE_ON : (int) FATTN_KV_NATIVE_OFF;
     }();
     return policy;
+}
 
 // q8_0 native staging (V4): default on in auto mode.
 static inline bool ggml_cuda_fattn_kv_native_q8_enabled() {
     return ggml_cuda_fattn_kv_native_policy() != (int) FATTN_KV_NATIVE_OFF;
+}
 
 // q4_0 native staging (2026-09-14, issue #30): same policy as q8_0.  q4_0 is the other sub-F16 quant
 // the reporter hit; without a native arm it pays the same whole-cache F16 staging pass as q8_0 used,
@@ -77,6 +83,7 @@ static inline bool ggml_cuda_fattn_kv_native_supported(const ggml_tensor * t) {
 #ifdef FAST_FP16_AVAILABLE
     if (!ggml_cuda_fattn_kv_native_q8_enabled()) {
         return false;
+    }
     if (t == nullptr || t->type != GGML_TYPE_Q8_0) {
         return false;
     }
@@ -275,11 +282,19 @@ constexpr int ggml_cuda_fattn_native_type_from_kernel() {
 // Is the DIAGONAL typed instance for this K/V type compiled?  Since D104 a tile/mma instance is a
 // (type_K, type_V) pair, and a dispatcher whose pair was not compiled falls back to f16-f16 WITH the
 // classic F16 conversion -- i.e. both operands need the node's staging scratch.  The scratch sizing
+// (ggml_cuda_flash_attn_ext_get_alloc_size) asks this, and the dispatchers' own GGML_CUDA_FA_<T>_<T>
 // guards are the same set, so the two cannot disagree about whether the scratch exists.
 static inline bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_F16:     return GGML_CUDA_FA_F16_F16;
+        case GGML_TYPE_Q4_0:    return GGML_CUDA_FA_Q4_0_Q4_0;
+        case GGML_TYPE_Q4_1:    return GGML_CUDA_FA_Q4_1_Q4_1;
+        case GGML_TYPE_Q5_0:    return GGML_CUDA_FA_Q5_0_Q5_0;
+        case GGML_TYPE_Q5_1:    return GGML_CUDA_FA_Q5_1_Q5_1;
+        case GGML_TYPE_Q8_0:    return GGML_CUDA_FA_Q8_0_Q8_0;
         case GGML_TYPE_BF16:    return GGML_CUDA_FA_BF16_BF16;
+        case GGML_TYPE_IQ4_NL:  return GGML_CUDA_FA_IQ4_NL_IQ4_NL;
+        case GGML_TYPE_F8_E4M3: return GGML_CUDA_FA_F8_E4M3_F8_E4M3;
         default:                return false;
     }
 }
@@ -325,6 +340,8 @@ static inline ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const g
 // hs=128 nh=2 gqa=3 kv=768 nb=7 n_stream=2 sinks=1 q8_0 and q4_0, exact-size K/V; forcing the F16 pair,
 // or `GGML_CUDA_FA_KV_NATIVE=0`, reads the CPU result).  The F16 staging path is the one upstream's
 // biased kernels were validated on, and no delivery model is an indexed-bias op, so the native win is
+// not traded away here -- it is owed to the native arm (TODO #404).
+//
 // The two call sites (the dispatcher and the node's scratch sizing) share this one function, which is
 // what keeps `need_f16_K/V` and the scratch honest (TODO 71).
 static inline ggml_type ggml_cuda_fattn_tile_type_op(const ggml_tensor * K, const ggml_tensor * V,
@@ -521,6 +538,7 @@ static inline int ggml_cuda_fattn_band_passes_band(const int gqa_ratio) {
     return (gqa_ratio + 7) / 8;
 }
 
+// Does a 128-dim layer with this ratio take the band?  The work test reads K->ne[1], which is the number of KV
 // iterations the kernel will execute: K is a permuted view of the KV cache whose extent is the PADDED USED
 // length (r315 corrected r314's "cache size" here -- measured on a 27B, `-c 8192`: 256 cells at d0, 5376 ->
 // 5632 while generating, 8192 only during a prompt ubatch or in the graph-RESERVATION pass, where the
@@ -544,6 +562,7 @@ static inline bool ggml_cuda_fattn_band_wmma_h128_applies(const ggml_tensor * K,
     return saving > 0 && K != nullptr && K->ne[1]*saving >= ggml_cuda_fattn_band_h128_min_work();
 }
 
+// 256-dim heads (27B / 35B-A3B / qwen4exp, the published default since r6) take the band only where its
 // per-layer cost is paid back -- the same work test as the 128-dim arm, on the same attribute.
 //
 // Per op (gfx1201, one R9700, head 256, 4 KV heads, band / tile time, the best P of 4/8/16/32/64, q8_0 / f16):

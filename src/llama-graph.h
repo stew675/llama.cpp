@@ -1215,15 +1215,6 @@ struct llm_graph_context {
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
 
-    // build_conv_state_store: the rollback slot order is a graph constant, so it is built once per
-    // (graph, device) instead of once per conv layer.  `share_slot_rev` is the kill switch
-    // (LLAMA_SHARE_SLOT_REV=0 restores the per-layer chain, for an A/B or a bisect).
-    const bool share_slot_rev = [] {
-        const char * e = getenv("LLAMA_SHARE_SLOT_REV");
-        return e == nullptr || atoi(e) != 0;
-    }();
-    mutable std::map<ggml_backend_buffer_type_t, ggml_tensor *> s_slot_rev_cache;
-
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;

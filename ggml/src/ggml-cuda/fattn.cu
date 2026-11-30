@@ -5,7 +5,9 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 #include "ggml-cuda-moe-cache-hooks.cuh"
+
 #include <cstring>
+
 // ---------------------------------------------------------------------------------------------
 // install this family's row of the F1 seam table (patch-restructure T4; LAYER-MAP.md §5.1, FOUNDATIONS.md R3)
 // ---------------------------------------------------------------------------------------------
@@ -22,10 +24,14 @@ namespace {
 struct ggml_cuda_fattn_kv_pair_native_host_install {
     ggml_cuda_fattn_kv_pair_native_host_install() {
         ggml_cuda_moe_cache_ops_set_fattn_kv_pair_native_host(ggml_cuda_fattn_kv_pair_native_host);
+    }
+};
 const ggml_cuda_fattn_kv_pair_native_host_install g_ggml_cuda_fattn_kv_pair_native_host_install;
 } // namespace
 #endif
+
 #if !defined(GGML_USE_MUSA)
+
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
 template <int ncols1, bool oob>
 __launch_bounds__(256, 1)
@@ -33,6 +39,7 @@ static __global__ void flash_attn_mask_to_sparse_indices(
         const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr, const int ne30, const int n_queries,
         const int n_kv_max, const int64_t s31, const int64_t s33) {
     ggml_cuda_pdl_sync();
+
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int values_per_lane = 8;
     const int tid      = threadIdx.x;
@@ -40,15 +47,20 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     const int lane     = tid % warp_size;
     const int sequence = blockIdx.y;
     const int group    = blockIdx.x;
+
     const int q0 = group*ncols1;
     const int q1 = min(q0 + ncols1, n_queries);
+
     const half * mask = mask_ptr + sequence*s33 + q0*s31;
     int32_t * indices = indices_ptr + (int64_t(sequence)*gridDim.x + group)*n_kv_max;
+
     __shared__ int warp_offsets[256/warp_size];
     __shared__ int row_count;
     __shared__ int chunk_count;
+
     if (tid == 0) {
         row_count = 0;
+    }
     __syncthreads();
 
     for (int i0 = 0; i0 < ne30; i0 += blockDim.x*values_per_lane) {
@@ -66,6 +78,7 @@ static __global__ void flash_attn_mask_to_sparse_indices(
             }
             selected_warp[item] = ggml_cuda_ballot((int) selected);
             warp_count += ggml_cuda_popc(selected_warp[item]);
+        }
 
         if (lane == 0) {
             warp_offsets[warp] = warp_count;
@@ -139,7 +152,9 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_MUSA)
 }
 
+#if defined(GGML_USE_HIP) && defined(GCN)
 // GCN-only by construction (see the dispatch in fattn-tile.cuh): the sparse TILE arm is compiled out of
+// every RDNA build, so this predicate and that dispatch exist together or not at all.  The
 // `GGML_CUDA_CC_IS_GCN(cc)` test below stays as the runtime gate for a multi-arch binary.
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];
@@ -203,6 +218,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 
     return false;
 }
+#endif // defined(GGML_USE_HIP) && defined(GCN)
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
@@ -278,10 +294,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 // ggml_cuda_flash_attn_ext_has_mask() lives in fattn-common.cuh since r268: the tile and band
 // launchers ask the same predicate as the kernel chooser and this dispatch (see its comment there).
 
+// Upstream 786da8594 (#32626), re-expressed on the delivery's dispatch: ONE function decides the mma
 // FA ncols2, so nothing that reads the decision can drift from the kernel the dispatch launches.
 // Its body is the union -- upstream's rule (the GQA optimisation's group split, capped by head size)
 // plus the delivery's own measured refinements, which are the arms inside it: the split-aware RDNA
+// rule and its RDNA4 GQA-stock refinement (both carry their measurements at the rule).
 // The RDNA band-WMMA cases are NOT a ncols2 value -- they choose a per-(head, geometry) instantiation
+// -- so they stay in the dispatch below, ahead of this call.
 static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * KQV     = dst;
     const ggml_tensor * Q       = dst->src[0];
@@ -320,6 +339,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
+    const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
 
     // 2026-09-14: split-aware RDNA ncols2.  Whole-card attention is compute-bound and prefers stock's
     // AMD rule (minimize wasted compute: ncols2 divides the GQA ratio); tensor-split attention is
@@ -361,6 +381,11 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // smallest power of two above the ratio, which is what the delivery's former chain of >4/>2/>1
     // tests computed.  Both are capped by head size (upstream 786da8594).
     const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
+        (amd_wmma_available(cc) && !tensor_parallel && gqa_ratio % 2 == 0);
+
+    int ncols2 = 1;
+
+    if (divide_group) {
         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
             ncols2 *= 2;
         }
@@ -377,6 +402,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
 // band (n_q = 1 included) on the WMMA kernel with the GQA group folded into ncols2 = 8.  Kernel
 // selection and the ncols2 decision (ggml_cuda_flash_attn_ext_mma_f16_get_ncols2) ask the shared
 // predicate and the same fold width, so they cannot disagree.
+// The K/V types are upstream 94a1e4b72's typed-instance threading (D104 option 1): every case below is
 // instantiated per (type_K, type_V) pair, so the dispatch carries them through.
 template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -416,7 +442,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
             }
             return;
         }
+    }
 
+    switch (ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst)) {
         case 8:
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
             break;
@@ -580,10 +608,17 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
 }
 
 // The runtime K/V type select, in upstream 94a1e4b72's typed-instance form (D104).  An mma instance
+// carries the native read arm of ITS pair (M2), so the pair to select is the operands' own pair: a
 // q8_0 or bf16 K/V cache reaches the instance whose arm reads it, and anything without a compiled
+// instance takes f16-f16 with the launcher's classic F16 conversion (the vec family's rule).
 // F32 is not a native type -- the launcher stages it -- so it selects f16.
 #define FATTN_MMA_CASE(TK, TV)                                                                          \
     if constexpr (GGML_CUDA_FA_##TK##_##TV) {                                                           \
+        if (is_K_type_##TK && is_V_type_##TV) {                                                         \
+            ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_##TK, GGML_TYPE_##TV>(ctx, dst); \
+            return;                                                                                     \
+        }                                                                                               \
+    }
 
 #define FATTN_MMA_PAIRS_ROW(TK) \
     FATTN_MMA_CASE(TK, F16)     \
@@ -669,6 +704,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
         static bool warned = false;
         if (!warned) {
             GGML_LOG_WARN("%s: no FlashAttention MMA kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
+                "Add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
                 __func__, ggml_type_name(type_K), ggml_type_name(type_V), ggml_type_name(type_K), ggml_type_name(type_V));
             warned = true;
         }
@@ -1033,6 +1069,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+    const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
+    // This is the threshold quantity, and it is deliberately NOT
+    // ggml_cuda_flash_attn_ext_mma_f16_get_ncols2() (upstream 786da8594 substituted it here too, for
     // "consistent selection").  They differ for GQA 5/6/7/12/20 -- ncols2 is the box (8 for GQA 5)
     // where gqa_ratio_eff is the largest power of two dividing the ratio (1) -- and substituting
     // upstream's ncols2 in the four mma-vs-tile thresholds below measured NEUTRAL (median 1.000,
@@ -1182,9 +1221,13 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             // MUSA, where the tile is the F16 instantiation and the launcher converts -- the scratch
             // must be reserved there too (otherwise the conversion writes past the node's allocation
             // into the neighbouring buffer).
+            //
+            // D104: a pair the configuration did not compile is the dispatcher's f16-f16 fallback,
             // which stages BOTH operands through the classic conversion -- so the scratch is
             // reserved for both then.  ggml_cuda_fattn_type_pair_compiled is the same set the
+            // dispatch's GGML_CUDA_FA_<T>_<T> guards test.
             const ggml_type tile_type = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[device].cc,
+                                                                    ggml_flash_attn_ext_bias_is_indexed(dst));
             const bool      tile_ok   = ggml_cuda_fattn_type_pair_compiled(tile_type);
             need_f16_K = !tile_ok || K->type != tile_type;
             need_f16_V = !tile_ok || V->type != tile_type;
@@ -1192,6 +1235,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         case BEST_FATTN_KERNEL_MMA_F16: {
             // V4 / block 15: a q8_0 (dequantized) or bf16 (converted) K/V cache is read natively by
             // the kernel's typed arm, so the F16 staging copy (and the whole-cache conversion pass) is
+            // skipped for that operand.  D104: the instance the dispatcher selects is the operands'
+            // own pair when that pair is compiled, and a compiled instance's arms are per operand --
+            // so an operand is read natively only when the pair is DIAGONAL, that diagonal pair is
             // compiled, and the operand passes ggml_cuda_fattn_kv_native_type's predicates.  Every
             // other combination is the f16-f16 fallback with the classic F16 conversion, which writes
             // into THIS scratch, so the scratch must exist for both operands then.  Getting that wrong
@@ -1212,6 +1258,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             break;
     }
 
+    // The RDNA2 tile kernel's unchecked last-tile load can read up to nbatch_fa - 1 rows past an
     // operand, so on RDNA2 the converted F16 scratch reserves a guard tail after each one (see
     // ggml_cuda_flash_attn_ext_get_f16_extra_data).  Every other backend keeps its allocation.
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =

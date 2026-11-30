@@ -33,6 +33,7 @@
 //             lumps -- 0.75 GiB at <= 65536 cells up to 1.75 GiB at 262144 on the field config
 //             (2026-11-04, gfx1201, Flash-Next GSQ-RCO IQ3_S + its shared MTP head, `-ub 4096`, q8_0 KV,
 //             per device) -- so the estimate uses the measured 768 MiB FLOOR, not a flat tier.
+//   slack   : the draft's own load/steady transients, measured at ~135 MiB -> 192 MiB.
 //
 // Calibration (2026-10-17, gfx1201, `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, qwen4exp MTP head,
 // q8_0 KV): weights 2 647 (GGUF) + kv 300/459 (this function, `-c 131072`/`-c 204800`) + compute 1 024 +

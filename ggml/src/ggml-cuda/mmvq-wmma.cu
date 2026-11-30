@@ -7,6 +7,8 @@
 // the tensor cores, so the cost is nearly flat in the column count.
 //
 // SCOPE: this is an OPT-IN kernel family (`--wmma-verify off|auto|N`, alias GGML_CUDA_WMMA_MMVQ, default
+// OFF) and it is WIDTH-SPLIT BY DESIGN: 1 column keeps the K-split kernel, N..8 columns take this one. That
+// breaks GREEDY-PURITY.md invariant 1 (decode and verify of the same state must take the same kernel) and the
 // delivery's byte-identical greedy contract, so it is off by default and NOTHING of the default path
 // changes while it is off; see GREEDY-PURITY.md and ENVIRONMENT.md for the exception and its numbers.
 //
@@ -115,6 +117,7 @@ static __device__ __forceinline__ uint32_t sext6(const uint32_t v) {
 struct Q4K {
     static constexpr int BB = 144, RB = BB, XL = 2;
     struct Regs { uint4 q[4]; uint4 hdr; };
+    static __device__ __forceinline__ void load(Regs & R, const uint8_t * b, const int g) {
         R.hdr = *(const uint4 *) b;
 #pragma unroll
         for (int p = 0; p < 4; ++p) R.q[p] = *(const uint4 *) (b + 16 + p*32 + g*16);
@@ -146,6 +149,7 @@ struct Q4K {
 struct Q5K {
     static constexpr int BB = 176, RB = BB, XL = 2;
     struct Regs { uint4 q[4]; uint4 h; uint4 hdr; };
+    static __device__ __forceinline__ void load(Regs & R, const uint8_t * b, const int g) {
         R.hdr = *(const uint4 *) b;
         R.h   = *(const uint4 *) (b + 16 + g*16);
 #pragma unroll
@@ -179,6 +183,7 @@ struct Q5K {
 struct Q6K {
     static constexpr int BB = 210, RB = BB, XL = 1;
     struct Regs { uint2 la[4], lb[4], ha[2], hb[2]; uint4 sc; uint32_t dd; };
+    static __device__ __forceinline__ void load(Regs & R, const uint8_t * b, const int g) {
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
 #pragma unroll
@@ -222,6 +227,7 @@ struct Q6K {
 struct IQ4XS {
     static constexpr int BB = 136, RB = BB, XL = 1;
     struct Regs { uint2 q[8]; uint2 hdr; };
+    static __device__ __forceinline__ void load(Regs & R, const uint8_t * b, const int g) {
         R.hdr = *(const uint2 *) b;
 #pragma unroll
         for (int j = 0; j < 8; ++j) R.q[j] = *(const uint2 *) (b + 8 + j*16 + g*8);
@@ -264,6 +270,7 @@ struct IQ4XS {
 struct Q80 {
     static constexpr int BB = 272, RB = 34, XL = 1;
     struct Regs { uint2 qa[8], qb[8]; uint32_t dd[8]; };
+    static __device__ __forceinline__ void load(Regs & R, const uint8_t * b, const int g) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const uint8_t * p = b + j*34 + 2;
@@ -300,8 +307,10 @@ static __global__ void mmvq_wmma(const uint8_t * __restrict__ vx, const block_q8
     float acc[8] = {0.0f};
     int s = wave;
     typename F::Regs cur, nxt;
+    if (s < nsb) F::load(cur, row + (int64_t) s*F::BB, g);
     while (s < nsb) {
         const int sn = s + WAVES;
+        if (sn < nsb) F::load(nxt, row + (int64_t) sn*F::BB, g);
         F::compute(cur, s, lane, y, stride_col_y, N, acc);
         cur = nxt; s = sn;
     }

@@ -56,6 +56,7 @@ uint8_t * llama_context::state_stage(size_t size) {
             return nullptr;
         }
         // census (LLAMA_STATE_TIMING): WHICH allocation the batched state copy reads into.  Every device's pinned
+        // host buffer type is named the same (`ROCm_Host`), so the DEVICE is the load-bearing field: under `-sm
         // tensor` this names simple device 0, i.e. one device's allocation read by all of them -- the destination
         // shape r379-wip measured at 313 ms of enqueue, and what wip/state-stage-per-device/ replaces with one
         // region per device (so this line is also how the new path proves it ran).

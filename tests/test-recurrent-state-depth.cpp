@@ -24,12 +24,11 @@
 
 static llama_context * make_ctx(
         const common_params & params, llama_model * model,
-        uint32_t n_rs_seq, uint32_t n_rs_batch, uint32_t n_ubatch,
+        uint32_t n_rs_seq, uint32_t n_ubatch,
         uint32_t n_seq_max, uint32_t n_ctx) {
     auto cparams = common_context_params_to_llama(params);
     cparams.n_seq_max  = n_seq_max;
     cparams.n_rs_seq   = n_rs_seq;
-    cparams.n_rs_batch = n_rs_batch;
     cparams.n_ctx      = n_ctx;
     cparams.n_batch    = n_ctx;
     cparams.n_ubatch   = n_ubatch;
@@ -75,14 +74,14 @@ static std::vector<llama_token> make_tokens(
 static double run_case(
         const common_params & params, llama_model * model, llama_context * ctx_tok,
         const llama_vocab * vocab,
-        uint32_t n_rs_seq, uint32_t n_rs_batch, uint32_t n_ubatch,
+        uint32_t n_rs_seq, uint32_t n_ubatch,
         uint32_t n_tokens, uint32_t n_rollback, bool verbose, bool * refused_out = nullptr) {
     const int n_vocab = llama_vocab_n_tokens(vocab);
 
     std::vector<llama_token> toks = make_tokens(ctx_tok, vocab, n_tokens, (uint32_t) n_vocab);
 
-    llama_context * ctx_roll = make_ctx(params, model, n_rs_seq, n_rs_batch, n_ubatch, 1, 512);
-    llama_context * ctx_ref  = make_ctx(params, model, n_rs_seq, n_rs_batch, n_ubatch, 1, 512);
+    llama_context * ctx_roll = make_ctx(params, model, n_rs_seq, n_ubatch, 1, 512);
+    llama_context * ctx_ref  = make_ctx(params, model, n_rs_seq, n_ubatch, 1, 512);
     if (ctx_roll == nullptr || ctx_ref == nullptr) {
         fprintf(stderr, "  [%s] failed to init contexts\n", __func__);
         if (ctx_roll) llama_free(ctx_roll);
@@ -134,8 +133,8 @@ static double run_case(
     }
 
     if (verbose) {
-        fprintf(stderr, "  n_rs_seq=%2u n_rs_batch=%2u n_ub=%4u n_tokens=%3u rollback=%2u -> max diff %g\n",
-                n_rs_seq, n_rs_batch, n_ubatch, n_tokens, n_rollback, diff_max);
+        fprintf(stderr, "  n_rs_seq=%2u n_ub=%4u n_tokens=%3u rollback=%2u -> max diff %g\n",
+                n_rs_seq, n_ubatch, n_tokens, n_rollback, diff_max);
     }
 
     llama_free(ctx_roll);
@@ -149,6 +148,7 @@ static double run_case(
 // sequence's rollback must keep its snapshot planes.  build_rs relocates the
 // extra states (the cells inside [head, head+n_rs) that no sequence of this
 // ubatch uses) by copying plane 0 only, so a moved cell's planes 1..n_rs_seq
+// stay at the old index and are overwritten by the cells that take their
 // place.  With n_seq_max = 3 and 3 resident sequences, a batch of
 // [seq 0, seq 2] spans cells 0..2, and find_slot swaps seq 1 (cell 1) with
 // seq 2 (cell 2): seq 1 becomes the extra state, its snapshots are read from
@@ -159,11 +159,10 @@ static double run_case(
 //
 // Both arms must produce identical logits for the rolled-back sequence.
 static llama_context * make_ctx_seq( const common_params & params, llama_model * model,
-        uint32_t n_rs_seq, uint32_t n_rs_batch, uint32_t n_ubatch) {
+        uint32_t n_rs_seq, uint32_t n_ubatch) {
     auto cparams = common_context_params_to_llama(params);
     cparams.n_seq_max  = 3;
     cparams.n_rs_seq   = n_rs_seq;
-    cparams.n_rs_batch = n_rs_batch;
     cparams.n_ctx      = 512;
     cparams.n_batch    = 512;
     cparams.n_ubatch   = n_ubatch;
@@ -205,7 +204,7 @@ static std::vector<float> run_moved_cell(
     std::vector<llama_token> pool = make_tokens(ctx_tok, vocab, 64, (uint32_t) n_vocab);
     auto tok = [&](uint32_t i, uint32_t s) { return pool[(i + 7u*s) % pool.size()]; };
 
-    llama_context * ctx = make_ctx_seq(params, model, n_rs_seq, n_rs_seq + 1, 32);
+    llama_context * ctx = make_ctx_seq(params, model, n_rs_seq, 32);
     if (ctx == nullptr) {
         return none;
     }
@@ -294,11 +293,10 @@ int main(int argc, char ** argv) {
     // accept path for depth n_max = n_rs_seq.
     fprintf(stderr, "=== Phase A: verify-batch shape (n_tokens = n_rs_seq+1) ===\n");
     for (uint32_t n_rs_seq = 1; n_rs_seq <= 15; ++n_rs_seq) {
-        const uint32_t n_rs_batch = n_rs_seq + 1;
         const uint32_t n_tokens   = n_rs_seq + 1;
         int fail_a = 0;
         for (uint32_t r = 1; r <= n_rs_seq; ++r) {
-            const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, n_rs_batch, 32, n_tokens, r, false);
+            const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, 32, n_tokens, r, false);
             if (d < 0 || d > eps) {
                 fprintf(stderr, "FAIL A: n_rs_seq=%u rollback=%u max diff=%g\n", n_rs_seq, r, d);
                 ++fail_a;
@@ -308,41 +306,38 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "  n_rs_seq=%2u verify shape: %s\n", n_rs_seq, fail_a ? "FAIL" : "PASS");
     }
 
-    // Phase B: a batch deeper than K = n_rs_seq + 1.  The rollback bound is upstream's
-    // (#31368): rs_max = min(n_seq_tokens, n_rs_seq) for a ubatch of n_seq_tokens tokens, and
-    // 0 when the ubatch is longer than n_rs_seq + 1 -- a batch that long only guarantees its final
-    // state, so every rollback into it must be REFUSED.  (The delivery's own ubatch tracker used to
-    // allow a rollback up to n_rs_batch tokens, which is where the deep-draft verify batch lived;
-    // that relaxation went with the tracker -- see wip/upstream-rebase-261108, rung R04, D4.)
+    // Phase B: a batch deeper than the pending capacity, n_tokens > n_rs_seq + 1.  The replay engine
+    // keeps no pending columns for such a batch (find_slot(): rs_pend is only set for 2..n_rs_seq + 1
+    // tokens), so a batch that long cannot be rolled back into at all and every rollback into it must be
+    // REFUSED.  (The deleted snapshot engine carried a separate, wider `n_rs_batch` bound here; TODO #401.)
     fprintf(stderr, "=== Phase B: deeper than K (n_tokens > n_rs_seq+1) refuses every rollback ===\n");
     for (uint32_t n_rs_seq = 7; n_rs_seq <= 15; n_rs_seq += 4) {
         const uint32_t K = n_rs_seq + 1;
         for (uint32_t extra = 1; extra <= 16; extra += 5) {
-            const uint32_t n_rs_batch = K + extra;
-            const uint32_t n_tokens   = n_rs_batch;
+            const uint32_t n_tokens = K + extra;
             int fail_b = 0;
             for (uint32_t r = 1; r <= n_rs_seq; ++r) {
                 bool refused = false;
-                const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, n_rs_batch, 32,
+                const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, 32,
                                           n_tokens, r, false, &refused);
                 if (d >= 0 || !refused) {
-                    fprintf(stderr, "FAIL B: n_rs_seq=%u n_rs_batch=%u n_tokens=%u rollback=%u was NOT refused (d=%g)\n",
-                            n_rs_seq, n_rs_batch, n_tokens, r, d);
+                    fprintf(stderr, "FAIL B: n_rs_seq=%u n_tokens=%u rollback=%u was NOT refused (d=%g)\n",
+                            n_rs_seq, n_tokens, r, d);
                     ++fail_b;
                 }
             }
             n_fail += fail_b;
-            fprintf(stderr, "  n_rs_seq=%2u n_rs_batch=%2u n_tokens=%2u: %s\n",
-                    n_rs_seq, n_rs_batch, n_tokens, fail_b ? "FAIL" : "PASS");
+            fprintf(stderr, "  n_rs_seq=%2u n_tokens=%2u: %s\n",
+                    n_rs_seq, n_tokens, fail_b ? "FAIL" : "PASS");
         }
     }
 
-    // Phase C: a find_slot-moved cell keeps its rollback snapshots.  The two arms
+    // Phase C: a find_slot-moved cell keeps its pending columns.  The two arms
     // differ only in whether seq 1's cell is relocated between its verify batch and
     // the rollback (one batch of [seq 0, seq 2] vs the same two tokens decoded one
     // at a time), so their logits must match.
     {
-        fprintf(stderr, "=== Phase C: snapshots of a moved cell (3 sequences) ===\n");
+        fprintf(stderr, "=== Phase C: a moved cell keeps its pending columns (3 sequences) ===\n");
         for (uint32_t n_rs_seq = 1; n_rs_seq <= 8; n_rs_seq *= 2) {
             int fail_c = 0;
             for (uint32_t r = 1; r <= n_rs_seq; ++r) {

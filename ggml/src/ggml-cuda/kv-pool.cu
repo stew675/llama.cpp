@@ -27,6 +27,7 @@
 //
 // THE PHASES, and why they are separate kernels
 //   1 MARK   every page this launch's selection already holds resident (`use[slot] = epoch`) and list the
+//            pages the batch just wrote (they are marked too, so no claim can take their slot).
 //   2 CLAIM  one slot per MISSING BLOCK -- deduplicated here, because two properties have to hold at once
 //            and a single pass over the ids cannot give both: a slot may only be taken from a page this
 //            launch does not use, and the number of slots handed out in one launch must stay under
@@ -123,6 +124,8 @@ static __global__ void kv_pool_claim_kernel(
 
     const int old = atomicCAS(&tbl[blk], -1, -2);
     if (old == -1 && tbl[blk] == -2) {
+        // this thread is the block's leader: take a slot.  A slot phase 1 marked is a page THIS launch
+        // reads, so it must not be evicted; the cursor is monotone, so the claims of one launch take
         // distinct slots as long as it hands out fewer than n_pages of them (the caller sizes the pool
         // for one launch's DISTINCT block count, and this is where that count is realised).
         int cand = 0;

@@ -37,6 +37,7 @@
 #define TQ_MMA_BM      (16*TQ_MMA_WARPS) // MMA kernel: weight rows per thread block
 #define TQ_MMA_BN      16         // MMA kernel: src1 columns per thread block
 
+// Weight blocks the small-batch and vec kernels load ahead: more only crowds the caches (TQ1_0 has more decoding to cover).
 template <ggml_type type> static constexpr __device__ int tq_unroll() { return type == GGML_TYPE_TQ1_0 ? 2 : 1; }
 
 // src1 as quantize_row_q8_K_ref quantizes it, stored lane-major: q[32L + 4k + r] is value 32k + 4L + r, bsum[L] the sum of
@@ -621,6 +622,7 @@ static void ggml_cuda_mul_mat_tq_vec_launch(ggml_backend_cuda_context & ctx, con
     const ggml_tensor * dst  = mm[0];
     const int nb   = src0->ne[0]/QK_K;
     const int rows = glu ? a.row_end[0] : a.row_end[n - 1];
+    // the thread blocks take turns on the row groups, so that fewer of them quantize src1
     const int  rows_f = TQ_VEC_THREADS/TQ_LANES;
     const int  nsm    = ggml_cuda_info().devices[ctx.device].nsm;
     const dim3 grid(std::min((rows + rows_f - 1)/rows_f, TQ_VEC_BPSM*nsm), 1, src1->ne[2]*src1->ne[3]);

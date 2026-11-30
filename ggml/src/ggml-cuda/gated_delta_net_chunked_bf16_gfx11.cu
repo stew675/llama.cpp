@@ -59,6 +59,7 @@
 //          convention: A_sc[((chunk*64 + r)*H + h)*64 + c].
 //
 // The v-head h reads q/k from k-head h % H_k (llama.cpp's GQA mapping) and g/beta from h.
+// Geometry is fixed to the target model: BT=64, KD=VD=S_v=128. Other S_v take the fp32 path.
 // ---------------------------------------------------------------------------------------------
 
 #include "gated_delta_net_chunked.cuh"

@@ -721,6 +721,7 @@ struct common_params {
     // `--kv-attendance-pool` (the `--kv-region-pool` spelling is kept as an alias): the ATTENDANCE POOL --
     // the attention KV as an AUTHORITATIVE pinned host MIRROR plus a compact device pool of indexer pages
     // that the sparse QSA decode arm resolves through.  0 = off, non-zero = on.  Only a qwen4exp trunk cache
+    // can take it (its decode read is the sparse QSA arm).  The pool's SIZE is derived from the model (one
     // decode band of the indexer working set, `indexer_top_k x QSA_DECODE_BAND`), so a legacy numeric value
     // is accepted for compatibility and ignored -- the size is not a user knob (TODO #313, closed r247).
     int32_t kv_region_pool = 0;
@@ -1181,6 +1182,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
+    // `preload_draft`: load the draft model BEFORE the target context (the slab then measures its resident
     // footprint instead of predicting it).  Only a caller that goes on to create the speculative context
     // should set it -- otherwise the draft would be loaded and never used.
     common_init_result(common_params & params, bool model_only = false, bool preload_draft = false);

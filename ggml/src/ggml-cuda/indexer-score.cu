@@ -153,6 +153,7 @@ static __global__ void indexer_score_kernel(
     // --- raw pool -> norm -> rope passes (dead/spare + not-yet-filled rows, as before) --
     const bool derived_row = P != nullptr && b < LIM[n_stream + s];
     if (derived_row) {
+        // idx_dim (128) < BLOCK (256): threads [0, idx_dim) load one element each
         if (tid < idx_dim) {
             vec[tid] = *(const float *) (P + (int64_t) s * nb2P + (int64_t) b * nb1P + (int64_t) tid * nb0P);
         }

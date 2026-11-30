@@ -307,6 +307,14 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
+
+    // where the target's speculative checkpoints of this slot live (LLAMA_SERVER_SPEC_CKPT_DEVICE): 0 not decided yet,
+    // 1 device memory, -1 host memory; decided at the slot's first one and kept (a checkpoint is restored with the flags it
+    // was saved with, and the context keeps the slot's device buffer)
+    int spec_ckpt_device = 0;
+
+    // n_tokens of the context checkpoint this task restored, while nothing has been decoded since (-1: none)
+    int64_t n_tokens_ckpt_restored = -1;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
@@ -427,6 +435,11 @@ struct server_slot {
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
 
+    // WIP r42: MoE expert-cache arena counters at the end of the previous turn, for the per-turn decode
+    // hit-rate line (the counters are process-global; `mutable` because print_timings() is const)
+    mutable int64_t moe_hits_prev   = 0;
+    mutable int64_t moe_misses_prev = 0;
+
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
@@ -438,6 +451,8 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+
+        n_tokens_ckpt_restored = -1;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -632,6 +647,7 @@ struct server_slot {
                     add_ok &= batch.add_embd(id, inp_embd.data() + (size_t) i * batch.n_embd, pos, i == n_rows - 1, false);
                     if (i < n_rows - 1) {
                         prompt.tokens.push_back(tok_track);
+                    }
                 }
                 if (audio_stream) {
                     inp_embd.clear(); // rows are consumed, the next step produces new ones
@@ -821,6 +837,25 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        // WIP r42: the MoE expert-cache arena's decode hit rate for this turn (logged at the same level
+        // as the MTP acceptance line above).  The arena is active only with host-resident MoE experts.
+        {
+            int64_t moe_hits = 0, moe_misses = 0, moe_arena = 0;
+            if (ctx_tgt != nullptr &&
+                    llama_moe_cache_stats(llama_get_model(ctx_tgt), &moe_hits, &moe_misses, &moe_arena)) {
+                const int64_t d_hits   = moe_hits   - moe_hits_prev;
+                const int64_t d_misses = moe_misses - moe_misses_prev;
+                const int64_t d_total  = d_hits + d_misses;
+                if (d_total > 0) {
+                    SLT_INF(*this, "  MoE arena = %0.4f (%5lld hit / %5lld reaches this turn), arena %.1f MiB\n",
+                            (double) d_hits / (double) d_total, (long long) d_hits, (long long) d_total,
+                            (double) moe_arena / (1024.0 * 1024.0));
+                }
+                moe_hits_prev   = moe_hits;
+                moe_misses_prev = moe_misses;
+            }
+        }
     }
 
     json to_json(bool only_metrics = false) const {
@@ -1130,7 +1165,295 @@ private:
 
     int n_empty_consecutive = 0;
 
+    // LLAMA_SERVER_PREFILL_FAIR (on unless 0): give the slots that have prompt tokens a max-min fair share of
+    // the batch window instead of letting the lowest slot fill n_batch first.  Every active prompt is then
+    // admitted to every step, and a slot that needs less than its share returns the difference to the pool,
+    // which is redistributed among the slots that can still use it.  A kill-switch for bisection, not an
+    // opt-in: the share is measured to cost no throughput (a second sequence in the batch is free).
+    const bool prefill_fair = [] {
+        const char * e = getenv("LLAMA_SERVER_PREFILL_FAIR");
+        return e == nullptr || atoi(e) != 0;
+    }();
+
+    // `-ib` / `--interactive-batch-size` (env form `LLAMA_ARG_INTERACTIVE_BATCH_SIZE`; the legacy
+    // `LLAMA_SERVER_PREFILL_CHUNK` env var is the option's deprecated alias, still read, with one WARN): the
+    // prompt tokens admitted per step WHILE a decoder is waiting (some slot owes a decode token).  This is the
+    // bound on a decoding slot's inter-token latency and on the worst-case wait for a request arriving behind a
+    // running prompt, because a batch is assembled once per step and cannot be joined mid-flight.  A step with
+    // NOTHING decoding takes the whole window (n_batch) instead: with no decoder waiting the cap bounds
+    // nothing, and below `n_ubatch` it is strictly dominated anyway (the step still issues one
+    // `llama_process()` and the same kernel launches, so it re-pays the step's fixed cost for no fewer
+    // launches).  That fixed cost is what decides the trade and it is shape-dependent -- ~2 ms on a dense
+    // model on one GPU, ~196 ms on a PLE-on-CPU + host-expert + attendance-pool shape (fitted from
+    // llama-benchy: 128 steps of 512 tok cost 45.1 s against 4 steps of 16384 at 21.6 s for the same 65536
+    // tokens), which is why an unconditioned cap cost the field shape half of its uncontended prefill (1454 vs
+    // 3036 t/s on the same 65536 tokens).  So this is an interactivity knob, not a throughput one: `-ub` at or
+    // above n_batch makes it a no-op, and a cheap decoder bound still requires lowering `-ub` as well, which is
+    // the honest coupling.  -1 = one `n_ubatch` (the default), 0 = no bound, N = explicit.  Resolved in
+    // resolve_prefill_admission(): the member initializers here run before load_model() copies the parsed
+    // params in, so this cannot read params_base.
+    int32_t prefill_chunk = -1;
+
+    // LLAMA_SERVER_PREFILL_SKEW (default 1 = off): weight the slot with the SHORTEST remaining prompt this
+    // many times against the others.  >1 is a tunable droop from the max-min fair share toward
+    // shortest-remaining-first: the shortest answers and finishes sooner, every other slot still advances on
+    // every step (and so still gives feedback), and the rest accelerate as slots retire.  Any value >= 1 keeps
+    // starvation impossible.  1 is the plain max-min share and allocates EXACTLY what it did before this knob
+    // existed, so the equal-share measurements stay valid.
+    const int32_t prefill_skew = [] {
+        const char * e = getenv("LLAMA_SERVER_PREFILL_SKEW");
+        if (e == nullptr) {
+            return 1;
+        }
+        const int v = atoi(e);
+        return v < 1 ? 1 : v > 64 ? 64 : v;
+    }();
+
+    // LLAMA_SERVER_PREFILL_DUTY (0/1 = off, K > 1 = one prefill step every K steps at most): the other steps,
+    // up to K-1 of them, admit NO prompt tokens, so they are decode-only.  A decoding slot's rate is
+    // 1/step_time, and a step that carries prompt tokens is the slow one, so a burst of decode-only steps
+    // followed by one prefill step gives the decoder K-1 tokens at the decode-only step time instead of one
+    // token per prefill step.  The cost is the prefill's own wall time, so the burst is BOUNDED: the deferral
+    // stops as soon as the idle time accumulated since the last prefill step reaches that step's own duration
+    // (measured, no model knowledge), which holds the stretch of a concurrent prefill under ~2x.  Without the
+    // bound the stretch is `1 + (K-1) * decode_step / prefill_step`, which measured 1.1x on the field shape
+    // (one 16k step, 15 ms decode steps) but 3.0x on a dense 4B at a 512-token chunk -- and 16x on a shape
+    // whose decode step is as slow as its prefill step.  Never defers into an EMPTY batch: a step with no
+    // decode work prefills immediately, so an idle server (or one prompt arriving with nothing decoding) is
+    // untouched and the tick does not advance.
+    const int32_t prefill_duty = [] {
+        const char * e = getenv("LLAMA_SERVER_PREFILL_DUTY");
+        if (e == nullptr) {
+            return 16; // default ON: the bound above is what makes it safe on every shape
+        }
+        const int v = atoi(e);
+        return v < 2 ? 0 : (v > 1024 ? 1024 : v);
+    }();
+
+    int32_t prefill_idle_steps = 0;     // decode-only steps since the last prefill step
+    int64_t prefill_idle_us    = 0;     // their accumulated wall time: the prefill's stretch
+    int64_t prefill_step_us    = 0;     // the last prefill step's wall time: the stretch budget
+    int64_t prefill_step_start = 0;     // start of the step being assembled
+    bool    prefill_step_prev  = false; // the step that just finished carried prompt tokens
+    bool    prefill_idle_prev  = false; // the previous step was a deferred (decode-only) step
+
+    // rotating start for the fair-share walk, so the tie-break is not always slot 0
+    int32_t slot_next = 0;
+
     std::unique_ptr<server_prompt_cache> prompt_cache;
+
+    // LLAMA_SERVER_KV_ADMIT (on unless 0): with a unified KV cache, admit a task only when the cells the running
+    // slots hold, plus this prompt, plus a generation reserve for each of them, fit the context -- otherwise defer
+    // it, through the scheduler's refusal, so it travels the stock "no slot -> defer" path and the stock release
+    // wake re-offers it, instead of launching it into a cache that the prompts already running will need.  Without
+    // the check both prompts prefill side by side until the cache is full, and the decode retry loop can only clear
+    // IDLE slots (try_clear_idle_slots skips a processing one), so it halves n_batch until a RUNNING slot fails
+    // mid-generation: HTTP 500 "Context size has been exceeded." (measured), or with a speculator "speculative
+    // batch index N is not inside the current sub-batch".  This is a PRE-LAUNCH veto: once launch_slot_with_task()
+    // has run, the prompt is committed and there is no later point at which the request can be held back.  Inert
+    // without `--kv-unified` (a per-slot cache gives every slot its own room, so no slot can take another's cells),
+    // and for a parent task (its children are launched together and a child's prompt is the parent's).
+    const bool kv_admit = [] {
+        const char * e = getenv("LLAMA_SERVER_KV_ADMIT");
+        return e == nullptr || atoi(e) != 0;
+    }();
+
+    // LLAMA_SERVER_KV_ADMIT_RESERVE (cells; -1 = the default, resolved once the context exists): the room reserved
+    // for each admitted request's REPLY on top of its prompt.  The default is min(n_ctx / n_parallel, n_ctx_slot())
+    // -- the per-sequence share a NON-unified cache would give each slot -- so a unified cache admits, and keeps
+    // admitting, as many concurrent requests as its slots were promised room for, and the request that could not
+    // finish its reply beside the others is the one that waits.  A request's own n_predict caps its reserve further
+    // (`n_predict: 32` reserves 32 cells, not a whole share); -1 ("as many as the context allows") reserves in full.
+    // The reserve is an ADMISSION heuristic, not a bound: a reply that grows past it can still fill the cache and
+    // fail the way it did before -- unless the reply is ended first, below.
+    int32_t kv_admit_reserve = [] {
+        const char * e = getenv("LLAMA_SERVER_KV_ADMIT_RESERVE");
+        return e == nullptr ? -1 : std::max(0, atoi(e));
+    }();
+
+    // LLAMA_SERVER_KV_FULL_STOP (on unless 0): with a unified KV cache, a reply that outgrows its admission reserve
+    // no longer fails the decode.  Before a step, the generating slots' next tokens (1 + the draft) must fit in the
+    // free cells: idle slots are cleared first, and if that is not enough the generating slot that has generated the
+    // most ends with a length stop (finish_reason "length"; every token it produced was already sent).  The step's
+    // prompt tokens are capped to the cells left after that (idle slots' cells count as room: the decode retry clears
+    // them), so the batch fits and is not split below the MTP verify width -- the split is what raised the exceptions.
+    // Without it a reply that outgrew its reserve answered HTTP 500 "Context size has been exceeded." when the cache
+    // filled, and with a speculator "speculative batch index N is not inside the current sub-batch" (the limit the
+    // KV admission above leaves: it is a PRE-LAUNCH veto and a reply can grow past its reserve; contributor PR #372).
+    // A prompt still prefilling keeps the cells it holds: when its next chunk leaves no room for the decode tokens,
+    // the next step ends a reply (so with LLAMA_SERVER_KV_ADMIT=0 the reply that loses is the one that started last).
+    // Off while an n_cmpl parent or child is processing (they share their prefix cells through seq_cp, which the
+    // per-slot count would double), so such a request falls back to the retry path above.
+    const bool kv_full_stop = [] {
+        const char * e = getenv("LLAMA_SERVER_KV_FULL_STOP");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    // cells left for this step's prompt tokens after the generating slots (-1: no cap)
+    int64_t kv_free_step = -1;
+
+    // LLAMA_SERVER_LAZY_IDLE_SLOTS (on unless 0): with a unified KV cache, an idle slot keeps its context when a new task
+    // starts and is saved to the prompt cache and cleared only once the KV cache runs out of room, so conversations that
+    // take turns on their own slots do not copy their whole state to host memory and back on every switch
+    const bool lazy_idle_slots = [] {
+        const char * e = getenv("LLAMA_SERVER_LAZY_IDLE_SLOTS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+
+    // LLAMA_SERVER_PARK_IDLE_SLOTS (on unless 0, with the lazy idle slots above): when a task starts, the resident idle
+    // slots are parked at the top of the KV cache (llama_memory_seq_park, a device copy) and the slots that run are moved
+    // to the low cells.  A sequence that runs alone then sits in the same cells and attends over the same range as when
+    // the idle slots are saved and cleared, so its output no longer depends on which other conversations stay resident.
+    // An idle slot that cannot be parked is saved to the prompt cache and cleared, as without lazy idle slots.  A KV cache
+    // that does not support parking at all (a sliding window, cells shared with a draft model, no flash attention) keeps the
+    // lazy idle slots as they are (park_supported).
+    const bool park_idle_slots = [] {
+        const char * e = getenv("LLAMA_SERVER_PARK_IDLE_SLOTS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    int park_supported = -1; // -1: not asked yet
+
+    // LLAMA_SERVER_CKPT_REUSE (on unless 0): a context checkpoint is not saved again at the position it was just restored
+    // from, and the buffers of dropped checkpoints are kept for the next one of the same size, so a prompt that resumes
+    // from a checkpoint does not allocate and fault in fresh buffers of the recurrent state's size (150 MiB on
+    // Qwen3.8-27B) before its first token
+    const bool ckpt_reuse = [] {
+        const char * e = getenv("LLAMA_SERVER_CKPT_REUSE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+
+    std::vector<common_state_data> ckpt_spare;
+
+    // LLAMA_SERVER_SPEC_CKPT_DEVICE: where the target's speculative checkpoint is kept -- the one saved before a verify
+    // whose draft is longer than n_rs_seq (a recurrent or hybrid target: any n-gram draft longer than the rollback window,
+    // i.e. --spec-ngram-mod-n-max against --spec-draft-n-max) and overwritten by the next.  The same state costs
+    // Qwen3.8-27B's 150 MiB: in host memory a save is ~4 ms on this box and ~16 ms on the submitter's, and with
+    // LLAMA_STATE_SEQ_FLAGS_ON_DEVICE (one staging buffer per slot, kept and reused by the context) a save and a restore
+    // are device copies of the same bytes (~0.15 ms for 150 MiB), so the saved time is the host copy, i.e. as much as the
+    // host CPU is slow.  Device memory when the target is on exactly one GPU, its state is offloaded and, at the slot's
+    // first checkpoint, that GPU has the state's size plus SPEC_CKPT_DEVICE_HEADROOM free (the staging buffer is allocated
+    // later, after an expert-cache arena or other caches took the GPU, and a failed allocation inside the io class aborts);
+    // otherwise host memory as before.  Logged once per slot.  LLAMA_SERVER_SPEC_CKPT_DEVICE=0: host memory always.
+    // Context checkpoints are not touched.
+    //
+    // INVARIANT for the device arm: it is NOT a byte image.  The checkpoint's metadata (the io header, the cell ranges) is
+    // written into `data_tgt`, but the payload goes into the context's per-seq staging buffer (llama_context::mem_storage),
+    // keyed by seq id, which the next save overwrites and the restore copies back into the live cells.  So a save must be
+    // restored before the next save for the same sequence -- the speculative path does exactly that (a draft round saves
+    // once and only ever restores that save, including the replay rounds, which save nothing) -- and a checkpoint must not
+    // outlive a stage re-allocation.  A host-flagged save (a context checkpoint, the prompt cache) does not touch the
+    // stage, so those may interleave freely.  Saving one of these into anything persistent (a file, the prompt cache) would
+    // restore whatever the stage holds at load time, not the saved state.
+    const bool spec_ckpt_device = [] {
+        const char * e = getenv("LLAMA_SERVER_SPEC_CKPT_DEVICE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    static constexpr size_t SPEC_CKPT_DEVICE_HEADROOM = 512ull << 20;
+
+    // the one GPU the target runs on, nullptr when there are several (a split model) or none
+    ggml_backend_dev_t spec_ckpt_gpu() const {
+        std::vector<ggml_backend_dev_t> gpus;
+        auto add = [&](ggml_backend_dev_t d, enum ggml_backend_dev_type type) {
+            if (d != nullptr && ggml_backend_dev_type(d) == type) {
+                gpus.push_back(d);
+            }
+        };
+        for (enum ggml_backend_dev_type type : { GGML_BACKEND_DEVICE_TYPE_GPU, GGML_BACKEND_DEVICE_TYPE_IGPU }) {
+            if (!params_base.devices.empty()) {
+                for (ggml_backend_dev_t d : params_base.devices) {
+                    add(d, type);
+                }
+            } else {
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    add(ggml_backend_dev_get(i), type);
+                }
+            }
+            if (!gpus.empty()) {
+                break;
+            }
+        }
+        if (params_base.split_mode == LLAMA_SPLIT_MODE_NONE && params_base.main_gpu >= 0 && params_base.main_gpu < (int) gpus.size()) {
+            return gpus[params_base.main_gpu];
+        }
+        return gpus.size() == 1 ? gpus[0] : nullptr;
+    }
+
+    // the flags to save the slot's next target checkpoint with (decides the slot's memory at its first one)
+    llama_state_seq_flags spec_ckpt_save_flags_tgt(server_slot & slot) {
+        if (slot.spec_ckpt_device == 0) {
+            bool dev = false;
+            if (spec_ckpt_device) {
+                // the state must actually be in device memory: with --no-kv-offload (or -ngl 0) the recurrent/attention
+                // state lives in a host buffer, so the device io class would allocate its staging buffer on the CPU buft
+                // and copy host-to-host, and the free-VRAM test below would be about a GPU this context does not use
+                const bool state_on_device = !params_base.no_kv_offload && params_base.n_gpu_layers != 0;
+                ggml_backend_dev_t gpu = state_on_device ? spec_ckpt_gpu() : nullptr;
+                if (gpu == nullptr) {
+                    SLT_INF(slot, "%s\n", state_on_device
+                            ? "speculative checkpoints of the target in host memory: the target is not on exactly one GPU"
+                            : "speculative checkpoints of the target in host memory: the context's state is not offloaded (--no-kv-offload / -ngl 0)");
+                } else {
+                    const size_t need = llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    size_t free = 0;
+                    size_t total = 0;
+                    ggml_backend_dev_memory(gpu, &free, &total);
+                    dev = free >= need + SPEC_CKPT_DEVICE_HEADROOM;
+                    SLT_INF(slot, "speculative checkpoints of the target in %s memory (%.1f MiB; %.1f MiB free on %s)\n",
+                            dev ? "device" : "host", need / 1048576.0, free / 1048576.0, ggml_backend_dev_name(gpu));
+                }
+            }
+            slot.spec_ckpt_device = dev ? 1 : -1;
+        }
+        return spec_ckpt_load_flags_tgt(slot);
+    }
+
+    // the flags the slot's target checkpoints were saved with
+    static llama_state_seq_flags spec_ckpt_load_flags_tgt(const server_slot & slot) {
+        return LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (slot.spec_ckpt_device > 0 ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0);
+    }
+
+    // Give a dropped checkpoint's state buffers back to the reuse pool.  A checkpoint is shared with the prompt
+    // cache (shared_ptr, upstream #30137), and emptying a shared object would corrupt the cached copy: a restore
+    // from it would then find a state-less checkpoint, believe it holds the position, and leave the KV cache with
+    // tokens the sequence asked to remove (measured: the state-pipe gate's fresh-reference request aborted in
+    // memory_seq_rm [5242, end)).  So only a uniquely-owned checkpoint is recycled.
+    void ckpt_recycle(const std::shared_ptr<const common_prompt_checkpoint> & ckpt_ptr) {
+        if (!ckpt_reuse || !ckpt_ptr || ckpt_ptr.use_count() > 1) {
+            return;
+        }
+        // upstream #32154 models a checkpoint as immutable once it is created (`shared_ptr<const ...>`, so the
+        // prompt cache can share it with the slot instead of copying it).  This is the one exception, and it does
+        // not break that rule: the guard above means the list being erased is the checkpoint's only owner, i.e. it
+        // is about to be destroyed, so neither a cached nor a shared copy can observe the moved-out buffers.
+        // The object itself is created non-const (std::make_shared), so dropping the const here is well defined.
+        common_prompt_checkpoint & ckpt = *std::const_pointer_cast<common_prompt_checkpoint>(ckpt_ptr);
+        for (auto * v : { &ckpt.data_tgt, &ckpt.data_dft }) {
+            if (v->empty()) {
+                continue;
+            }
+            if (ckpt_spare.size() < 4) {
+                ckpt_spare.push_back(std::move(*v));
+            } else {
+                auto it = std::min_element(ckpt_spare.begin(), ckpt_spare.end(),
+                        [](const auto & a, const auto & b) { return a.size() < b.size(); });
+                if (it->size() < v->size()) {
+                    *it = std::move(*v);
+                }
+            }
+            *v = {};
+        }
+    }
+
+    // a spare of exactly n bytes: no new allocation and no zero fill when the checkpoint is written into it
+    common_state_data ckpt_take(size_t n) {
+        for (auto it = ckpt_spare.begin(); it != ckpt_spare.end(); ++it) {
+            if (it->size() == n) {
+                common_state_data v = std::move(*it);
+                ckpt_spare.erase(it);
+                return v;
+            }
+        }
+        return {};
+    }
 
     server_metrics metrics;
 
@@ -1220,6 +1543,32 @@ private:
 
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
+    // Resolve the prompt-admission knobs once the parsed params are in hand.  The member initializers run at
+    // construction, BEFORE load_model() copies the caller's params into params_base, so anything that comes
+    // from a command-line option has to be resolved here.  Also the one place the legacy env aliases are read,
+    // so they can be reported once with the option that replaced them.
+    void resolve_prefill_admission() {
+        prefill_chunk = params_base.interactive_batch_size < -1 ? -1 : params_base.interactive_batch_size;
+
+        // the legacy env var is `-ib`'s deprecated alias: it only speaks when the option did not (it is named
+        // in shipped scripts and gate invocations, so it keeps working rather than breaking them)
+        const char * e = getenv("LLAMA_SERVER_PREFILL_CHUNK");
+        if (e != nullptr && e[0] != '\0') {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                if (params_base.interactive_batch_size_set) {
+                    SRV_WRN("%s\n", "LLAMA_SERVER_PREFILL_CHUNK is the deprecated alias of -ib/--interactive-batch-size and is IGNORED (the option was given)");
+                } else {
+                    SRV_WRN("%s\n", "LLAMA_SERVER_PREFILL_CHUNK is the deprecated alias of -ib/--interactive-batch-size; prefer -ib N");
+                }
+            }
+            if (!params_base.interactive_batch_size_set) {
+                prefill_chunk = std::max(0, atoi(e));
+            }
+        }
+    }
+
     bool load_model(common_params & params) {
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
@@ -1232,7 +1581,11 @@ private:
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
+        resolve_prefill_admission();
+
         const bool has_mmproj = !params.mmproj.path.empty();
+        const bool has_draft = params.speculative.has_dft() && params.speculative.uses_dft();
+        const bool spec_mtp = params_base.speculative.has_mtp();
         const bool has_spec = has_draft || spec_mtp;
 
         if (callback_state) {
@@ -1288,6 +1641,7 @@ private:
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
+                size_t total = 0;
                 for (auto & [dev, size] : mmproj_mem) {
                     total += size;
                 }
@@ -1317,6 +1671,7 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        llama_init = common_init_from_params(params_base, /*model_only =*/ false, /*preload_draft =*/ true);
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1356,6 +1711,7 @@ private:
                 params_dft.load_progress_callback           = load_progress_callback;
                 params_dft.load_progress_callback_user_data = &load_progress_spec;
 
+                spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt, llama_init->take_draft_model());
                 model_dft = spec_init->model();
                 ctx_dft   = spec_init->context();
 
@@ -1499,6 +1855,34 @@ private:
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
+
+        // KV admission: resolve the generation reserve now that the context exists, and hand the scheduler its
+        // oracle (a null predicate admits everything, which is what LLAMA_SERVER_KV_ADMIT=0 has to mean)
+        if (kv_admit_reserve < 0) {
+            const int64_t n_ctx_total = llama_n_ctx(ctx_tgt);
+            const int64_t n_share     = n_ctx_total / std::max(1, params_base.n_parallel);
+            kv_admit_reserve = (int32_t) std::max<int64_t>(1, std::min(n_share, (int64_t) n_ctx_slot()));
+        }
+        slot_sched.admit = kv_admit ? std::function<bool(const server_task &)>([this](const server_task & t) {
+            return kv_admit_ok(t);
+        }) : nullptr;
+        SRV_INF("KV admission: %s, reserve = %d cells/request, unified = %s\n",
+                kv_admit ? "on" : "off", kv_admit_reserve, params_base.kv_unified ? "true" : "false");
+
+        // LLAMA_SERVER_KV_FULL_STOP: the last resort when a reply outgrows its reserve anyway.  Printed because the
+        // behaviour it replaces is an HTTP 500, so a log has to say which arm ran; inert without a unified cache.
+        if (kv_full_stop && params_base.kv_unified) {
+            SRV_INF("%s", "KV full stop: on, a reply that no longer fits the cache ends with a length stop\n");
+        }
+
+        // the prompt admission policy, so a log always says which one ran (wip/session-scheduling)
+        // `chunk` is the cap on a step that carries decode work; a step with no decoder waiting takes the
+        // whole window (`no-decode = n_batch`), which is why the chunk is not a throughput setting.
+        SRV_INF("prefill admission: fair share = %s, chunk = %s, skew = %d, duty = %d, no-decode = n_batch\n",
+                prefill_fair ? "on" : "off",
+                prefill_chunk < 0 ? "n_ubatch" : prefill_chunk == 0 ? "off" : std::to_string(prefill_chunk).c_str(),
+                prefill_skew,
+                prefill_duty <= 1 ? 1 : prefill_duty);
 
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -1750,11 +2134,26 @@ private:
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
+                /* force_pure_content    */ params_base.force_pure_content_parser,
+                /* tool_text_protected   */ {},
+                /* tool_text_control     */ {},
                 /* json_schema           */ params_base.sampling.json_schema
             };
 
+            // the special-token strings kept as text in tool results and tool-call arguments, and the control-token
+            // strings kept as text in assistant text unless --special puts real ones there (oaicompat_chat_params_parse)
+            chat_params.tool_text_protected = server_tool_text_protected(vocab, chat_params.tmpls.get(), false);
+            if (!params_base.special) {
+                chat_params.tool_text_control = server_tool_text_protected(vocab, chat_params.tmpls.get(), true);
+            }
+            SRV_INF("tool text: %zu special-token strings are kept as text in tool results and tool-call arguments, "
+                    "%zu in assistant text%s\n",
+                    chat_params.tool_text_protected.size(), chat_params.tool_text_control.size(),
+                    [] { const char * e = getenv("LLAMA_SERVER_TOOL_TEXT"); return e == nullptr || atoi(e) != 0; }() ? "" : " (off: LLAMA_SERVER_TOOL_TEXT=0)");
+
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
+                auto it = params_base.default_template_kwargs.find("preserve_reasoning");
                 bool supported = caps.at("supports_preserve_reasoning").get<bool>();
                 bool specified = params_base.preserve_reasoning_specified;
                 // note: the kwarg is enabled by default if not specified explicitly, so check the value
@@ -1815,6 +2214,48 @@ private:
         return res;
     }
 
+    // LLAMA_SERVER_KV_ADMIT: the cells an admitted request is charged.  `n_prompt` is what it will hold -- a
+    // running slot's committed prompt OR its request's prompt, whichever is larger, because a slot that has not
+    // prefilled yet holds nothing but is about to hold its whole prompt; the reserve is for its reply, capped by
+    // its own n_predict.
+    int64_t kv_admit_cells(const server_task & task, int64_t n_prompt) const {
+        const int32_t n_predict = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+        const int64_t reserve   = n_predict >= 0 ? std::min<int64_t>(n_predict, kv_admit_reserve) : kv_admit_reserve;
+        return n_prompt + reserve;
+    }
+
+    // LLAMA_SERVER_KV_ADMIT, the oracle server_slot_sched::admit asks before it picks a slot: may this task be
+    // launched now?  A refusal defers it until a slot is released (the member's comment says why this is the only
+    // point at which a request can be held back).  Slot-INDEPENDENT by contract -- see server_slot_sched::admit.
+    bool kv_admit_ok(const server_task & task) const {
+        if (!kv_admit || !params_base.kv_unified || task.is_parent() || task.n_tokens() <= 0) {
+            return true;
+        }
+        int64_t n_held = 0;
+        int     n_run  = 0;
+        for (const auto & other : slots) {
+            // an idle slot does not count: the launch path parks the residents and clears them for want of room
+            // (park_idle_slots_for_launch / try_clear_idle_slots), so an idle slot never has to be waited for.  A
+            // realtime slot WAITING FOR AUDIO does not count either: it is_processing() but holds no batch work
+            // (update_slots' all_idle counts it idle for the same reason), and charging it here would refuse a
+            // task that no release can ever make room for.
+            if (!other.is_processing() || other.audio_wait || other.task == nullptr) {
+                continue;
+            }
+            n_run  += 1;
+            n_held += kv_admit_cells(*other.task, std::max<int64_t>(other.task->n_tokens(), other.prompt.n_tokens()));
+        }
+        const int64_t n_need = kv_admit_cells(task, task.n_tokens());
+        // with nothing running the task always launches, so a prompt that fits the context on its own is never
+        // starved by this
+        if (n_run == 0 || n_held + n_need <= llama_n_ctx(ctx_tgt)) {
+            return true;
+        }
+        SRV_INF("KV admission: task %d needs %" PRId64 " cells, %d running slot(s) hold %" PRId64 " of %d; deferred until a slot is released\n",
+                task.id, n_need, n_run, n_held, (int) llama_n_ctx(ctx_tgt));
+        return false;
+    }
+
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
     void cache_idle_slots(int32_t id_slot_keep = -1) {
         if (!params_base.cache_idle_slots) {
@@ -1844,8 +2285,24 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
+        const auto lora_new = get_task_lora(task);
+
+        // the entry this task will restore is held out of the cache while the slot is saved, so the eviction that
+        // the save may cause cannot drop it (block 12; `find` and `load` see the same prompt/tokens/lora, so the
+        // entry held here is the entry the load below restores)
+        std::list<server_prompt_cache_state> held;
+        if (lazy_idle_slots) {
+            auto it = prompt_cache->find(slot.prompt, task.tokens, lora_new);
+            if (it != prompt_cache->states.end()) {
+                held.splice(held.begin(), prompt_cache->states, it);
+            }
+        }
+
         slot.prompt_save(*prompt_cache);
 
+        prompt_cache->states.splice(prompt_cache->states.end(), held);
+
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora_new) && !prompt_load_with_room(slot, task.tokens, lora_new)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -1864,6 +2321,227 @@ private:
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        // (the LCP-similarity selection this block used to hold inline now lives in server_slot_sched,
+        //  upstream #32154's refactor -- D7; the parking policy feeds it through get_slot_infos()/select().)
+    }
+
+    // a restore can fail for want of KV cells that another idle slot holds (unified KV cache): move idle slots to the prompt
+    // cache one at a time, with the entry being restored kept out of the eviction that their saving may cause, and retry
+    bool prompt_load_with_room(server_slot & slot, const server_tokens & tokens,
+            const std::vector<common_adapter_lora_info> & lora_new) {
+        if (!lazy_idle_slots || !params_base.kv_unified) {
+            return false;
+        }
+        while (true) {
+            auto it = prompt_cache->find(slot.prompt, tokens, lora_new);
+            if (it == prompt_cache->states.end()) {
+                return false;
+            }
+            std::list<server_prompt_cache_state> held;
+            held.splice(held.begin(), prompt_cache->states, it);
+            const bool cleared = try_clear_idle_slots(&slot);
+            prompt_cache->states.splice(prompt_cache->states.end(), held);
+            if (!cleared) {
+                return false;
+            }
+            SLT_INF(slot, "%s", "retrying the prompt cache restore\n");
+            if (slot.prompt_load(*prompt_cache, tokens, lora_new)) {
+                return true;
+            }
+        }
+    }
+
+    // With the lazy idle slots OFF, every idle slot is saved to the prompt cache and cleared AFTER the launch below, so a
+    // restore runs while the other idle slots still hold their cells (a unified KV cache).  Two things follow: a restore
+    // that needs those cells FAILS ("failed to find N available cells in kv cache", then "failed to load prompt from
+    // cache") and the whole prompt is processed again, because the room-making retry above runs only with the lazy idle
+    // slots on; and a restore that DOES fit is placed above their cells, which are cleared a moment later, so the
+    // sequence keeps that cell offset for its whole life -- and a layout check that wants cell j at position j, such as
+    // the QSA indexer top-k regular path (ggml/src/ggml-cuda/indexer-topk.cu), then declines on every ubatch of it.
+    //
+    // So save and clear them before the restore instead.  The entry this task will restore is held out of the cache while
+    // they are saved, as update_prompt_cache() does on the lazy path, so their saving cannot evict it.  The after-launch
+    // pass still runs and finds these slots empty.  Child slots of an n > 1 task share the parent's prefix cells through
+    // seq_cp and are left as they are.  (r380, contributor PR #380.)
+    void save_clear_idle_slots_before_restore(const server_slot & keep, const std::vector<server_slot *> & children,
+            const server_task & task) {
+        std::list<server_prompt_cache_state> held;
+        auto it = prompt_cache->find(keep.prompt, task.tokens, get_task_lora(task));
+        if (it != prompt_cache->states.end()) {
+            held.splice(held.begin(), prompt_cache->states, it);
+        }
+        for (auto & other : slots) {
+            if (&other == &keep || other.is_processing() || other.prompt.n_tokens() == 0 ||
+                    std::find(children.begin(), children.end(), &other) != children.end()) {
+                continue;
+            }
+            SLT_TRC(other, "%s", "saving idle slot to prompt cache before the restore\n");
+            if (other.prompt_save(*prompt_cache)) {
+                SLT_DBG(other, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                prompt_cache->update();
+            }
+            other.prompt_clear();
+        }
+        prompt_cache->states.splice(prompt_cache->states.end(), held);
+    }
+
+    // park_idle_slots: the idle slots go up first, so the low cells are free, then the slots that run come down
+    void park_idle_slots_for_launch() {
+        if (park_supported < 0) {
+            park_supported = !slots.empty() && slots[0].mem.can_park() ? 1 : 0;
+            SRV_INF("idle slot parking: %s\n", park_supported ? "on" : "not supported by this KV cache, the idle slots stay where they are");
+        }
+        if (!park_supported) {
+            return;
+        }
+        for (auto & slot : slots) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
+                continue;
+            }
+            if (!slot.mem.seq_park(slot.id, true)) {
+                // with --no-cache-idle-slots the lazy idle slots are left resident (there is no saved copy to
+                // restore), so a slot that cannot be parked must stay resident too -- clearing it here would
+                // throw its KV away and change the behaviour the flag was chosen for
+                if (!params_base.cache_idle_slots) {
+                    SLT_DBG(slot, "%s", "cannot park the idle slot: leaving it resident (--no-cache-idle-slots)\n");
+                    continue;
+                }
+                SLT_INF(slot, "%s", "cannot park the idle slot: saving it to the prompt cache and clearing it\n");
+                if (prompt_cache && slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
+                slot.prompt_clear();
+            }
+        }
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                continue;
+            }
+            // no room below the parked slots: those go to the prompt cache, least recently used first
+            while (!slot.mem.seq_park(slot.id, false)) {
+                if (!try_clear_idle_slots(&slot)) {
+                    SLT_WRN(slot, "%s", "cannot move the parked context back down (the KV cache gives parking up)\n");
+                    break;
+                }
+            }
+        }
+    }
+
+    // Max-min fair (water-filling) split of the prompt window across the slots that still have prompt tokens
+    // to place.  Each pass gives every remaining slot budget/n_active tokens; a slot that needs less leaves
+    // the difference in the pool, and the pool is shared again among the slots that can still use it.  The
+    // result is that nobody fills n_batch first and every active prompt is admitted to every step.  Rotation
+    // makes the tie-break fair across steps.  WIP: wip/session-scheduling/ in the delivery repo.
+    void share_prompt_budget(std::vector<int32_t> & prompt_budget, int32_t budget) {
+        if (slots.empty()) {
+            return;
+        }
+
+        std::vector<size_t>  active;
+        std::vector<int64_t> remaining(slots.size(), 0);
+
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const size_t k = (slot_next + i) % slots.size();
+            const auto & s = slots[k];
+
+            if (!s.is_processing() || s.task == nullptr) {
+                continue;
+            }
+            if (s.state != SLOT_STATE_PROCESSING_PROMPT && s.state != SLOT_STATE_STARTED) {
+                continue;
+            }
+            if (s.state == SLOT_STATE_WAIT_OTHER) {
+                continue; // a child waits for its parent's shared prefix
+            }
+            if (s.task->type == SERVER_TASK_TYPE_TTS || s.task->type == SERVER_TASK_TYPE_REALTIME ||
+                s.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                continue; // these bypass the shared batch
+            }
+
+            // a STARTED slot still has its whole prompt to place; the cache-reuse prefix is only known inside
+            // the fill loop, so this is an upper bound (a slot that finishes early simply uses less)
+            const int64_t r = s.state == SLOT_STATE_STARTED
+                ? (int64_t) s.task->n_tokens()
+                : (int64_t) s.task->n_tokens() - (int64_t) s.prompt.n_tokens();
+            if (r <= 0) {
+                continue;
+            }
+
+            active.push_back(k);
+            remaining[k] = r;
+        }
+
+        // No permanent starvation: even when the decode tokens have committed the whole window (only
+        // possible when n_parallel is at or above n_batch), every active prompt still gets one token.  The
+        // batch then exceeds n_batch by at most n_active tokens and the outer llama_process() loop splits it
+        // into a second pass, which is the price of never starving a prompt.  Without this, a config with
+        // n_parallel >= n_batch would let the decoding slots deny prompt admission forever.
+        budget = std::max(budget, (int32_t) active.size());
+
+        // One token each FIRST, whatever the weights are: that is what keeps a low-weight slot in every step,
+        // and it leaves the default allocation identical to the plain share (budget/n == 1 + (budget-n)/n).
+        {
+            std::vector<size_t> next;
+            for (const size_t k : active) {
+                prompt_budget[k] += 1;
+                remaining[k]     -= 1;
+                budget           -= 1;
+                if (remaining[k] > 0) {
+                    next.push_back(k);
+                }
+            }
+            active.swap(next);
+        }
+
+        // then share the remainder, weighting the shortest-remaining slot `prefill_skew` times
+        while (!active.empty() && budget > 0) {
+            size_t skew_i = active.size();
+            if (prefill_skew > 1 && active.size() > 1) {
+                int64_t best = -1;
+                for (size_t i = 0; i < active.size(); ++i) {
+                    if (best < 0 || remaining[active[i]] < best) {
+                        best   = remaining[active[i]];
+                        skew_i = i; // ties keep the first in the rotated order
+                    }
+                }
+            }
+
+            int64_t wsum = 0;
+            for (size_t i = 0; i < active.size(); ++i) {
+                wsum += (i == skew_i ? prefill_skew : 1);
+            }
+            if (wsum <= 0) {
+                break;
+            }
+
+            const int32_t budget_before = budget;
+            std::vector<size_t> next;
+            for (size_t i = 0; i < active.size(); ++i) {
+                const size_t  k = active[i];
+                const int64_t w = (i == skew_i ? prefill_skew : 1);
+                // the share is of the PASS's budget, not of what the earlier slots of this pass left: taken from
+                // the running budget, the first slot of the rotated order gets 2/3 of a two-slot window (1365 +
+                // 682 of 2048) instead of the max-min split below, and the skew's weight is double-counted the
+                // same way.  The sums are unchanged: the shares of a pass add up to budget_before exactly.
+                const int64_t share_i = (int64_t) budget_before * w / wsum;
+                const int64_t take    = std::min<int64_t>(remaining[k], share_i);
+
+                prompt_budget[k] += (int32_t) take;
+                remaining[k]     -= take;
+                budget           -= (int32_t) take;
+
+                if (remaining[k] > 0) {
+                    next.push_back(k);
+                }
+            }
+            active.swap(next);
+
+            if (budget == budget_before) {
+                break; // integer truncation gave nobody a token; the window is effectively committed
+            }
+        }
+
+        slot_next = (slot_next + 1) % (int32_t) slots.size();
     }
 
     // return true if at least one slot has been cleared
@@ -1871,10 +2549,31 @@ private:
     //       - smarter decision which slot to clear (LRU or longest prompt?)
     //       - move slot to level 2 cache instead of removing?
     //       - instead of purging, try to store and resume later?
+    bool try_clear_idle_slots(const server_slot * keep = nullptr) {
         bool res = false;
 
         if (!params_base.kv_unified) {
             return res;
+        }
+
+        if (lazy_idle_slots) {
+            // the least recently used idle slot goes first, and it goes to the prompt cache, so it can be resumed
+            server_slot * lru = nullptr;
+            for (auto & slot : slots) {
+                if (&slot != keep && !slot.is_processing() && slot.prompt.n_tokens() > 0 &&
+                        (lru == nullptr || slot.t_last_used < lru->t_last_used)) {
+                    lru = &slot;
+                }
+            }
+            if (lru == nullptr) {
+                return res;
+            }
+            SRV_WRN("making room in the KV cache: saving and clearing idle slot %d with %zu tokens\n", lru->id, lru->prompt.tokens.size());
+            if (prompt_cache && params_base.cache_idle_slots && lru->prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+            lru->prompt_clear();
+            return true;
         }
 
         for (auto & slot : slots) {
@@ -1900,6 +2599,7 @@ private:
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
         std::vector<common_adapter_lora_info> output = params_base.lora_adapters; // copy
         for (size_t i = 0; i < output.size(); ++i) {
+            auto it = config.find(i);
             if (it != config.end()) {
                 output[i].scale = it->second;
             } else {
@@ -2682,6 +3382,28 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
+        // nothing decoded since this task restored the checkpoint at this position: it already holds the current state
+        {
+            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+            const bool    unchanged    = ckpt_reuse && n_tokens_new == slot.n_tokens_ckpt_restored;
+            slot.n_tokens_ckpt_restored = -1;
+            if (unchanged) {
+                // a checkpoint that carries no target state was never a restore source (load_tgt is a no-op for it),
+                // so it cannot stand in for the current state either
+                auto it = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                        [&](const auto & cur) { return cur->n_tokens == n_tokens_new && !cur->data_tgt.empty(); });
+                if (it != slot.prompt.checkpoints.end()) {
+                    // move the entry to the back (most recently used) without touching it: the object is shared with
+                    // the prompt cache, so setting id_task/pos on it would change the cached copy too
+                    auto ckpt = *it;
+                    slot.prompt.checkpoints.erase(it);
+                    slot.prompt.checkpoints.push_back(std::move(ckpt));
+                    SLT_TRC(slot, "keeping the context checkpoint just restored at n_tokens = %" PRId64 " (nothing decoded since)\n", n_tokens_new);
+                    return;
+                }
+            }
+        }
+
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
@@ -2694,6 +3416,7 @@ private:
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+                ckpt_recycle(*it);
                 it = slot.prompt.checkpoints.erase(it);
                 continue;
             }
@@ -2704,6 +3427,8 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
+            ckpt_recycle(slot.prompt.checkpoints.front());
+            auto & cur = *slot.prompt.checkpoints.front();
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
@@ -2717,6 +3442,7 @@ private:
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+                    ckpt_recycle(*it);
                     it = slot.prompt.checkpoints.erase(it);
                 } else {
                     ++it;
@@ -2724,6 +3450,7 @@ private:
             }
         }
 
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
@@ -2733,6 +3460,12 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        if (ckpt_reuse) {
+            cur.data_tgt = ckpt_take(llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+            if (ctx_dft) {
+                cur.data_dft = ckpt_take(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+            }
+        }
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
@@ -2842,6 +3575,7 @@ private:
         }
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
         for (uint32_t i = 0; i < count; ++i) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
             auto & cur = *ckpt;
             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
             if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
@@ -3003,6 +3737,11 @@ private:
 
                     if (slot == nullptr) {
                         // if no slot is available, we defer this task for processing later
+                        if (plan.why == server_slot_refusal::no_capacity) {
+                            SRV_DBG("no room in the KV cache for the prompt, defer task, id_task = %d\n", id_task);
+                        } else {
+                            SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
+                        }
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -3027,6 +3766,10 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    if (plan.update_cache && prompt_cache && params_base.cache_idle_slots &&
+                            !lazy_idle_slots && params_base.kv_unified) {
+                        save_clear_idle_slots_before_restore(*slot, child_slots, task);
+                    }
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
@@ -3041,8 +3784,16 @@ private:
                         break; // drop the task
                     }
 
+                    if (lazy_idle_slots && park_idle_slots && params_base.kv_unified) {
+                        park_idle_slots_for_launch();
+                    }
 
                     // the lazy arm parks above; every other arm saves (and clears) the idle slots here.
+                    // `cache_idle_slots()` is upstream's extraction of exactly this loop (#30997), so the two
+                    // stay one body.
+                    if (!lazy_idle_slots) {
+                        cache_idle_slots();
+                    }
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
@@ -3532,6 +4283,26 @@ private:
 
                 metrics_flush_idle();
 
+                // KV admission refuses a task that does not fit BESIDE the slots that run, and a released slot wakes
+                // exactly one deferred task: so a task that is re-offered and refused again (it still does not fit,
+                // or the released slot went to a newer request) waits for an unrelated request to finish.  With no
+                // slot processing at all every deferred task is admitted (kv_admit_ok's n_run == 0), so re-offer
+                // one.  The condition is deliberately "nothing is processing", not this branch's all_idle: a
+                // realtime slot waiting for audio is is_processing() and the loop still counts it idle, and
+                // re-offering into that state is refused again -- the wake would spin.
+                if (kv_admit && queue_tasks.queue_tasks_deferred_size() > 0) {
+                    bool any_processing = false;
+                    for (const auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            any_processing = true;
+                            break;
+                        }
+                    }
+                    if (!any_processing) {
+                        queue_tasks.pop_deferred_task(-1);
+                    }
+                }
+
                 return; // skip further processing
 
             } else {
@@ -3722,6 +4493,71 @@ private:
         });
     }
 
+    // LLAMA_SERVER_KV_FULL_STOP: make room in the unified KV cache for this step's decode tokens; sets kv_free_step.
+    // Cells held = every slot's prompt tokens.  An n_cmpl parent and its children share their prefix cells
+    // (seq_cp), which this sum would count once per slot, so the check stays off while one is processing.
+    void kv_full_check() {
+        kv_free_step = -1;
+        if (!kv_full_stop || !params_base.kv_unified) {
+            return;
+        }
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.task != nullptr && (slot.task->is_parent() || slot.task->is_child())) {
+                return;
+            }
+        }
+        const int64_t n_ctx_total = llama_n_ctx(ctx_tgt);
+        const int64_t n_spec      = spec ? common_speculative_n_max(spec.get()) : 0;
+        auto is_gen = [](const server_slot & slot) {
+            return slot.state == SLOT_STATE_GENERATING && slot.task != nullptr &&
+                   slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME;
+        };
+        for (;;) {
+            int64_t n_held = 0;
+            int64_t n_idle = 0; // held by idle slots: the decode retry clears them on demand, as before
+            int64_t n_need = 0;
+            for (const auto & slot : slots) {
+                n_held += slot.prompt.n_tokens();
+                if (!slot.is_processing()) {
+                    n_idle += slot.prompt.n_tokens();
+                }
+                if (is_gen(slot)) {
+                    n_need += 1 + (slot.can_speculate() ? n_spec : 0);
+                }
+            }
+            const int64_t n_free = n_ctx_total - n_held;
+            if (n_need == 0) {
+                return; // nothing decoding: the prompt-only path is unchanged
+            }
+            if (n_need <= n_free) {
+                // the step's prompt tokens may also use what idle slots hold (a full batch makes the decode retry
+                // clear them), so the cap only binds when the room is not there at all
+                kv_free_step = n_free + n_idle - n_need;
+                return;
+            }
+            if (try_clear_idle_slots()) {
+                continue;
+            }
+            server_slot * victim = nullptr;
+            for (auto & slot : slots) {
+                if (is_gen(slot) && (victim == nullptr || slot.stats.n_gen > victim->stats.n_gen)) {
+                    victim = &slot;
+                }
+            }
+            if (victim == nullptr) {
+                return;
+            }
+            SLT_WRN(*victim, "KV cache full (%" PRId64 " of %" PRId64 " cells held, %" PRId64 " needed this step): ending the reply with a length stop after %d generated tokens\n",
+                    n_held, n_ctx_total, n_need, (int) victim->stats.n_gen);
+            victim->truncated      = true;
+            victim->stop           = STOP_TYPE_LIMIT;
+            victim->has_next_token = false;
+            victim->print_timings();
+            send_final_response(*victim);
+            victim->release();
+        }
+    }
+
     void pre_decode() {
         // apply context-shift if needed
         // TODO: simplify and improve
@@ -3791,6 +4627,8 @@ private:
             }
         });
 
+        kv_full_check();
+
         // start populating the batch for this iteration
         batch.clear();
 
@@ -3850,6 +4688,14 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
+                        // the drafters read the prompt only inside common_speculative_draft() below, before the batch
+                        // changes it: without media the slot's own token vector IS that prompt, so it is not copied every
+                        // step (issue #273: a 110K-token prompt cost ~0.1 ms per step to copy).
+                        if (slot.prompt.tokens.has_mtmd) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
+                        const llama_tokens * spec_prompt =
+                                slot.prompt.tokens.has_mtmd ? &slot.spec_prompt : &slot.prompt.tokens.get_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -3858,6 +4704,7 @@ private:
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
+                            /* .prompt   = */ spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
@@ -3880,6 +4727,7 @@ private:
         // make checkpoints if needed
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
+            auto & ckpt  = slot.spec_ckpt;
 
             slot.stats.n_draft_tokens += draft.size();
 
@@ -3907,6 +4755,7 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
+                    ckpt.update_tgt(ctx_tgt, slot.id, spec_ckpt_save_flags_tgt(slot));
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -3935,11 +4784,115 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
+        // max-min fair share of the prompt window: the decode tokens are already in the batch, so share what
+        // is left across every slot that still has prompt tokens.  See share_prompt_budget().
+        std::vector<int32_t> prompt_budget(slots.size(), 0);
+        // The cycle is up to K-1 DECODE steps followed by one prefill step, so the decode burst comes first
+        // and the prefill stall comes last.  Two stop conditions, and either one ends the burst:
+        //   * K-1 decode-only steps (LLAMA_SERVER_PREFILL_DUTY, the burst length), and
+        //   * the idle time accumulated since the last prefill step reaching that step's own duration.
+        // The second is what keeps the prefill's wall time bounded: without it the stretch is
+        // 1 + (K-1)*decode_step/prefill_step, i.e. unbounded in K and worst on a shape whose per-step fixed
+        // cost dominates (measured 3.0x on a dense 4B at a 512-token chunk, 1.7x on a streamed host-expert
+        // 35B-class shape, 1.1x on the field shape's one 16k step).  Both are measured here, not assumed:
+        // `prefill_step_us` is the wall time of the last step that carried prompt tokens.
+        // The deferral is only taken when this step already carries decode work: a step with no prompt tokens
+        // and no decode tokens is an empty batch, which decode() calls "no tokens to decode" and aborts on
+        // after four in a row.  So an idle server (or a prompt arriving with nothing decoding) is prefilled
+        // immediately and neither counter advances -- which is also what calibrates `prefill_step_us`.
+        const size_t n_batch_decode = batch.size(); // the decode tokens are already in; prompt tokens are not
+
+        // LLAMA_SERVER_KV_FULL_STOP: this step's prompt tokens only take the cells left after the decode tokens.  A
+        // separate fill limit, so it bounds the step's total whatever the per-slot shares are (the fair share floors
+        // each prompt at one token), and n_batch keeps its meaning for the size checks that reject a request.
+        int32_t n_batch_fill = n_batch;
+        if (kv_free_step >= 0 && batch.size() > 0) {
+            n_batch_fill = (int32_t) std::min<int64_t>(n_batch, (int64_t) batch.size() + kv_free_step);
+        }
+        const int64_t t_step_now = ggml_time_us();
+        const int64_t step_us    = prefill_step_start > 0 ? t_step_now - prefill_step_start : 0;
+        if (prefill_step_prev) {
+            prefill_step_us = step_us;
+        }
+        prefill_step_start = t_step_now;
+        bool prefill_now = true;
+        if (prefill_duty > 1 && batch.size() > 0) {
+            const bool steps_left = prefill_idle_steps < prefill_duty - 1;
+            const bool time_left  = prefill_step_us <= 0 || prefill_idle_us < prefill_step_us;
+            prefill_now = !(steps_left && time_left);
+        }
+        if (prefill_now) {
+            prefill_idle_steps = 0;
+            prefill_idle_us    = 0;
+        } else {
+            prefill_idle_steps += 1;
+            // the elapsed time of THIS burst so far: the first deferred step adds nothing (its own duration is
+            // not known yet), every later one adds the step that just finished
+            prefill_idle_us = prefill_idle_prev ? prefill_idle_us + step_us : 0;
+        }
+        prefill_idle_prev = !prefill_now;
+
+        // The per-step chunk is an INTERACTIVITY bound: it exists so a decoding slot's inter-token latency
+        // and a newly arrived request's wait are bounded by one chunk-sized step.  It is not a throughput
+        // setting, and below the ubatch it is strictly dominated (the step still issues one llama_process()
+        // and the same kernel launches, so it re-pays the step's fixed cost `b` for nothing).  So it applies
+        // only to a step that carries DECODE work: with nothing generating, the only work in flight is the
+        // prompts themselves and the whole logical window (n_batch, ubatch-split internally) is available.
+        //
+        // The test is "some slot owes a decode token", not `batch.size() == 0`: slots that cannot batch
+        // together still serialise (two LoRA classes, can_batch_with()), so a generating slot can be left
+        // OUT of this step's batch and `batch.size()` would read zero while a decoder is in fact waiting.
+        // An audio/TTS slot is not in the shared batch either.  Both cases stay chunked here, which is the
+        // safe direction -- a wide step handed to a waiting decoder is exactly the stall this bounds.
+        bool decode_active = false;
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_GENERATING) {
+                decode_active = true;
+                break;
+            }
+        }
+
+        if (!prefill_now) {
+            // a decode-only step: no prompt slot is admitted, and the zero budgets make the fill loop skip
+            // them (its guard is `n_tokens() > 0 && prompt_budget <= 0`)
+        } else {
+            // -1 = follow the ubatch (the default), 0 = no cap, >0 = explicit
+            const int32_t want   = prefill_chunk > 0 ? prefill_chunk
+                                 : prefill_chunk < 0 ? (int32_t) n_ubatch
+                                 : n_batch;
+            // no decoder is waiting: nothing to bound, so the step takes the whole window.  A wide step never
+            // carries a decode token by construction (the decode token is added above, before this), so a
+            // decoder's first contended step is already chunk-bounded -- it only waits out an in-flight
+            // uncontended step.  This is the shape r300's c4 measurement priced: 1454 t/s at chunk 512 against
+            // 3036 t/s at no cap on the field `runme` (b ~= 196 ms, 128 steps vs 4), and it is also the better
+            // TTFR there (40.6 s vs 19.5 s).  The number of concurrent PROMPTS is irrelevant: the window is
+            // shared max-min fairly either way, so several prompts prefilling with nothing decoding is still
+            // the uncontended case.
+            const int32_t cap    = decode_active ? std::min(n_batch, want) : n_batch;
+            const int32_t budget = std::max(0, cap - (int32_t) batch.size());
+
+            if (prefill_fair && !use_mixed_batch()) {
+                share_prompt_budget(prompt_budget, budget);
+            } else {
+                // kill-switch: keep today's slot-order fill.  The per-step cap is a separate mechanism and
+                // still applies -- every slot may add up to the whole remaining window, so the lowest slot
+                // that wants one wins, exactly as before.
+                //
+                // A mixed / non-causal batch (use_mixed_batch(): no memory, or no causal attention) is the
+                // same path: add_prompt_mixed() places a whole prompt at once, so a per-sequence share is not
+                // expressible there.  The policy is left off rather than half-applied.
+                for (auto & b : prompt_budget) {
+                    b = budget;
+                }
+            }
+        }
+
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
+                if (!add_ok || batch.size() >= n_batch_fill) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -3947,9 +4900,26 @@ private:
                     return;
                 }
 
+                // check if this is a child slot -- BEFORE the prompt-budget gate below, and that is not a cosmetic
+                // ordering: share_prompt_budget() deliberately leaves a WAIT_OTHER child out of the share (it adds no
+                // tokens until its parent's shared prefix exists), so its budget IS 0 and the gate would swallow the
+                // wait it is here to report -- which is what made upstream's own
+                // tools/server/tests/unit/test_systemone.py arm read 0 waits where it counts 2 per request (r380).
                 if (slot.state == SLOT_STATE_WAIT_OTHER) {
                     SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
                     SLT_DBG(slot, "%s", "__TEST_TAG_WAIT_PARENT_SLOT__\n");
+                    return;
+                }
+
+                // no share of the window this step: the prompt slots get a max-min fair share of
+                // n_batch - (decode tokens), so a slot with a zero share waits for the next step instead of
+                // filling the batch itself.  An empty prompt still goes through so it can be released.
+                if (slot.task->n_tokens() > 0 && prompt_budget[slot.id] <= 0) {
+                    return;
+                }
+
+                // check if we can batch this slot with the previous one
+                if (slot_batched && !slot_batched->can_batch_with(slot)) {
                     return;
                 }
 
@@ -3970,6 +4940,12 @@ private:
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+
+                        slot.n_tokens_ckpt_restored = -1;
+
+                        if (spec) {
+                            common_speculative_set_prompt_end(spec.get(), slot.id, slot.task->tokens.pos_next());
+                        }
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
@@ -4214,6 +5190,10 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
+                                        // remember it: a checkpoint landing at this position is the same state
+                                        // (the checkpoint-reuse gate compares against this, block 12)
+                                        slot.n_tokens_ckpt_restored = cur.n_tokens;
+
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
                                 }
@@ -4233,6 +5213,7 @@ private:
                                     const auto & cur = **it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
+                                        ckpt_recycle(*it);
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
                                         ++it;
@@ -4271,6 +5252,9 @@ private:
                         // cannot fit the prompt in the current batch - will try next iter
                         // with non-causal attention the whole batch must fit in one ubatch, see llama_decode
                         const int32_t n_batch_max = llama_get_causal_attn(ctx_tgt) ? n_batch : std::min(n_batch, n_ubatch);
+                        // the prompt-fill cap (the KV full stop, LLAMA_SERVER_KV_FULL_STOP) applies on top of it:
+                        // a prompt may not add more than either cap allows
+                        if (batch.size() + slot.task->n_tokens() > std::min(n_batch_fill, n_batch_max)) {
                             return;
                         }
                     }
@@ -4390,6 +5374,12 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // add prompt tokens for processing in the current batch, at most this slot's fair share
+                    const int32_t n_prompt_start  = (int32_t) slot.prompt.n_tokens();
+                    const int32_t n_prompt_budget = prompt_budget[slot.id];
+
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_fill &&
+                           (int32_t) slot.prompt.n_tokens() - n_prompt_start < n_prompt_budget) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4402,6 +5392,7 @@ private:
                         }
 
                         // the outputs of a decision are read from one batch, do not split them
+                        if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch_fill) {
                             break;
                         }
 
@@ -4463,6 +5454,9 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+
+                    SLT_DBG(slot, "fair share: budget = %d, added = %d, batch = %d / %d\n",
+                            n_prompt_budget, (int32_t) n_tokens_cur, (int32_t) batch.size(), n_batch);
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
@@ -4528,6 +5522,10 @@ private:
                 }
             });
         }
+
+        // a step counts as a prefill step for the stretch budget only if it really carried prompt tokens: a
+        // prefill_now step with nothing left to place is a decode-only step and its duration is not a budget
+        prefill_step_prev = prefill_now && (size_t) batch.size() > n_batch_decode;
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969
@@ -4908,6 +5906,12 @@ private:
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
 
+                        // partial acceptance is not supported by the context -> truncate the draft and restore the state.
+                        // the accepted prefix is not committed here: it is replayed and re-verified next round, whose
+                        // accept() would carry the stale draft count of this round. report the partial acceptance now
+                        // via accept_partial - only the adaptive MTP controller consumes it
+                        common_speculative_accept_partial(spec.get(), slot.id, accepted.size() - 1);
+
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
 
@@ -4915,6 +5919,7 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
+                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, spec_ckpt_load_flags_tgt(slot)));
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
@@ -5143,6 +6148,23 @@ void server_context::start_loop() {
 
 void server_context::terminate() {
     impl->queue_tasks.terminate();
+
+    // A deferred task was never launched, so no slot, release or abort will ever answer it, and its HTTP worker sits
+    // in the response reader until something does -- and `server_http_context::join()`, which runs before the process
+    // exits, waits for that worker.  A request left in the deferred queue therefore hangs the exit inside HIP's
+    // teardown (measured: a SIGTERM with 3 tasks deferred by KV admission never returned, while the stock "no free
+    // slot" deferral exits cleanly because the release path launches the task and then aborts it like any other).
+    for (auto & task : impl->queue_tasks.take_deferred_tasks()) {
+        impl->send_error(task, "the server is shutting down");
+        for (auto & child : task.child_tasks) {
+            impl->send_error(child, "the server is shutting down");
+        }
+    }
+
+    // ... and the same for a slot that is still working: its reader waits on a result that the terminated queue will
+    // no longer produce, and nothing else aborts it on the way out (the connection-close cancel is racy against the
+    // HTTP server stopping).
+    impl->abort_all_slots("the server is shutting down");
 }
 
 llama_context * server_context::get_llama_context() const {
@@ -5295,7 +6317,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
+        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr && prompt.is_string()) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+            // A chat prompt can also arrive as tokens (the tool-text protection of oaicompat_chat_params_parse): it carries
+            // no media, so it takes the generic path below instead of the mtmd one.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
             // Everything else, including multimodal completions.
@@ -6233,6 +7258,7 @@ void server_routes::init_routes() {
                     }
                     std::vector<float> samples(pcm.size() / 2);
                     for (size_t i = 0; i < samples.size(); i++) {
+                        int16_t v;
                         memcpy(&v, pcm.data() + 2 * i, sizeof(v));
                         samples[i] = v / 32768.0f;
                     }
@@ -6364,6 +7390,20 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        // a prompt with tool text kept as text comes back as tokens: show it as the text it is, without the BOS / EOS the
+        // tokenizer added (the rendered text never holds them)
+        json & prompt = data.at("prompt");
+        if (prompt.is_array()) {
+            llama_tokens toks = prompt.get<llama_tokens>();
+            if (!toks.empty() && llama_vocab_get_add_eos(ctx_server.vocab) && toks.back() == llama_vocab_eos(ctx_server.vocab)) {
+                toks.pop_back();
+            }
+            if (!toks.empty() && llama_vocab_get_add_bos(ctx_server.vocab) && toks.front() == llama_vocab_bos(ctx_server.vocab)) {
+                toks.erase(toks.begin());
+            }
+            prompt = common_detokenize(ctx_server.vocab, toks, true);
+        }
+        res->ok({{ "prompt", std::move(prompt) }});
         return res;
     };
 
@@ -7222,6 +8262,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
 
     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
     size_t n_tokens;
+    if (ctx_server.mctx != nullptr && !json_is_array_of_numbers(prompt)) {
         if (!prompt.is_string()) {
             throw std::runtime_error("for mtmd, input prompt must be a string.");
         }

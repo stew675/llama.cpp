@@ -194,6 +194,7 @@ static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
 #endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 }
 
+// Non-temporal (streaming) load for pure-streaming kernels: it keeps the access out of the L2/MALL
 // that the surrounding weight GEMMs need (see the WIP mmb-general notes).  __builtin_nontemporal_load
 // only accepts pointers to builtin scalar/vector types, so wrapper types (__half, bfloat16, float4,
 // ...) fall back to a normal access -- a templated kernel therefore takes the hint on its f32 path
@@ -256,6 +257,7 @@ static int ggml_cuda_highest_compiled_arch(const int arch) {
 // and the concurrent-graph BRANCH streams come after them:
 //
 //   0                          the compute stream (`curr_stream_no` 0)
+//   1 .. 4                     copy streams: `copy_stream()` is index 1 -- load-bearing, every staging fill,
 //                              `stage_gather` and the pool fill use it, and a fill chain must stay on ONE
 //                              stream (INVARIANTS) -- and 2 .. 4 are reserved for a multi-copy-stream fill
 //                              (`wip/expert-transfer-engine/0002`, `MOE_STAGE_COPY_STREAMS` clamps to 4)
@@ -1794,6 +1796,7 @@ static inline size_t ggml_cuda_fattn_stage_max_bytes() {
 
 // WORKAROUND for the gfx1201 grid-size dispatch stall (ROCm/legacy-rocm-build#6689, ROCm/TheRock#8634): a dispatch
 // whose block count is a multiple of 256, or whose work-item count is a multiple of 65536, waits ~6-10 us before it
+// runs (a 512-row BF16 GEMV: 17.8 us vs 8.8 us at 513 blocks).  A launch site that can take one extra block (the
 // kernel returns at once for a block past its last row) asks this helper and adds that block; the arithmetic is
 // unchanged.  Not the only workaround in the tree: mul_mat_vec_f_vb, hc_mix and the RDNA4 mmvq decode grid size
 // their grids around the same stall.
@@ -1931,6 +1934,7 @@ struct ggml_backend_cuda_context {
     // `stride_tensor == size && n_copies > 1`).  Owned by the context so the events and pinned
     // buffers are torn down with its streams.  A function-local static ring outlived a *temporary*
     // backend's streams -- the loader's `-lm none` async uploader creates its own meta backend and
+    // frees it after the load -- so a later decode reuse of a slot recorded by that backend failed
     // `hipEventSynchronize` with `hipErrorUnknown`.
     struct splice_pin_slot {
         void *      buf = nullptr;
@@ -2613,6 +2617,7 @@ struct ggml_backend_cuda_context {
     // so the fifth growth tripped the budget and the scheduler disabled staging for the rest of the run
     // (issue #93: qwen4exp `-ncmoe`, whose tables are 450 MiB, silently lost the ring).  A growth past
     // the budget returns null and the scheduler falls back; a failed cudaMalloc is still handled, so
+    // this cannot turn a load into an OOM the explicit path would have avoided.
     size_t h2d_stage_budget(size_t new_size) {
         const size_t explicit_budget = h2d_stage_budget_explicit();
         if (explicit_budget > 0) {
@@ -2648,6 +2653,7 @@ struct ggml_backend_cuda_context {
 
     // wip/flash-next-prefill: drop a slot's memory back to wherever it came from.  Called by the scheduler when a
     // graph carries no host-weight staging at all (decode-only), i.e. at the prefill -> decode transition, so the
+    // pipeline's buffers stop holding the slab's work band and the arena can take it.
     //
     // A slab-served slot lives INSIDE the transport region, i.e. in the work band, which `arena_free` cannot
     // reclaim (it only serves the arena's own range) -- the region's bump cursor is what makes the space reusable,
@@ -2859,6 +2865,7 @@ struct ggml_backend_cuda_context {
     // fine-grained split gather stages through.  `ffn_down_exps` splits on the innermost dim, so its
     // device slice is 500k+ blocks of a few hundred bytes (a per-block host gather is hundreds of
     // thousands of `memcpy` calls); instead H2D the contiguous range once and let a device D2D copy do
+    // the compaction.  Bounded (256 MiB) so it can never turn a load into an OOM; a range that does not
     // fit falls back to the plain spliced path.
     void * h2d_scratch_ptr  = nullptr;
     size_t h2d_scratch_size = 0;

@@ -450,6 +450,7 @@ static void ggml_cpy_f32_iq4_nl_cuda(
 // contiguous bytes), so it can use cudaMemcpy2DAsync instead of the scalar kernel.
 // `guard_refused` distinguishes the one false return that is still a *valid* block
 // geometry: the conservative driver-refusal guard below declined it, and the caller may
+// then take the vectorised fallback (cpy_2d_vec16).  Without it the caller cannot tell
 // that case from "not a 2-D copy at all", and a flat (self-overlapping) geometry must
 // NOT reach a row-per-row copy.
 static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,

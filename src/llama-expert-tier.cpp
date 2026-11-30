@@ -3,6 +3,7 @@
 //
 // (patch-restructure T5 moved it VERBATIM out of `src/llama-model-loader.cpp`, which keeps upstream's loader
 // plus the seam lines that call in here; T7 split it into one TU per block -- the UMA GTT store (block 15) went
+// to `llama-expert-gtt.cpp` and `lazy_read::mlock_ranges` (block 00's `--load-mode` surface) to
 // `llama-loader-mlock.cpp`, because a block's patch may carry only its own code.)
 //
 // These are `llama_model_loader` members, so the move costs no interface; the helpers they need came along, and
@@ -408,6 +409,7 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
         return;
     }
 
+    // --- 3. rank by the persisted heat prior, then take what fits --------------------------------
     ggml_backend_dev_t heat_dev = nullptr;
     if (!files.empty()) {
         for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
@@ -480,6 +482,7 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
 }
 
 void llama_model_loader::report_host_expert_placement() {
+    // wip/apu-expert-gtt P2: the GTT expert store's census, once per load, through the device that owns it (the
     // backend knows the region's realised extent, its registration mode and its huge-page granularity; the
     // loader knows how many slots it placed and how many bytes it read in).
     if (host_experts_store_buft != nullptr) {
@@ -523,8 +526,11 @@ void llama_model_loader::report_host_expert_placement() {
                        : "",
                    host_experts_policy.empty() ? "legacy mode-keyed placement" : host_experts_policy.c_str());
 
+    // TODO #333: the tier's residency is decided HERE, not by `--load-mode`, and a host tier is wired by
     // necessity -- so say it once, where the tier is reported, instead of letting an operator conclude that the
+    // load mode's `mlock` is what keeps the host experts resident (or that leaving it off lets them be reclaimed
     // under the device).  What `mlock` does buy is the tensors the CPU reads (a CPU-only or partly CPU-offloaded
+    // run) and the load itself; those are ordinary mapped tensors and are pinned by the loader.
     LLAMA_LOG_INFO("%s: the host-expert tier is PINNED BY NECESSITY whatever --load-mode says: an RDNA GPU has "
                    "no XNACK, so a device read of a host-resident expert must come from a page the kernel has "
                    "already made resident (%s), and every device read of the tier is served from it.  "

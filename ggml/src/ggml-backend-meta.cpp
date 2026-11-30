@@ -172,6 +172,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
 // UPSTREAM PR #22466 (adapted): the meta device proxies events to its simple devices so the loader's
 // chunked async-upload pipeline (`upload_backend`) engages under `-sm tensor`.  Without this the loader
 // falls back to a pageable `read_buf` and issues a raw async H2D from anonymous memory, which the SDMA
+// engine can read directly and fault on (ROCm 7.14, gfx1201) -- the `--load-mode none` startup fault.
 struct ggml_backend_meta_event_context {
     std::vector<ggml_backend_event_t> simple_events;
 };
@@ -290,6 +291,7 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
 // ARM (`slab_stage_set`) is what makes a device's slab carve the region for a wide pass (and re-carve it after
 // the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
 // `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
+// gather or take the serial upload.
 static void ggml_backend_meta_device_slab_stage_set(ggml_backend_dev_t dev, bool arm) {
     ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
     for (ggml_backend_dev_t d : ctx->simple_devs) {
@@ -862,10 +864,31 @@ struct ggml_backend_meta_simple_tensor_container {
 // The external views of a buffer live in a rotating pair of containers that assumes ONE live graph: a rebuild
 // clears the container the previous graph used.  A second live graph (a second scheduler of the same context)
 // selects its own view slot, so the two graphs keep separate pairs and do not clear each other's views.
-static int g_meta_view_slot = 0;
+//
+// The slot is an IDENTITY, never a ROLE.  Each llama_context owns a PAIR of slots (base, base + 1) from a
+// process-wide counter, assigned once at construction (llama_context::meta_slot_base).  Deriving the slot from a
+// role -- `alt ? 1 : 0` == "the second scheduler of the ctx_other context" -- gives a target context plus a
+// drafter THREE contexts and only two roles, so the target and the draft share a pair.  The container is per
+// BUFFER (the target's and the draft's graphs share the model's Meta buffer), so a shared pair means one
+// context's views are resolved through the other's per-device tensors: the addresses a graph-local view is
+// registered at are recycled by the next graph of the same shape, so the lookup SUCCEEDS and returns the wrong
+// device pointers, silently (a *missing* entry is an assert, a recycled one is not).  Measured: Qwen4-35B-A3B
+// Q8_0 (a merged-layout `hc_*_down_inject` GGUF, so `build_hc_mix` slices the hc weights with per-graph views)
+// + the in-model NextN MTP head on 2 devices `-sm tensor` read incoherent text from the first verify step, and
+// `LLAMA_FUSED_HC_MIX=0` (no weight views) hid it.  Issue #430, `INVARIANTS.md` r355-wip/r412.
+//
+// `thread_local` is load-bearing: the slot selects state inside a BUFFER, which every thread of every context
+// shares, so two contexts building graphs on two threads must not see each other's selection.  The thread that
+// builds the graph is the thread that resolves it.
+static thread_local int g_meta_view_slot = 0;
+
+// 8 slots = 4 contexts' pairs.  A target + a drafter is 2; the counter refuses to promise more than it can keep
+// (llama_context warns once when it has to wrap) rather than silently sharing a live context's slot.
+static constexpr int g_meta_n_view_slots = 8;
+static_assert(g_meta_n_view_slots % 2 == 0, "each context owns a PAIR of view slots");
 
 void ggml_backend_meta_set_view_slot(int slot) {
-    GGML_ASSERT(slot >= 0 && slot < 2);
+    GGML_ASSERT(slot >= 0 && slot < g_meta_n_view_slots);
     g_meta_view_slot = slot;
 }
 
@@ -888,8 +911,9 @@ struct ggml_backend_meta_buffer_context {
     // Current solution: rotating set of 2 "compute" containers to hold external views, works correctly for llama.cpp.
     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
     //     currently not possible due to graph-external operations in the backend scheduler.
-    // stc_compute[slot][2]: one rotating pair per view slot (see g_meta_view_slot); slot 1 is created on first use
-    static constexpr int n_view_slots = 2;
+    // stc_compute[slot][2]: one rotating pair per view slot (see g_meta_view_slot); a slot's pair is created on
+    // its first use, so an unused slot costs nothing
+    static constexpr int n_view_slots = g_meta_n_view_slots;
     ggml_backend_meta_simple_tensor_container stc_static;
     ggml_backend_meta_simple_tensor_container stc_compute[n_view_slots][2];
     // views created between graph evals, reset by their creator once the copies that read them are done
@@ -977,6 +1001,7 @@ struct ggml_backend_meta_buffer_context {
     // container `index` of the current view slot, created on the slot's first use
     ggml_backend_meta_simple_tensor_container & compute_container(int index) {
         const int slot = g_meta_view_slot;
+        GGML_ASSERT(slot >= 0 && slot < n_view_slots);
         if (slot > 0 && stc_compute[slot][0].ctxs.empty()) {
             for (auto & stc : stc_compute[slot]) {
                 stc = ggml_backend_meta_simple_tensor_container(stc_compute_params, (int) bufs.size());
@@ -1805,6 +1830,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // TOKEN_SCATTER (sequence parallelism): contiguous token slices (equal, or one token more on the first
         // T % n devices) of a mirrored input -- or of a partial sum
         // whose all-reduce graph_compute turns into a reduce-scatter (assume_sync sees that one as mirrored
+        // too).  Returned here: no source is split, so the ratio bookkeeping below has nothing to take over.
         if (tensor->op == GGML_OP_TOKEN_SCATTER) {
             const int axis = ggml_get_op_params_i32(tensor, 0);
             GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
@@ -1813,6 +1839,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             for (int k = axis + 1; k < GGML_MAX_DIMS; k++) {
                 GGML_ASSERT(tensor->ne[k] == 1 && "token_scatter: the token axis must be the slowest dim");
             }
+            // an odd token count: the first T % n_bufs devices take one token more
             ggml_backend_meta_split_state ret = {ggml_backend_meta_split_axis(axis), {0}, {1}, 1};
             const int64_t nt = tensor->ne[axis];
             for (size_t j = 0; j < n_bufs; j++) {
@@ -2177,6 +2204,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     };
     // Resolve THIS tensor's cache version before the walk (TODO #330): a version switch here would move the
     // version the walk is about to fill, and the walk would then be stranded.  A switch is a search of the
+    // other versions for an entry byte-identical to the tensor, else a recycle of the least recently used
     // one; under the pin a nested lookup only invalidates its own stale entry instead.
     const std::pair key = std::make_pair(tensor, assume_sync);
     auto * cache = &buf_ctx->split_state_cache[buf_ctx->split_state_cache_cur];
@@ -2193,6 +2221,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             cache->erase(it);
             it = cache->end();
             return;
+        }
+        // the tensor changed: switch to the cache version in which it is unchanged, else recycle the least recently used one
         int k_new = -1;
         for (int k = 0; k < buf_ctx->n_split_state_caches && k_new < 0; k++) {
             if (k == buf_ctx->split_state_cache_cur) {
@@ -2267,6 +2297,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     const bool verify_hit = it != cache->end() && ss_verify && !ss_verify_active;
     if (it == cache->end() || verify_hit) {
         ss_verify_active = ss_verify_active || verify_hit;   // the recomputation's own source lookups are not verified
+        const ggml_backend_meta_split_state c = verify_hit ? it->second.get() : ggml_backend_meta_split_state{};   // copy: the recursion may recycle this version
         const ggml_backend_meta_split_state ss = calculate_split_state();
         if (verify_hit) {
             bool same = ss.axis == c.axis && ss.n_segments == c.n_segments;
@@ -2319,6 +2350,7 @@ static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {
 // allocator has not given its inherited buffer yet.  Out of line on purpose: the hot dispatcher below
 // runs on every tensor of every graph allocation (~10k lookups per decode step under `-sm tensor`), so
 // it keeps the exact pre-#170 two-test shape and this path -- which only the #170 alias case and host
+// tensors take -- is kept out of it (issue #184).
 #if defined(__GNUC__)
 #  define GGML_META_COLD __attribute__((noinline, cold))
 #else
@@ -2772,6 +2804,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
         // inside.  Whole rows are one description; the ragged ends are one plan call each (see set_row_clipped).
         const size_t row_stride = axis == GGML_BACKEND_SPLIT_AXIS_0 ? tensor->nb[1] : tensor->nb[2];
         // FLAT rows: a 3-D/4-D tensor's rows run on across the outer dimensions (they are contiguous), so the bound is
+        // the tensor's byte size over the row stride, not ne[1] (a model load writes dims 1..3 as one row range).
         const size_t ne_rows    = ggml_nbytes(tensor) / row_stride;
 
         size_t pos = offset;
@@ -2811,6 +2844,9 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
                     /*zero_tail =*/ fused);
         }
         return;
+    }
+
+    // A deep (axis-2) split and a MIRRORED tensor take whole plan pieces: the window is one or more whole slabs, and a
     // replicated run (`mirrored`) is written to EVERY device because the plan names the one that reads it.
     for (const auto & p : ggml_backend_meta_plan_pieces(tensor, offset, size, __func__)) {
         const size_t j_first = p.mirrored ? 0 : (size_t) p.device;
@@ -3355,6 +3391,7 @@ struct ggml_backend_meta_context {
     // chunked upload can then hand the NEXT chunk -- whose first bytes are real weight data -- to the
     // SYNCHRONOUS splice, and a synchronous write is not ordered against copies already queued on a device
     // stream: a late guard zeroes those bytes, so two loads of the same file produce different weights (each
+    // load internally deterministic, the fingerprint differing between loads).  This flag means "an async
     // segmented upload may still be in flight on a model/weights buffer"; the synchronous arm drains it
     // first, which also restores the intended ordering (guard first, real bytes after).
     bool                        seg_upload_async_pending = false;
@@ -3506,6 +3543,7 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend);
 // Issue #308, kill switch: `GGML_META_SEG_DRAIN=0` restores the pre-fix ordering (the synchronous splice does
 // not wait for a queued async segmented upload) so the fix has an A/B and bisect arm.  The census
 // (`GGML_META_SEG_DRAIN_LOG=1`) prints one line per drain, because a fix whose firing is invisible cannot be
+// gated -- the load-path defect it repairs is a data race that a passing run does not disprove.
 static bool ggml_backend_meta_seg_drain_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_META_SEG_DRAIN");
@@ -3875,6 +3913,7 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * 
 
     // MIRRORED: a single contiguous copy per device covers the whole tensor.
     // Split op-offload (wip/tensor-split-expert-split): the tensor is uploaded whole and each device
+    // owns a *strided* slice (every `chunk_size_full`, take `chunk_size_j`), so it is gathered on the
     // host into the ring slot -- which keeps the transfer on the copy stream (queueable) instead of the
     // in-order spliced path, whose pre-upload host synchronize exposed it (§25).
     const size_t size = ggml_nbytes(input_cpy);
@@ -5220,6 +5259,7 @@ static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
 
 // A split table must be servable on EVERY device before the ring is skipped, so this is all-or-nothing (and
 // "asked" -- a split of devices that do not implement the query keeps the ring as before).
+// wip/moe-expert-cache (session 7) identity fast path: forward to every simple backend and take the
 // input over only if ALL of them can (a mixed outcome would leave one device reading an arena nobody
 // filled).
 static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const struct ggml_tensor * weight,
@@ -5246,8 +5286,12 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const 
     }
     return all;
 }
+
+// TODO #133: side-effect-free form of the take-over query, forwarded per device.  `stage_input` stages the
 // whole split input from the host master, so the scheduler asks this BEFORE it lets the meta backend stage:
+// an identity table is served in place at any width (the take-over below skips the copy), and staging it
 // first would fill every device's ring slot with bytes no kernel then reads -- the per-ubatch re-copy
+// `TODO` #133 is about, charged once more on top.  Every device must agree, exactly as for the take-over.
 static bool ggml_backend_meta_moe_cache_in_place(ggml_backend_t backend, const struct ggml_tensor * weight,
         const struct ggml_tensor * weight_cpy, int64_t n_tok) {
     if (weight == nullptr || weight_cpy == nullptr || weight->ne[2] < 1) {
@@ -5437,6 +5481,7 @@ static bool ggml_backend_meta_moe_cache_remap(ggml_backend_t backend, const stru
         }
         if (!simple_backend->iface.moe_cache_remap(simple_backend, weight, simple_tensor, ids_j, check_only)) {
             // Short-circuit BOTH passes: on the check pass one device's no is the whole answer, and on the
+            // committing pass the scheduler must stop redirecting and take the fallback (which resets the
             // tables that did commit).
             all = false;
             break;

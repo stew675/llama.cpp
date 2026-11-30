@@ -607,6 +607,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         // H * n_seqs of 5..7 is unmeasured and takes the sequential kernel.
         // This does NOT reintroduce the issue-#309 impurity: n_seqs is a property of the batch, not of a
         // speculator (a draft/verify batch on one sequence keeps n_seqs == 1), and n_rs_batch is not read
+        // here.  What it does do is make a multi-sequence ubatch take the sequential kernel where a
         // single-sequence one takes chunked -- the same batch-composition split `n_seqs > 1` already has.
         bool chunked_on = (chunked_env != 0);
 #if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)

@@ -146,6 +146,7 @@ struct common_speculative_deleter {
 
 typedef std::unique_ptr<common_speculative, common_speculative_deleter> common_speculative_ptr;
 
+// wip/slab-transient-absorption (step 4): load the draft MODEL only.  `common_init_result` calls this
 // BEFORE creating the target context, so the draft's weights are resident when the slab sizes itself from
 // the free VRAM it measures -- their per-device (asymmetric) footprint is then measured, not predicted.
 // The draft CONTEXT still comes after the target context (it needs `ctx_other`).  Returns nullptr when the

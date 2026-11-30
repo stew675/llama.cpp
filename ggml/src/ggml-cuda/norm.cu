@@ -397,6 +397,11 @@ static __global__ void rms_norm_f32(const T *     x,
                 __syncthreads();
             }
         }
+    }
+}
+
+// Two RMS_NORM + SCALE pairs in one launch (the GDN q and k l2 norms of build_gdn_l2_norm): blocks [0, nrows) take
+// (x0, dst0), blocks [nrows, 2*nrows) take (x1, dst1).  The per-row body is rms_norm_f32<block_size, false, false, true>'s
 // (same reduction, same `scale_out * (scale * x)`), so each output is bit-identical to its own launch.
 template <int block_size>
 static __global__ void rms_norm_scale_pair_f32(const float * x0, float * dst0, const float * x1, float * dst1,

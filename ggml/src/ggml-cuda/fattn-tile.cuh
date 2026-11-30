@@ -414,13 +414,16 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
     return (ggml_cuda_fattn_tile_get_config(DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
 }
 
+// V4: native quantized K/V tile load.  Same (i, j) thread mapping as the matrix's half2 loader, but
 // each 16-byte (GGML_CUDA_FA_Q8_CHUNK element) tile chunk is dequantized from the raw q8_0/q4_0 source
 // instead of copied (see ggml_cuda_fattn_dequantize_q8_0_chunk / _q4_0_chunk).  `el_off` is the
 // element offset of the tile's first column within its row; `stride_KV` is the row stride in bytes and
 // `KV` points at row 0 of the tile's column slice (i.e. a byte-addressed equivalent of the half2 call
 // above).  The staged values are identical to the F16 conversion's, so the rest of the kernel is
 // unchanged.
+//
 // It stays a function of its own BESIDE the loader matrix (fattn-common.cuh) rather than becoming a
+// `char -> half2` specialisation of it: upstream's refactor has no native-quantized arm at all (its
 // typed instances stage every non-F16 pair through the F16 conversion), and this loader is addressed
 // by (element offset, byte stride) where the matrix is addressed by (chunk count, row window).
 // Forcing it into the matrix would distort both, and the mechanism is the point (T-32/M2, block 15).
@@ -507,6 +510,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
 
 // Native BF16 tiles with FP32 math need the packed BF16 dot (RDNA3+, device pass only).
 // Without it, the kernel uses the F16-math path with BF16->F16 tile conversion (the matrix's
+// nv_bfloat162 -> half2 specialisation).  A typed instance is the K/V PAIR (D104), so the BF16
 // arithmetic arm is the one whose BOTH operands are BF16; a mixed pair stages both operands into
 // F16 tiles, which is what the delivery's single-type kernel did when its two operands disagreed
 // (they never did: the launcher chose one type for both).
@@ -547,10 +551,14 @@ static __device__ __forceinline__ void flash_attn_tile_rescale_VKQ(T_acc * const
 #define GGML_CUDA_FATTN_TILE_Q_GLOBAL 0
 #endif // defined(GGML_USE_HIP) && defined(RDNA2)
 
+#if defined(GGML_USE_HIP) && defined(GCN)
 // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
 // Upstream's `ec3dac264`-era sparse tile arm is a **GCN-only** capability and the delivery ships it INERT
+// on RDNA by construction: this predicate and the dispatch below it are compiled only for GCN, so an
 // RDNA build never instantiates `flash_attn_tile<..., use_sparse = true>` at all (see also the
 // `#ifndef GCN` NO_DEVICE_CODE guard inside the kernel, and `shall_use_sparse`'s own
+// `GGML_CUDA_CC_IS_GCN(cc)` requirement -- three independent gates, the compile-time one being the one
+// that makes the arm unreachable rather than merely unselected).
 static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
         const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
     return DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
@@ -559,6 +567,7 @@ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
 }
 
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
+#endif // defined(GGML_USE_HIP) && defined(GCN)
 
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
@@ -567,6 +576,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         const half2 * __restrict__ Qg_base, // Q as half2 in global memory (see launch_fattn), or nullptr
         const int   * __restrict__ q_row,   // per Q column of this warp: row index into Qg_base
         T_Q        * const Q_tmp,
+        const T_K  * const __restrict__ K_h2,
         T_tile     * const KV_tmp,
         const int stride_K2,
         const int k_VKQ_0,
@@ -588,6 +598,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     // The native arm is chosen by the instance's compile-time K/V type, which is also what derives
     // need_f16_K in the launcher, so a biased op over a native cache reads it natively with the bias
     // applied at the KQ level (iter's `bias_indexed` term).  Only the ROWS form needs the indirection,
+    // which is what `use_kv_rows` selects below.
+    // A sparse load always takes the indirection-capable staged loader: the native (V4) dequant loader
+    // has no indirect arm, and `use_sparse` is compile-time so the native instantiation is simply not
     // used for the sparse one.  The launcher pairs this with a forced F16 staging (need_f16_K), because
     // a staging buffer this branch does not fill would read unwritten memory (the Issue #30 item 2 trap).
     if constexpr (!use_sparse && ggml_cuda_fattn_native_type_from_kernel<type_K>() != FATTN_KV_NATIVE_NONE) {
@@ -843,6 +856,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                     // the mask term, plus upstream #33063's indexed bias: one bias bin per (query, key)
                     if (bias_indexed || ncols2 > 1 || mask) {
                         const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
+                        __builtin_assume(k >= 0); // avoid sign extension and register spills on RDNA
                         const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
                         KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope*(bias_indexed ? bias.add(m, j, k) : m);
                     }
@@ -1094,9 +1108,15 @@ __launch_bounds__(ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols1*ncols2),
 static __global__ void flash_attn_tile(
         const float2 * Q_ptr,
         [[maybe_unused]] const char * Q_h2_ptr,
+        const char * K_ptr,
+        const char * V_ptr,
+        const half * mask_ptr,
         const float * sinks_ptr,
+        const int  * KV_max_ptr,
+        const int  * KV_rows_ptr,
         const uint32_t * kq_blocks_ptr,
         float      * dst_ptr,
+        float2     * dst_meta_ptr,
         const float scale,
         const float max_bias,
         const float m0,
@@ -1118,14 +1138,19 @@ static __global__ void flash_attn_tile(
                             const fattn_kv_stage_t,
                             // wip/fa-stage-chunking (TODO #114): the per-row partial contract is
                             // MMA-prefill only; the tile kernel keeps its single whole-prefix launch.
+                            float2 *, const int,
         const fattn_bias_indexed bias) {
 #ifdef FLASH_ATTN_AVAILABLE
+    // The typed instance's own element types (D104): upstream's `ggml_cuda_fattn_kv_dtype` is F16-only,
     // so the delivery's wider type set maps here instead -- BF16 keeps packed BF16 registers (T-32),
     // and every other type (the native quantized arms included) addresses the row with a 4-byte
     // element, which is what the byte-addressed native loader converts from as well.
     using T_K = std::conditional_t<type_K == GGML_TYPE_BF16, nv_bfloat162, half2>;
     using T_V = std::conditional_t<type_V == GGML_TYPE_BF16, nv_bfloat162, half2>;
 
+    const float2 * GGML_CUDA_RESTRICT Q      = Q_ptr;
+    const char   * GGML_CUDA_RESTRICT K      = K_ptr;
+    const char   * GGML_CUDA_RESTRICT V      = V_ptr;
     const half   * GGML_CUDA_RESTRICT mask   = mask_ptr;
     const float  * GGML_CUDA_RESTRICT sinks  = sinks_ptr;
     // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
@@ -1134,10 +1159,12 @@ static __global__ void flash_attn_tile(
     const uint32_t * GGML_CUDA_RESTRICT kq_blocks = kq_blocks_ptr;
     const int  * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
     float      * GGML_CUDA_RESTRICT dst      = dst_ptr;
+    float2     * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
 
     // Skip unused kernel variants for faster compilation:
 
     // Belt and braces for the RDNA-inert rule: the dispatch that could pass use_sparse = true is itself
+    // compiled only for GCN (see the launcher), so on RDNA this branch is the only trace of the arm.
 #ifndef GCN
     if constexpr (use_sparse) {
         NO_DEVICE_CODE;
@@ -1151,8 +1178,12 @@ static __global__ void flash_attn_tile(
         GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, kq_blocks, dst, dst_meta, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap, derived,
             ne00, ne01, ne02, ne03,
+                  s01, s02, s03,
             ne10, ne11, ne12, ne13,
+                  s11, s12, s13,
+                  s21, s22, s23,
                   ne31, ne32, ne33,
+                  s31, s32, s33);
         NO_DEVICE_CODE;
         return;
     }
@@ -1181,11 +1212,17 @@ static __global__ void flash_attn_tile(
     const float2 * Q_f2 = Q + s03*sequence + s02* head0;
     // The strides arrive divided by the instance's own element size (upstream's typed contract), so
     // the typed pointers index in T_K / T_V elements and the byte-addressed native operands multiply
+    // back by it.
+    const int64_t off_K = s13*sequence + s12*(head0 / gqa_ratio);
+    const int64_t off_V = s23*sequence + s22*(head0 / gqa_ratio);
+    const T_K * K_h2 = (const T_K *) (K + off_K);
     const T_V * V_h2 = (const T_V *) (V + off_V); // K and V have same shape
 
     // Native K/V rows for the quantized path (V4 + issue #30 item 2, elided for every other type).  The
     // tile kernel reads bf16 natively through its own T_K/T_V, so it never needs the bf16 arm here, and
+    // each operand carries its own native code: a typed instance's two halves can differ (they only do
     // for the pairs a mixed cache reaches, which the launcher stages to one type -- the per-operand
+    // form is what keeps the two halves independent).
     constexpr int kv_native_self_K = ggml_cuda_fattn_native_type_from_kernel<type_K>();
     constexpr int kv_native_self_V = ggml_cuda_fattn_native_type_from_kernel<type_V>();
     constexpr bool kv_is_native_K  = kv_native_self_K != FATTN_KV_NATIVE_NONE;
@@ -1193,12 +1230,14 @@ static __global__ void flash_attn_tile(
     const fattn_kv_native_t kv_q8 = {
         kv_is_native_K ? K + off_K : nullptr,
         kv_is_native_V ? V + off_V : nullptr,
+        s11, s21,
         kv_native_self_K,
         kv_native_self_V,
     };
 
     const half * maskh = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
 
+    // K's and V's strides arrive as BYTES (the launcher takes T_K_stride = char): the native
     // dequantized arm addresses rows by byte, and a q4_0/q5_0 row is not a whole number of half2 (head
     // 96 is 54 bytes), so a typed stride would truncate.  The staged arm reads an F16 copy, whose row
     // is always a whole number of half2, so the division there is exact.
@@ -1306,6 +1345,7 @@ static __global__ void flash_attn_tile(
             if (i0 + np*warp_size*cpy_ne_D <= DKQ || i0 + (threadIdx.y % np)*(warp_size*cpy_ne_D) + threadIdx.x*cpy_ne_D < DKQ) {
                 __align__(16) float tmp_f[cpy_ne_D] = {0.0f};
                 ggml_cuda_memcpy_1<sizeof(tmp_f)>
+                    (tmp_f, Q_f2 + c*s02 + fastmodulo(col_Q_0 + j, ne01)*s01
                                  + i0/2 + (threadIdx.y % np)*(warp_size*(cpy_ne_D/2)) + threadIdx.x*(cpy_ne_D/2));
 
 #pragma unroll
@@ -1535,6 +1575,9 @@ static __global__ void flash_attn_tile(
 #pragma unroll
                 for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
                     tmp[i1] = __half22float2(VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size + i1]);
+                    tmp[i1].x = fattn_normalize(tmp[i1].x, rowsum);
+                    tmp[i1].y = fattn_normalize(tmp[i1].y, rowsum);
+                }
                 if (i0 + warp_size*cpy_ne_D <= DV/2 || i0 + threadIdx.x*cpy_ne_D < DV/2) {
                     ggml_cuda_memcpy_1<sizeof(tmp)>(&dst[j_dst_unrolled*DV + 2*i0 + threadIdx.x*(2*cpy_ne_D)], tmp);
                 }
@@ -1549,6 +1592,9 @@ static __global__ void flash_attn_tile(
 #pragma unroll
                     for (int i1 = 0; i1 < cpy_ne_D/2; ++i1) {
                         float2 & val = VKQ[jc0*((DVp/2)/warp_size) + i0/(2*warp_size) + i1];
+                        val.x = fattn_normalize(val.x, rowsum);
+                        val.y = fattn_normalize(val.y, rowsum);
+                    }
                     ggml_cuda_memcpy_1<cpy_ne_D*4>(
                         &dst[j_dst_unrolled*DV + i0 + threadIdx.x*cpy_ne_D],
                         &VKQ[jc0*((DVp/2)/warp_size) + i0/(2*warp_size)]);
@@ -1615,12 +1661,16 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     const bool need_f16_V = V->type != type_V;
 
     // The instance's own native read type, per operand.  FATTN_KV_NATIVE_NONE = the launcher stages.
+    // Passing it to launch_fattn is what keeps the launcher from skipping the staging of a q8_0/q4_0
     // operand this F16 instantiation would then read as F16 (mixed K/V pairs, test-backend-ops
     // FLASH_ATTN_EXT).  bf16 is read natively via the kernel's own T_K/T_V (its `kv_q8` type is NONE),
     // but the launcher must still be told not to stage it.
+    //
+    // Both halves of the pair are counted only when they agree, because launch_fattn takes ONE
     // kv_native_kernel override for the whole launch: a diagonal instance (the only pair the host
     // dispatch selects) passes its own code, and a mixed instance -- reachable only at
     // GGML_CUDA_FA_QUANTS=all, and never selected by ggml_cuda_fattn_tile_type -- passes NONE so the
+    // launcher keeps the classic F16 conversion for both operands.
     constexpr int kv_native_cap_K =
         type_K == GGML_TYPE_BF16 ? FATTN_KV_NATIVE_BF16 : ggml_cuda_fattn_native_type_from_kernel<type_K>();
     constexpr int kv_native_cap_V =
@@ -1632,6 +1682,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
 
     constexpr size_t nbytes_shared = 0;
 
+#if defined(GGML_USE_HIP) && defined(GCN)
     // Upstream `bb5aacd61` (#30370): the GCN sparse tile arm.  This dispatch is compiled ONLY for GCN,
     // so on RDNA no `flash_attn_tile<..., use_sparse = true>` instantiation exists at all and the arm
     // is inert by construction (see the predicate's comment for the other two gates).  Sparse takes
@@ -1649,6 +1700,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             return;
         }
     }
+#endif // defined(GGML_USE_HIP) && defined(GCN)
 
     if (Q->ne[1] <= 8) {
         // Speculative verify batches (n_q = n_draft+1 <= 8) must produce the same
@@ -1792,6 +1844,7 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     const ggml_tensor * mask = dst->src[3]; // null for a derived mask (upstream #32217 declaration)
     // A mask with a head dimension is not shared by the Q heads of a K/V head (upstream #32217), and the
     // mask is asked through the one predicate (ggml_cuda_flash_attn_ext_has_mask): a derived op carries
+    // no mask tensor at src[3], and asking src[5] (the kv_rows form) alone made the derived form take the
     // ncols2 = 1 variants where the same op with a packed mask takes ncols2 > 1 (r268)
     const bool use_gqa_opt = ggml_cuda_flash_attn_ext_has_mask(KQV) && (mask == nullptr || mask->ne[2] == 1) &&
         max_bias == 0.0f && Q->ne[1] <= gqa_limit && K->ne[1] % FATTN_KQ_STRIDE == 0;
@@ -1912,14 +1965,19 @@ void ggml_cuda_flash_attn_ext_tile_case(ggml_backend_cuda_context & ctx, ggml_te
 void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // Explicit instantiations, used by the autogenerated template-instances/fattn-tile-*.cu.
+//
 // Since D104 a tile instance is a (type_K, type_V) PAIR carrying every head size inside its TU
+// (upstream 94a1e4b72's form), so the definition macro is upstream's
 // `DECL_FATTN_TILE_CASE(DKQ, DV, type_K, type_V)` -- which is exactly what generate_cu_files.py
 // emits, one file per pair.
 //
 // Every pair the dispatch in fattn-tile.cu can select has to be DECLARED here rather than instantiated
+// implicitly in that TU.  The dispatch names each pair it can reach, so without these declarations the
 // dispatch TU instantiates the whole tile family once per pair itself -- that was 509 s of the build's
 // 538 s wall time on a 16-core machine (measured 2026-09-15, gfx1201, the delivery's runtime-typed
+// form).  Splitting them across the generated files lets them compile in parallel; the kernels
 // themselves are byte-identical either way.  A pair the configuration does not compile is a
+// declaration with no definition, which is harmless: the dispatch only names a pair under
 // `if constexpr (GGML_CUDA_FA_<type_K>_<type_V>)`.
 #define DECL_FATTN_TILE_CASE(DKQ, DV, type_K, type_V)                               \
     template void ggml_cuda_flash_attn_ext_tile_case                                \
@@ -1944,6 +2002,8 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     EXTERN_DECL_FATTN_TILE_CASE(512, 512, type_K, type_V);                          \
     EXTERN_DECL_FATTN_TILE_CASE(576, 512, type_K, type_V)
 
+// TYPES_KV x TYPES_KV: the pairs ggml_cuda_fattn_instances() may compile (the 9 diagonal pairs at the
+// shipped GGML_CUDA_FA_QUANTS default, all 81 with `=all`).
 EXTERN_DECL_FATTN_TILE_HEADS(GGML_TYPE_F16,     GGML_TYPE_F16);
 EXTERN_DECL_FATTN_TILE_HEADS(GGML_TYPE_F16,     GGML_TYPE_Q4_0);
 EXTERN_DECL_FATTN_TILE_HEADS(GGML_TYPE_F16,     GGML_TYPE_Q4_1);

@@ -46,11 +46,12 @@ static constexpr int64_t HC_BF16_MAX_TOKENS = 16;
 
 // The same band for the QSA decode arm policy: the "dense decode below the arch crossover"
 // arm must not be gated on n_tokens == 1, or a W=1 decode and a W=(--spec-draft-n-max + 1)
+// verify of the same state take different attention regimes (dense vs sparse top-k
 // selection) and the greedy stream diverges - measured 2026-09-11 with an arm trace: at
 // n_kv = 2304 > width = indexer_top_k + r - 1 = 2051 the plain run took the dense arm and
 // the verify the sparse one from the first decode graph on.  Prefill (n_tokens >> the band)
 // keeps the sparse selection (the arch policy: "prefill is untouched, QSA always").
-// The effective band is extended to the widest speculative verify batch (cparams.n_rs_batch,
+// The effective band is extended to the widest rollback (n_rs_seq + 1 per-seq tokens,
 // i.e. common_speculative_n_max() + 1) in build_layer_attn: this constant is only the
 // no-speculation floor.  With --spec-draft-n-max clamped at 7 the verify is <= 8 tokens and
 // the floor covers it, but a deeper draft (n_max > 7, LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0) makes
@@ -705,6 +706,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
                 /*budget*/     ml.lazy.managed_budget,
             });
             // keep the ggml tensor for metadata/counts only; its data is never loaded.
+            // the range must also stay out of the load-time WILLNEED prefetch (the
             // kernel would fault the whole table in), so record it as a lazy range
             ml.lazy.add_range(ple_name, *ple_w);
             per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
@@ -944,6 +946,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
                     ggml_row_size(GGML_TYPE_F32, out_n), 0);
             // the head view is strided (its row also holds the inject tail), and the
             // batched consumers (build_moe_ffn) reshape their input, so the verify
+            // band needs a contiguous copy; nt == 1 does not take that path, so the
             // decode graph keeps the view untouched.  A contiguous copy preserves
             // the values bit for bit, so decode and verify stay identical.
             if (nt > 1) {
@@ -982,6 +985,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         // The inject slice is a STRIDED view of the merged GEMM (its rows also hold the hc_down tail), and
         // build_hc_combine pins whatever it is handed.  Materialize it contiguous: the combine+norm fusion
         // then reads a tensor that owns its buffer and is pinned (see the matcher's w_ok), which is what
+        // lets a merged-tensor GGUF take the same fusion a separate-tensor one does.  A `cont` is a plain
         // row copy -- the values (and so the chain's result) are unchanged bit for bit.
         *inject = ggml_cont(ctx0, ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo)));
         cb(*inject, "hc_inject", il);
@@ -2011,6 +2015,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     // TODO #125: unlike the per-block half, this one can be derived at ANY width.  At n_tokens == 1
     // the per-block bias stays the uploaded tensor (the fused decode score op applies it itself),
     // but the per-cell half is exactly the visibility keys, and handing the top-k the derived form
+    // is what lets it take the BLOCK-level radix path instead of re-reading the [n_kv] mask on
     // every pass.  The attention still reads the mask (qwen4exp_want_derived_vis keeps its own
     // n_tokens > 1 gate), so this changes the top-k only.
     const bool vis_supported = dbias_mode != 0 && qwen4exp_derived_vis_enabled() &&
@@ -2598,7 +2603,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
     ggml_tensor * top_k_kv = nullptr;
     if (qsa_sparse && mctx_cur->has_kv_pool()) {
-        const int64_t pool_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_batch);
+        const int64_t pool_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_seq + 1);
         if (n_tokens <= pool_band && mctx_cur->kv_pool_serves((uint32_t) n_tokens)) {
             top_k_kv = mctx_cur->build_kv_pool_resolve(ctx0, top_k, inp->get_k_idxs(), il);
             ggml_build_forward_expand(gf, top_k_kv);
@@ -2788,16 +2793,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
             const int64_t env = qsa_env_tokens("LLAMA_QSA_DENSE_PREFILL_UNTIL");
             return env >= 0 ? env : 0;
         }();
+        // the dense decode band and the verify width: a speculative verify batch must take the
         // dense decode arm whenever the W=1 decode does (see QSA_DECODE_BAND above).  The widest
-        // batch that can be a verify is cparams.n_rs_batch (the rollback bound = the longest
+        // batch that can be a verify is n_rs_seq + 1 (the rollback bound = the longest
         // enabled draft + 1), so the effective band is at least that wide; it is 1 without
         // speculation, which leaves the plain QSA_DECODE_BAND in charge.
-        const int64_t qsa_decode_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_batch);
+        const int64_t qsa_decode_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_seq + 1);
         if (shortcut && n_kv <= width) {
             build_qsa_store_k(mctx_hyb, cur, il);
         } else if (qsa_dense_decode_until > 0 && n_tokens <= qsa_decode_band && n_kv < qsa_dense_decode_until &&
                    !qwen4exp_kv_streams(mctx_hyb, n_kv)) {
             // arch policy gate: dense decode below the crossover depth (store keys only).
+            // qsa_decode_band, not n_tokens == 1: the verify batch must take the same arm as
             // the W=1 decode (see QSA_DECODE_BAND above).
             // B2: ... but NOT while the KV is streaming -- a spilled read is `bytes/55.7 GB/s` over the link,
             // so the dense arm's `O(depth)` read dominates and the sparse arm wins (see qwen4exp_kv_streams).
@@ -2806,6 +2813,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
                    n_kv < qsa_dense_prefill_until) {
             // arch policy, prefill half: dense attend below the prefill crossover (store keys
             // only).  n_tokens > qsa_decode_band keeps this arm disjoint from the decode one, so
+            // a W=1 decode and a W=(--spec-draft-n-max + 1) verify of the same state still take
             // the same arm; a prefill chunk is > the band by definition (a chunk <= the band
             // cannot be distinguished from a verify batch - that is the point).
             build_qsa_store_k(mctx_hyb, cur, il);
@@ -3401,7 +3409,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         int64_t              state_cols,
         int64_t              channels,
         int                  il) {
-    // upstream's replay engine (off by default here: D102, TODO #401)
+    // a rollback depth means the replay engine (the delivery's only one, TODO #401)
     if (cparams.rs_replay) {
         return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
     }
@@ -3427,31 +3435,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
 
-    // [TAG_RECURRENT_ROLLBACK_SPLITS] keep the last state_cols columns once per rollback slot,
-    // slot s ending s tokens earlier so a rollback of s tokens reads a history that never saw them
+    // no rollback depth (no speculator): one state row, one tail write
     const size_t row_size = ggml_row_size(conv_states_all->type, row_total);
-    const uint32_t mem_size = mctx_cur->get_size();
+    ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
+            state_cols, channels, n_seqs,
+            conv_input->nb[1], conv_input->nb[2],
+            ggml_row_size(conv_input->type, conv_input->ne[0] - state_cols));
 
-    const int64_t n_slots = (int64_t) cparams.n_rs_seq + 1;
+    ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
+            state_cols * channels, n_seqs,
+            conv_states_all->nb[1],
+            kv_head * row_size);
 
-    for (int64_t slot = 0; slot < n_slots; ++slot) {
-        const int64_t s_idx = std::max<int64_t>(0, conv_input->ne[0] - state_cols - slot);
-
-        ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
-                state_cols, channels, n_seqs,
-                conv_input->nb[1], conv_input->nb[2],
-                ggml_row_size(conv_input->type, s_idx));
-
-        ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
-                state_cols * channels, n_seqs,
-                conv_states_all->nb[1],
-                (slot * mem_size + kv_head) * row_size);
-
-        // copy the strided tail straight into the slot (one copy, a 2D memcpy on CUDA) instead of cont + cpy;
-        // LLAMA_CONV_TAIL_CONT=1 restores the intermediate contiguous copy for A/B
-        static const bool tail_cont = [] { const char * e = getenv("LLAMA_CONV_TAIL_CONT"); return e != nullptr && atoi(e) != 0; }();
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_cont ? ggml_cont(ctx0, tail) : tail, dst));
-    }
+    // copy the strided tail straight into the row (one copy, a 2D memcpy on CUDA) instead of cont + cpy;
+    // LLAMA_CONV_TAIL_CONT=1 restores the intermediate contiguous copy for A/B
+    static const bool tail_cont = [] { const char * e = getenv("LLAMA_CONV_TAIL_CONT"); return e != nullptr && atoi(e) != 0; }();
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_cont ? ggml_cont(ctx0, tail) : tail, dst));
 
     return conv_input;
 }

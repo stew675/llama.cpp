@@ -49,6 +49,7 @@ static constexpr __host__ __device__ int calc_rows_per_block_override(int rows_p
 #ifndef GGML_MMVQ_RDNA4_DECODE_GRID
 #define GGML_MMVQ_RDNA4_DECODE_GRID 1792
 #endif
+// The types that take that row loop (Q3_K loses 8-35 % from it); the others compile to the one-row kernel as before.
 static constexpr __host__ __device__ bool mmvq_decode_grid_loop_type(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS ||
            type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S;

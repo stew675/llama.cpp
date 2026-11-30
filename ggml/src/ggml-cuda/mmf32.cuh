@@ -4,6 +4,7 @@
 
 // mmf32 -- the F32 "skinny" prefill GEMM (block 06).
 //
+// WHY THIS EXISTS.  A non-quantized weight with more than 16 token columns cannot take `mmf` (there is no
 // F32 MMA form on RDNA: `amd_mfma_available` is CDNA-only and `amd_wmma_available` covers f16/bf16), so on
 // RDNA it falls through `ggml_cuda_mul_mat_cublas()` to rocBLAS, which dispatches to hipBLASLt.  That path
 // costs twice: hipBLASLt picks its solution per process start from a heap-ordered container, so the prefill

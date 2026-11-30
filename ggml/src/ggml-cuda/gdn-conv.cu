@@ -4,8 +4,10 @@
 #include "ggml-cuda-gdn-arms.cuh"   // ggml_cuda_ssm_prescan_match_at (the pre-scan owns the node we step aside for)
 #include <cstdlib>
 #include <algorithm>
+
 // The direct kernel is bit-identical to the CONCAT+SSM_CONV+SILU reference: same 4-tap reduction
 // order, same silu, and `gdn_concat_tail` still materializes the snapshot tail.
+//
 // The conv state may be a VIEW of the recurrent cache row that the snapshot CPY writes back (upstream #28841's in-place
 // read, llama_memory_recurrent_context::get_rs_in_place): then the folded kernel is the only correct reader, because it
 // reads this channel's three taps before it writes them -- see gdn_conv_snap_safe / gdn_conv_check.
@@ -29,6 +31,7 @@ static bool gdn_conv_enabled() {
     // Cache the switch: this runs once per conv launch, and getenv() is expensive on Windows.
     static const bool disabled = getenv("GGML_CUDA_DISABLE_CONV_FUSION") != nullptr;
     return !disabled;
+}
 
 // tail-only materialization of the concat: columns [tail_from, T+3) of every channel row
 static __global__ void gdn_concat_tail(const float * __restrict__ state, const float * __restrict__ x, float * __restrict__ out,
@@ -86,6 +89,7 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
                 const int jp = snap.col[s] + j;
                 snap.dst[s][c * 3 + j] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * C + c];
             }
+        }
     }
     float wr[4];
 #pragma unroll
@@ -163,6 +167,7 @@ static bool gdn_conv_noop(const ggml_tensor * t) {
 // A destination that IS the state row is the ONE overlap the fold must take, not refuse: that is the in-place
 // recurrent-state read (upstream #28841, llama_memory_recurrent_context::get_rs_in_place), where the conv state is a view
 // of the cache row the store writes back.  The kernel reads this channel's three taps into registers BEFORE it writes
+// them (`sr[3]` at the top of gdn_conv_direct_kernel, and the `may be the write-back to that row` comment above it), so
 // the read is ordered ahead of the write inside one thread -- the same order the CPY it replaces would give.  Refusing
 // here is what does NOT work: it leaves the CONCAT fold in place with the snapshot CPY still in the graph, so the store
 // lands between the read and the conv and the conv then reads the state the store has ALREADY replaced.
@@ -233,6 +238,7 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
     if (tr->ne[0] != T || tr->ne[1] != C || tr->view_offs != 0) return false;
     if (cc->ne[0] != T + 3 || cc->ne[1] != C || cc->ne[2] != 1 || cc->ne[3] != 1 || !ggml_is_contiguous(cc)) return false;
     int n_snap = 0; bool snap_ok = true;
+    // On RDNA4 and RDNA3_0 the 1..255-token batches (decode and the speculative verify step) take the fused path too; otherwise
     // their CONCAT is a generic non-contiguous copy per layer (decode: the ssm_conv_in epilogue, which steps aside for this path).
     // Same kernels, bit-identical.  GGML_CUDA_FUSE_GDN_CONV_VERIFY=0 turns it off.
     static const bool conv_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_VERIFY"); return e == nullptr || atoi(e) != 0; }();
@@ -262,6 +268,7 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
         }
         if (t->op == GGML_OP_CONT && t->src[0]->op == GGML_OP_VIEW && t->src[0]->view_src == cc) { snap_ok = false; continue; }
         // the SET_ROWS of that store (src[0] the window view above, src[1] the slot order, src[2] the cache slots) reads the
+        // materialized tail; the direct kernel does not take its writes (no snapshot fold, so no deferred state gather either)
         if (t->op == GGML_OP_SET_ROWS && t->src[0]->op == GGML_OP_VIEW && t->src[0]->view_src == cc &&
                 t->src[1] && t->src[1]->view_src != cc && t->src[1] != cc && t->src[2] && t->src[2] != cc && t->src[2]->view_src != cc) {
             snap_ok = false; continue;
@@ -478,6 +485,7 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
 
 // One token (decode; GGML_CUDA_FUSE_GDN_CONV_DECODE=0: off): the direct conv only where it also takes the q / k l2 norm pair (otherwise the ssm_conv_in epilogue,
 // which writes the CONCAT inside the in-proj GEMV, is cheaper) and only where the decode-only ssm_prescan fusion would not
+// take the conv.  Uses data pointers: compute time only.  Every compute-time caller (CONCAT, SSM_CONV, the ssm_conv_in
 // stand-down, the snapshot and gather folds) goes through the two matchers above, so they all decide the same way.
 static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m) {
     if (m.T > 1) {
@@ -532,6 +540,7 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
 }
 
 // A snapshot CPY whose write the direct kernel already makes (gm.snap): it launches nothing.  Must run before the batched-copy
+// fusion, which would otherwise take the run of snapshot CPYs.  Returns 1 (the CPY and the no-op node after it, which
 // gdn_conv_snap_safe requires) when the node is skipped, 0 otherwise.
 int ggml_cuda_gdn_conv_snap_try_fuse(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * node = cgraph->nodes[i];
