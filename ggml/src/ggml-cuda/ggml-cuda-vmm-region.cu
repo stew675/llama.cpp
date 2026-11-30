@@ -8,6 +8,8 @@
 // primitive lives inside the backend library, so a diagnostic is the only way to exercise it in-tree).
 
 #include "ggml-cuda-vmm-region.h"
+#include "ggml-cuda-vmm.h"
+
 #include "common.cuh"
 #include "ggml-impl.h"
 
@@ -15,6 +17,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <set>
+#include <utility>
 #include <vector>
 
 // One mapping.  Mixed backing (A2) needs mappings of *different* sizes inside one reservation -- a 2 MiB
@@ -32,6 +38,7 @@ struct vmm_mapping {
     bool     reported = false;
 };
 
+struct ggml_cuda_vmm_region {
     int      device  = -1;
     int      phys    = -1;
     size_t   size    = 0;   // the VA reservation
@@ -55,7 +62,15 @@ struct vmm_mapping {
     void *   probe_dev        = nullptr;
     // Intersection of physical device ordinals granted access across every mapping in this region.
     // Initialized to the owner bit on creation and updated on every `vmm_map` under `g_vmm_region_mtx`.
+    uint32_t peer_mask        = 0;
+    bool     peer_mask_init   = false;
+};
+
 namespace {
+
+std::mutex                          g_vmm_region_mtx;
+std::vector<ggml_cuda_vmm_region *> g_vmm_regions;
+std::atomic<int>                    g_vmm_region_count { 0 };
 
 __global__ void vmm_copy_kernel(uint4 * __restrict__ dst, const uint4 * __restrict__ src, size_t n4) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
@@ -257,6 +272,7 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host 
     // off there, INVARIANTS.md r493), and WDDM grants no GPU-to-GPU peer access, so there is nothing to grant.  The
     // OWNER access above is the whole requirement; a device that does need to read this range stages through host
     // on that platform (`ggml_cuda_peer_copy_staged`), and the census below is what proves this branch ran.
+    uint32_t granted = (r->phys >= 0 && r->phys < 32) ? (1u << (uint32_t) r->phys) : 0u;
 #if defined(_WIN32) && defined(GGML_USE_HIP)
     static const bool peer_note = [](const char * fn, int dev) {
         GGML_LOG_INFO("%s: device %d: Windows WDDM/HIP: peer access to a VMM region is not granted "
@@ -267,6 +283,7 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host 
     (void) peer_note;
 #else
     const int n_dev = ggml_backend_cuda_get_device_count();
+    for (int d = 0; d < n_dev; d++) {
         const int p = ggml_cuda_get_physical_device(d);
         if (p == r->phys) {
             continue;
@@ -275,8 +292,22 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host 
         peer.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         peer.location.id   = p;
         peer.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (cuMemSetAccess(addr, bytes, &peer, 1) != cudaSuccess) {
             (void) cudaGetLastError();   // owner access stands; copies from that peer stage via host
+        } else if (p >= 0 && p < 32) {
+            granted |= 1u << (uint32_t) p;
+        }
+    }
 #endif
+    {
+        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
+        if (!r->peer_mask_init) {
+            r->peer_mask      = granted;
+            r->peer_mask_init = true;
+        } else {
+            r->peer_mask &= granted;
+        }
+    }
     (void) cuMemRelease(handle);   // the mapping keeps the physical alive
     if (vmm_trace_on()) {
         fprintf(stderr, "MMAP   addr=%8.3f MiB bytes=%7.3f host=%d\n", addr_off / 1048576.0, bytes / 1048576.0, (int) host);
@@ -341,6 +372,17 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
         delete r;
         return fail("cuMemAddressReserve refused the VA reservation");
     }
+    r->base      = (void *) base;
+    r->peer_mask = (phys >= 0 && phys < 32) ? (1u << (uint32_t) phys) : 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
+        // Publish the count BEFORE the entry: the lock-free fast path reads the count without the mutex, and a
+        // reader that saw zero after the push but before the store would skip the guard for a live region.
+        // With the store first a reader that sees a non-zero count blocks on the mutex until `push_back` lands.
+        g_vmm_region_count.store((int) g_vmm_regions.size() + 1, std::memory_order_release);
+        g_vmm_regions.push_back(r);
+    }
+
     if (err != nullptr && errsz > 0) {
         err[0] = '\0';
     }
@@ -951,12 +993,72 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
     }
     if (r->probe_host != nullptr) { (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr; }
     if (r->probe_dev  != nullptr) { (void) cudaFree(r->probe_dev);      r->probe_dev  = nullptr; }
+    {
+        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
+        auto it = std::find(g_vmm_regions.begin(), g_vmm_regions.end(), r);
+        if (it != g_vmm_regions.end()) {
+            g_vmm_regions.erase(it);
+        }
+        g_vmm_region_count.store((int) g_vmm_regions.size(), std::memory_order_release);
+    }
     if (r->base != nullptr) {
         if (cuMemAddressFree((CUdeviceptr) (uintptr_t) r->base, r->size) != cudaSuccess) {
             (void) cudaGetLastError();
         }
     }
     delete r;
+}
+
+bool ggml_cuda_vmm_region_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes) {
+    if (nbytes == 0 || (dst == nullptr && src == nullptr)) {
+        return true;
+    }
+    if (g_vmm_region_count.load(std::memory_order_acquire) == 0) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
+    if (g_vmm_regions.empty()) {
+        return true;
+    }
+    const uintptr_t d_lo   = (uintptr_t) dst;
+    const uintptr_t d_hi   = d_lo + nbytes - 1;
+    const uintptr_t src_lo = (uintptr_t) src;
+    const uintptr_t src_hi = src_lo + nbytes - 1;
+
+    bool     in_region = false;
+    uint32_t common    = ~0u;
+    for (const ggml_cuda_vmm_region * r : g_vmm_regions) {
+        if (r == nullptr || r->base == nullptr || r->size == 0) {
+            continue;
+        }
+        const uintptr_t r_lo = (uintptr_t) r->base;
+        const uintptr_t r_hi = r_lo + r->size - 1;
+        if ((dst != nullptr && d_hi >= r_lo && d_lo <= r_hi) ||
+            (src != nullptr && src_hi >= r_lo && src_lo <= r_hi)) {
+            in_region = true;
+            common &= r->peer_mask;
+        }
+    }
+    if (!in_region) {
+        return true;
+    }
+    uint32_t need = 0;
+    if (src_physical >= 0 && src_physical < 32) {
+        need |= 1u << (uint32_t) src_physical;
+    }
+    if (dst_physical >= 0 && dst_physical < 32) {
+        need |= 1u << (uint32_t) dst_physical;
+    }
+    if (src_physical < 0 || src_physical >= 32 || dst_physical < 0 || dst_physical >= 32 || (common & need) != need) {
+        static std::set<std::pair<int, int>> staged_warned;
+        if (staged_warned.insert({ src_physical, dst_physical }).second) {
+            GGML_LOG_INFO("%s: peer copy %d -> %d touches VMM region memory whose grants do not cover both ends "
+                          "(granted 0x%x, needed 0x%x); staging it through host memory\n",
+                          __func__, src_physical, dst_physical, common, need);
+        }
+        return false;
+    }
+    return true;
 }
 
 bool ggml_cuda_vmm_region_capable(int device) {
@@ -1266,7 +1368,40 @@ bool ggml_cuda_vmm_region_selftest(int device) {
     }
 
     // Verify peer-copy guard recognizes this live VMM region through `ggml_cuda_slab_peer_copy_ok`.
+    const int    r_phys = r->phys;
+    void * const r_base = ggml_cuda_vmm_region_base(r);
+    check(ggml_cuda_slab_peer_copy_ok(r_base, r_phys, r_base, r_phys, 4096),
+            "peer_copy_ok: same-device VMM endpoint allowed");
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+    int peer_phys = (r_phys + 1) % 32;
+    {
+        const int n_dev = ggml_backend_cuda_get_device_count();
+        for (int d = 0; d < n_dev; d++) {
+            const int p = ggml_cuda_get_physical_device(d);
+            if (p != r_phys) {
+                peer_phys = p;
+                break;
+            }
+        }
+    }
+    check(!ggml_cuda_slab_peer_copy_ok(nullptr, peer_phys, r_base, r_phys, 4096),
+            "peer_copy_ok: Windows owner-only VMM region src forces host staging");
+    check(!ggml_cuda_slab_peer_copy_ok(r_base, r_phys, nullptr, peer_phys, 4096),
+            "peer_copy_ok: Windows owner-only VMM region dst forces host staging");
+#endif
+    // A platform-independent negative control through the REAL query: ordinal 31 is outside GGML_CUDA_MAX_DEVICES
+    // (16), so no `cuMemSetAccess` grant can ever cover it, and a live region must force host staging.  This is the
+    // only non-vacuous arm on Linux, where every real physical ordinal's grant succeeds.
+    const int probe_peer = (r_phys == 31) ? 30 : 31;
+    check(!ggml_cuda_slab_peer_copy_ok(nullptr, probe_peer, r_base, r_phys, 4096),
+            "peer_copy_ok: live VMM region src with an ungranted peer forces host staging");
+    check(!ggml_cuda_slab_peer_copy_ok(r_base, r_phys, nullptr, probe_peer, 4096),
+            "peer_copy_ok: live VMM region dst with an ungranted peer forces host staging");
+
+    // and it must survive its own teardown (with holes in the mapped set)
     ggml_cuda_vmm_region_free(r);
+    check(ggml_cuda_slab_peer_copy_ok(nullptr, probe_peer, r_base, r_phys, 4096),
+            "peer_copy_ok: freed VMM region unregisters cleanly");
     (void) cudaFree(d_bad);
 
     // The VERDICT is WARN/ERROR, never INFO (issue #275 follow-up).  An INFO line is invisible at every

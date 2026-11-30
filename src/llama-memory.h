@@ -29,6 +29,8 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // wip/kv-residency (TODO #118) B-A: may this memory's ATTENTION cache take the attendance pool
     // (`--kv-attendance-pool`, alias `--kv-region-pool`)?  Only the trunk's: the MTP draft's cache is read
     // densely, so pooling it would only make its reads leave VRAM.
     bool kv_pool;

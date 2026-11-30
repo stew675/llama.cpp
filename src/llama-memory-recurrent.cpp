@@ -219,6 +219,8 @@ static bool rs_moved_out_rollback() {
 // LLAMA_RS_ROLLBACK_DEBUG=1: instrumentation for the recurrent rollback boundary (the RSMTP lines below).  Read
 // ONCE: seq_rm() and prepare() run on every speculative step, and getenv() is slow on Windows (issue #273).
 static bool rs_rollback_debug() {
+    static const bool debug = getenv("LLAMA_RS_ROLLBACK_DEBUG") != nullptr;
+    return debug;
 }
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {

@@ -1515,6 +1515,9 @@ private:
 
     void destroy() {
         flush_prompt_cache();
+        if (prompt_cache && prompt_cache->disk) {
+            prompt_cache.reset();
+        }
 
         spec.reset();
         spec_init.reset();
@@ -6636,11 +6639,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (chat_session.has_template()) {
+        if (chat_session.has_template() && !prompt.is_array()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
             inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
-        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
-            // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr && prompt.is_string()) {
+            // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+            // A chat prompt can also arrive as tokens (the tool-text protection of oaicompat_chat_params_parse): the
+            // token array is the prompt, and re-tokenizing the session here would ignore it (this branch used to come
+            // first, so a vision server read the protected text as real special tokens plus the marks that used to
+            // delimit it).  It carries no media, so it takes the generic path below instead of the mtmd one.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
             // Everything else, including multimodal completions.
@@ -7716,6 +7723,8 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        // a prompt with tool text kept as text comes back as tokens: show it as the text it is, without the BOS / EOS the
+        // tokenizer added (the rendered text never holds them)
         json & prompt = data.at("prompt");
         if (prompt.is_array()) {
             llama_tokens toks = prompt.get<llama_tokens>();
