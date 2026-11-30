@@ -32,7 +32,8 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
-#include "ggml-cuda/fusion.cuh"
+#include "ggml-cuda/fp8.cuh"
+#include "ggml-cuda/fattn-qsa.cuh"
 #include "ggml-cuda/kv-pool.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -1552,6 +1553,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (moe_red_cnt != nullptr) {
         CUDA_CHECK(cudaFree(moe_red_cnt));
     }
+    ggml_cuda_fattn_kq_blocks_free(*this);   // the shared FA KV-group bitmap (GGML_CUDA_FA_KQ_BLOCKS_REUSE)
+    {
+        // the GDN norm-gate census (GGML_CUDA_FUSE_GDN_NORM_GATE_CENSUS=1): decisions counted at the gate node, once
+        // per host walk, so a replayed graph adds nothing.  [2] is non-zero only with GGML_CUDA_FUSE_GDN_NORM_GATE_SILU=0.
         static const bool census = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_NORM_GATE_CENSUS"); return e != nullptr && atoi(e) != 0; }();
         if (census) {
             const char * e = getenv("GGML_CUDA_FUSE_GDN_NORM_GATE_SILU");
@@ -1559,6 +1564,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
                           e == nullptr || atoi(e) != 0 ? "on" : "off", (unsigned long long) gdn_norm_gate_census[0],
                           (unsigned long long) gdn_norm_gate_census[1], (unsigned long long) gdn_norm_gate_census[2]);
         }
+    }
     {
         static const bool census = [] { const char * e = getenv("GGML_CUDA_TQ_CENSUS"); return e != nullptr && atoi(e) != 0; }();
         if (census) {
@@ -4079,6 +4085,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_flash_attn_ext(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_QSA:
+            ggml_cuda_flash_attn_qsa(ctx, dst);
+            break;
         case GGML_OP_KV_POOL:
             ggml_cuda_kv_pool(ctx, dst);
             break;
@@ -5980,6 +5988,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_FLASH_ATTN_QSA:
+            return ggml_cuda_flash_attn_qsa_supported(dev_ctx->device, op);
         case GGML_OP_KV_POOL:
             if (ggml_get_op_params_i32(op, 1) == 1) {
                 // ours: the drop form (ggml_kv_pool_drop)
