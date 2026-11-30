@@ -219,16 +219,19 @@ int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggm
     }
     ggml_tensor * mm[2] = { node, cgraph->nodes[i + 1] };
     const int mm_idx[2] = { i, i + 1 };
+    const auto ok = [&](const ggml_tensor * t) {
         return t->op == GGML_OP_MUL_MAT && (t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[1] == node->src[1] && t->src[2] == nullptr &&
                t->src[0]->type == node->src[0]->type && t->src[0]->ne[0] == node->src[0]->ne[0] &&
                t->src[0]->nb[1] == node->src[0]->nb[1] && ggml_is_matrix(t->src[0]) && t->src[0]->buffer != nullptr &&
                ggml_backend_buffer_get_usage(t->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+               t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t) && ggml_cuda_should_fuse_mul_mat_vec_q(t, true);
+    };
     if (!ok(mm[0]) || !ok(mm[1]) || mm[0]->src[0] == mm[1]->src[0]) {
         return 0;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const int table_id = get_device_table_id(cc);
-    if (table_id != MMVQ_PARAMETERS_RDNA4 && table_id != MMVQ_PARAMETERS_RDNA3_0) {
+    if (table_id != MMVQ_PARAMETERS_RDNA4 && table_id != MMVQ_PARAMETERS_RDNA3_0 && table_id != MMVQ_PARAMETERS_RDNA3_5) {
         return 0;
     }
     const ggml_type type = node->src[0]->type;
