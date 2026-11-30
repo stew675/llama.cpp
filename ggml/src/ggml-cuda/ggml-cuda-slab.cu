@@ -1893,7 +1893,9 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
         }
         return (void *) (uintptr_t) ((char *) s.base + (run_off + run_sz - want));
     }
+    return nullptr;   // the arena region is full (the work pool may take more, or the cache is capped)
 }
+
 void ggml_cuda_slab_arena_free(int device, void * ptr, size_t size) {
     if (ptr == nullptr || size == 0) {
         return;

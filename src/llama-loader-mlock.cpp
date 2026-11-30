@@ -1,5 +1,8 @@
+// `llama_model_loader::lazy_read::mlock_ranges` -- which of the pinned ranges a `--load-mode mlock` /
+// `mmap+mlock` load actually pins, and the hole an `-lme` host-expert budget leaves in them.
 //
 // (patch-restructure T5 moved it out of `src/llama-model-loader.cpp`; T7 split it out of
+// `src/llama-expert-tier.cpp` because the pin is block 00's `--load-mode` surface while the tier next door is
 // blocks 09/15 -- a block's patch may carry only its own code, and floor-level code cannot live in a file a
 // later block creates.)  Moved VERBATIM -- no behaviour changed.
 //

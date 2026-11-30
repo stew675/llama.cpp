@@ -564,6 +564,11 @@ static void fit_placement_hint(const llama_context_params * cparams, enum ggml_l
     }
     const bool offer_win  = !win_on;
     const bool offer_pool = !pool_on && g_fit_kv_pool_applicable;
+    if (!offer_win && !offer_pool) {
+        return;   // nothing this model+device can take: say nothing rather than advertise a refusal
+    }
+    // ONE log call per line: `common_log_add` prefixes the message it is given, not each `\n`-separated line
+    // of a multi-line one, so a single call would print the continuation lines with no level or timestamp.
     common_log_add(common_log_main(), level,
             "%s:   %s can buy the KV back -- --fit will not take %s on your behalf:\n", fn,
             offer_win && offer_pool ? "two placements" : "a placement",
@@ -1068,6 +1073,7 @@ static void common_params_fit_impl(
                             "the fit sizes a fully resident context instead (%" PRIu32 " cells).  Pass `-c <cells>` "
                             "next to `auto` to keep a bigger context and spill the tail.\n", __func__, n_ctx_max);
                 } else {
+                    const int64_t  headroom   = budget - used_other;   // VRAM the resident window may take
                     const size_t   ram_budget = fit_kv_spill_ram_budget(tdevs[0]);
                     // F4: every child reads its own slice of the spill IN PARALLEL, so the wait is
                     // max_i(share_i x spill_i / rate_i) -- calibrate every device, not device 0.
@@ -1313,6 +1319,7 @@ static void common_params_fit_impl(
                 const size_t   cell_bytes = kv_cells != 0 ? kv_bytes / kv_cells : 0;   // every tensor, one cell
                 const int64_t  used_other = (int64_t) dmds_full[0].mb.total() - (int64_t) kv_bytes;
                 const int64_t  free_dev   = dmds_full[0].free;
+                const int64_t  budget_kv  = free_dev - margins[0] - used_other;   // VRAM the window may take
                 const size_t   ram_budget = fit_kv_spill_ram_budget(devs[0]);
 
                 size_t w = kv_fixed ? (size_t) kv_w_req : 0;

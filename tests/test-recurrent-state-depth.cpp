@@ -24,6 +24,7 @@
 
 static llama_context * make_ctx(
         const common_params & params, llama_model * model,
+        uint32_t n_rs_seq, uint32_t n_ubatch,
         uint32_t n_seq_max, uint32_t n_ctx) {
     auto cparams = common_context_params_to_llama(params);
     cparams.n_seq_max  = n_seq_max;
@@ -73,11 +74,14 @@ static std::vector<llama_token> make_tokens(
 static double run_case(
         const common_params & params, llama_model * model, llama_context * ctx_tok,
         const llama_vocab * vocab,
+        uint32_t n_rs_seq, uint32_t n_ubatch,
         uint32_t n_tokens, uint32_t n_rollback, bool verbose, bool * refused_out = nullptr) {
     const int n_vocab = llama_vocab_n_tokens(vocab);
 
     std::vector<llama_token> toks = make_tokens(ctx_tok, vocab, n_tokens, (uint32_t) n_vocab);
 
+    llama_context * ctx_roll = make_ctx(params, model, n_rs_seq, n_ubatch, 1, 512);
+    llama_context * ctx_ref  = make_ctx(params, model, n_rs_seq, n_ubatch, 1, 512);
     if (ctx_roll == nullptr || ctx_ref == nullptr) {
         fprintf(stderr, "  [%s] failed to init contexts\n", __func__);
         if (ctx_roll) llama_free(ctx_roll);
@@ -126,6 +130,11 @@ static double run_case(
             const double d = std::fabs((double) l_roll[t] - (double) l_ref[t]);
             if (d > diff_max) diff_max = d;
         }
+    }
+
+    if (verbose) {
+        fprintf(stderr, "  n_rs_seq=%2u n_ub=%4u n_tokens=%3u rollback=%2u -> max diff %g\n",
+                n_rs_seq, n_ubatch, n_tokens, n_rollback, diff_max);
     }
 
     llama_free(ctx_roll);
@@ -195,6 +204,7 @@ static std::vector<float> run_moved_cell(
     std::vector<llama_token> pool = make_tokens(ctx_tok, vocab, 64, (uint32_t) n_vocab);
     auto tok = [&](uint32_t i, uint32_t s) { return pool[(i + 7u*s) % pool.size()]; };
 
+    llama_context * ctx = make_ctx_seq(params, model, n_rs_seq, 32);
     if (ctx == nullptr) {
         return none;
     }
@@ -286,6 +296,7 @@ int main(int argc, char ** argv) {
         const uint32_t n_tokens   = n_rs_seq + 1;
         int fail_a = 0;
         for (uint32_t r = 1; r <= n_rs_seq; ++r) {
+            const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, 32, n_tokens, r, false);
             if (d < 0 || d > eps) {
                 fprintf(stderr, "FAIL A: n_rs_seq=%u rollback=%u max diff=%g\n", n_rs_seq, r, d);
                 ++fail_a;
@@ -300,17 +311,33 @@ int main(int argc, char ** argv) {
     // tokens), so a batch that long cannot be rolled back into at all and every rollback into it must be
     // REFUSED.  (The deleted snapshot engine carried a separate, wider `n_rs_batch` bound here; TODO #401.)
     fprintf(stderr, "=== Phase B: deeper than K (n_tokens > n_rs_seq+1) refuses every rollback ===\n");
+    for (uint32_t n_rs_seq = 7; n_rs_seq <= 15; n_rs_seq += 4) {
         const uint32_t K = n_rs_seq + 1;
+        for (uint32_t extra = 1; extra <= 16; extra += 5) {
+            const uint32_t n_tokens = K + extra;
             int fail_b = 0;
             for (uint32_t r = 1; r <= n_rs_seq; ++r) {
                 bool refused = false;
                 const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, 32,
                                           n_tokens, r, false, &refused);
                 if (d >= 0 || !refused) {
+                    fprintf(stderr, "FAIL B: n_rs_seq=%u n_tokens=%u rollback=%u was NOT refused (d=%g)\n",
+                            n_rs_seq, n_tokens, r, d);
                     ++fail_b;
                 }
             }
             n_fail += fail_b;
+            fprintf(stderr, "  n_rs_seq=%2u n_tokens=%2u: %s\n",
+                    n_rs_seq, n_tokens, fail_b ? "FAIL" : "PASS");
+        }
+    }
+
+    // Phase C: a find_slot-moved cell keeps its pending columns.  The two arms
+    // differ only in whether seq 1's cell is relocated between its verify batch and
+    // the rollback (one batch of [seq 0, seq 2] vs the same two tokens decoded one
+    // at a time), so their logits must match.
+    {
+        fprintf(stderr, "=== Phase C: a moved cell keeps its pending columns (3 sequences) ===\n");
         for (uint32_t n_rs_seq = 1; n_rs_seq <= 8; n_rs_seq *= 2) {
             int fail_c = 0;
             for (uint32_t r = 1; r <= n_rs_seq; ++r) {
@@ -335,6 +362,7 @@ int main(int argc, char ** argv) {
             n_fail += fail_c;
             fprintf(stderr, "  n_rs_seq=%2u moved cell: %s\n", n_rs_seq, fail_c ? "FAIL" : "PASS");
         }
+    }
 
     fprintf(stderr, "\n%s: total failures = %d\n", n_fail ? "FAIL" : "PASS", n_fail);
     return n_fail ? 2 : 0;

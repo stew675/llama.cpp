@@ -60,7 +60,30 @@ endfunction()
 # upstream 94a1e4b72 renamed this from ggml_cuda_fattn_vec_instances and folded the tile + mma instance
 # globs in; the delivery's `iq4_nl` (its native IQ4_NL K/V read) is kept in FA_TYPES.
 function(ggml_cuda_fattn_instances DIR OUT_SRCS)
-    set(FA_TYPES q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl bf16 f16 f8_e4m3)
+    # r443: seven types, not nine.  Q4_1 and Q5_0 are RETIRED -- both are measured to be dominated by their
+    # neighbours (q4_1 by iq4_nl: 11 % more KV for a 34 % higher KLD at depth; q5_0 by q5_1: smaller,
+    # better quality, 2.4 % faster decode at d98304; benchmarks/2026-12-05-kv-type-size-speed-quality.md) and
+    # neither has had an instance compiled by the default list for several releases.  Their instantiation
+    # files are gone, so asking for one here is now a configure error that names the valid set rather than a
+    # later "template instance does not exist".  A `-ctk q4_1` / `-ctv q5_0` CACHE still works at run time:
+    # with no instance the family stages both operands to F16 and warns, which is what it already did.
+    set(FA_TYPES q4_0 q5_1 q8_0 iq4_nl bf16 f16 f8_e4m3)
+
+    # The tile family's set, DERIVED from the same rule the tile dispatcher implements rather than listed
+    # again: `ggml_cuda_fattn_tile_type_op` has one K/V type parameter and can only name a DIAGONAL pair,
+    # and its native-dequant arms cover every type above EXCEPT f8_e4m3 (no f8 native arm, and no
+    # BF16/F16 mapping for it).  Every other combination falls to the F16 staging path in this family, so
+    # it needs no tile TU.  `template-instances/generate_cu_files.py`'s TILE_TYPES_KV derives the same set;
+    # a tree that disagrees fails HERE (a required TU is missing) or in the preserve check (a TU nothing
+    # can select).  optional block 0101 (mixed K/V) is the one exception: it ships dedicated
+    # `fattn-tile-instance-dkq256-dv256-q8_0-<type_v>.cu` TUs, so the glob below still picks them up when
+    # the build lists its pair.
+    set(FA_TILE_TYPES "")
+    foreach (TYPE IN LISTS FA_TYPES)
+        if (NOT TYPE STREQUAL "f8_e4m3")
+            list(APPEND FA_TILE_TYPES ${TYPE})
+        endif()
+    endforeach()
 
     string(TOLOWER "${GGML_CUDA_FA_QUANTS}" FA_QUANTS)
     string(STRIP   "${FA_QUANTS}" FA_QUANTS)
@@ -131,8 +154,16 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         # family's runtime K/V dispatch is gone with its untyped names -- its files carry the
         # combination like the others, and per-pair instances cost ~+50 % of the mma compile volume
         # (D104-PORT.md's measured table), which the priority explicitly accepts.
+        #
+        # r443: the tile family asks for a TU only for a combination it can actually select
+        # (FA_TILE_TYPES, above).  A mixed pair has no tile instance in the delivery, so the glob is
+        # appended unconditionally but the "must exist" check is scoped -- optional 0101's dedicated
+        # dkq256 mixed TUs are still appended when the build lists their pair.
+        string(REPLACE "-" ";" FA_PAIR "${COMBINATION}")
+        list(GET FA_PAIR 0 FA_TK)
+        list(GET FA_PAIR 1 FA_TV)
         file(GLOB TILE_SRCS "${DIR}/template-instances/fattn-tile-instance-${COMBINATION}*.cu")
-        if (NOT TILE_SRCS)
+        if ("${FA_TK}" STREQUAL "${FA_TV}" AND FA_TK IN_LIST FA_TILE_TYPES AND NOT TILE_SRCS)
             message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
         endif()
         list(APPEND SRCS ${TILE_SRCS})

@@ -1591,6 +1591,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     const int64_t nt    = y->ne[1];
     if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || w->view_src || !ggml_is_contiguous(w) ||
+            (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_F32) ||   // F16 may take a half accumulator here (not fused)
             ggml_cuda_mmb_supported_mm(w, y, gate) ||
             y->type != GGML_TYPE_F32 || y->ne[2] != 1 || y->ne[3] != 1 || nt < 1 || nt > MMVF_MAX_BATCH_SIZE ||
             gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || gate->ne[0] != 1 || gate->ne[1] != nt ||

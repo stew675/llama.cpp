@@ -876,7 +876,15 @@ struct ggml_backend_meta_simple_tensor_container {
 // `thread_local` is load-bearing: the slot selects state inside a BUFFER, which every thread of every context
 // shares, so two contexts building graphs on two threads must not see each other's selection.  The thread that
 // builds the graph is the thread that resolves it.
+static thread_local int g_meta_view_slot = 0;
+
+// 8 slots = 4 contexts' pairs.  A target + a drafter is 2; the counter refuses to promise more than it can keep
+// (llama_context warns once when it has to wrap) rather than silently sharing a live context's slot.
+static constexpr int g_meta_n_view_slots = 8;
+static_assert(g_meta_n_view_slots % 2 == 0, "each context owns a PAIR of view slots");
+
 void ggml_backend_meta_set_view_slot(int slot) {
+    GGML_ASSERT(slot >= 0 && slot < g_meta_n_view_slots);
     g_meta_view_slot = slot;
 }
 
@@ -901,6 +909,7 @@ struct ggml_backend_meta_buffer_context {
     //     currently not possible due to graph-external operations in the backend scheduler.
     // stc_compute[slot][2]: one rotating pair per view slot (see g_meta_view_slot); a slot's pair is created on
     // its first use, so an unused slot costs nothing
+    static constexpr int n_view_slots = g_meta_n_view_slots;
     ggml_backend_meta_simple_tensor_container stc_static;
     ggml_backend_meta_simple_tensor_container stc_compute[n_view_slots][2];
     // views created between graph evals, reset by their creator once the copies that read them are done
@@ -988,6 +997,7 @@ struct ggml_backend_meta_buffer_context {
     // container `index` of the current view slot, created on the slot's first use
     ggml_backend_meta_simple_tensor_container & compute_container(int index) {
         const int slot = g_meta_view_slot;
+        GGML_ASSERT(slot >= 0 && slot < n_view_slots);
         if (slot > 0 && stc_compute[slot][0].ctxs.empty()) {
             for (auto & stc : stc_compute[slot]) {
                 stc = ggml_backend_meta_simple_tensor_container(stc_compute_params, (int) bufs.size());
@@ -2325,6 +2335,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     if (it == cache->end() || verify_hit) {
         ss_verify_active = ss_verify_active || verify_hit;   // the recomputation's own source lookups are not verified
+        const ggml_backend_meta_split_state c = verify_hit ? it->second.get() : ggml_backend_meta_split_state{};   // copy: the recursion may recycle this version
         const ggml_backend_meta_split_state ss = calculate_split_state();
         if (verify_hit) {
             bool same = ss.axis == c.axis && ss.n_segments == c.n_segments;
@@ -2936,7 +2947,7 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
 
     // rows are split across the devices and the window is contiguous in the caller's destination (a vocabulary-split
     // LM head, the MTP draft head's row subset): the destination advances by the run's whole size
-    // A vocabulary-split LM head (and the MTP draft head's row subset, --spec-draft-mtp-vocab) is read this way:
+    // A vocabulary-split LM head (and an MTP draft head trimmed by the file's d2t table) is read this way:
     // each device's rows of a block are contiguous inside its own slice, so an arbitrary row range is spliced
     // block by block, walking the segments/repeats in the order the split state defines (seg 0 dev 0 r0,
     // seg 0 dev 1 r0, seg 0 dev 0 r1, ...).  The chunked path can only serve a WHOLE-tensor read of this shape,
@@ -3520,35 +3531,24 @@ struct ggml_backend_meta_context {
             }
         }
 
-        // The comm layer (an all-reduce / reduce-scatter domain) lives INSIDE one backend library: it takes
-        // the split's backends, maps each to a device of ITS OWN table and opens one collective rank per
-        // device.  A split whose devices come from more than one library -- a per-arch variant library per
-        // architecture, i.e. a mixed-architecture box -- must therefore NOT reach it: the other library's
-        // backends name devices in an index space this one does not share, so the ranks would be built on
-        // the wrong GPUs (silently, when every position happens to be in range) or abort in
-        // `ggml_cuda_set_device` when one is not (issue #453).  No comm context is created in that case and
-        // the all-reduce takes `allreduce_fallback()` below, which pairs the devices through the generic
-        // per-device copies and the copy-engine event proxy.  One library serving the whole split -- every
-        // homogeneous box, and every plain source build -- is unchanged.
+        // The comm layer (an all-reduce / reduce-scatter domain) is supplied by ONE backend library, and it
+        // decides whether it can serve THIS split.  A split whose devices come from several per-arch variant
+        // libraries is served when that library can place every rank (it resolves a foreign rank through the
+        // public device properties and runs the collective on a stream it owns) -- issue #453: the r453 cut
+        // refused such a split outright and took the generic per-device path, which measured 16x slower than the
+        // fat library it replaced, so a mixed pair lost the point of `-sm tensor`.  Anything the library cannot
+        // serve (a non-HIP backend, a device it cannot address) makes the init return null, and then the generic
+        // per-device all-reduce runs: correct, slow, and said so once.
         if (n_devs > 1) {
             ggml_backend_reg_t comm_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
-            std::vector<ggml_backend_reg_t> comm_regs = { comm_reg };
-            for (size_t j = 1; j < simple_backends.size(); j++) {
-                ggml_backend_reg_t reg_j = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[j]));
-                if (std::find(comm_regs.begin(), comm_regs.end(), reg_j) == comm_regs.end()) {
-                    comm_regs.push_back(reg_j);
-                }
+            ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
+                comm_reg, "ggml_backend_comm_init");
+            if (comm_init != nullptr) {
+                comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
             }
-            if (comm_regs.size() == 1) {
-                ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
-                    comm_reg, "ggml_backend_comm_init");
-                if (comm_init != nullptr) {
-                    comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
-                }
-            } else {
-                GGML_LOG_INFO("%s: the split spans %zu backend libraries (one per architecture): no comm domain "
-                              "is created across libraries, the all-reduce uses the generic per-device path "
-                              "(issue #453)\n", __func__, comm_regs.size());
+            if (comm_ctx == nullptr) {
+                GGML_LOG_INFO("%s: no comm domain for this %zu-device split -- the all-reduce uses the generic "
+                              "per-device path\n", __func__, n_devs);
             }
         }
         if (comm_ctx != nullptr) {

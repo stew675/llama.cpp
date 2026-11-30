@@ -1521,8 +1521,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     }
     cb(tok_embd, "mtp_tok_embd", il);
 
-    ggml_tensor * h_state = ggml_reshape_3d(ctx0, inp->h, n_embd, hc, n_tokens);
-    cb(h_state, "mtp_h_state", il);
+    // the MTP hidden state, flat [hc_dim, n_tokens]: upstream's MTP graphs normalise this tensor directly,
+    // and it must be captured BEFORE the input is moved into the result (inp is null afterwards).
+    ggml_tensor * h = inp->h;
 
     res->add_input(std::move(inp));
 
@@ -2833,6 +2834,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
     ggml_tensor * top_k_kv = nullptr;
     if (qsa_sparse && mctx_cur->has_kv_pool()) {
+        const int64_t pool_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_seq + 1);
         if (n_tokens <= pool_band && mctx_cur->kv_pool_serves((uint32_t) n_tokens)) {
             top_k_kv = mctx_cur->build_kv_pool_resolve(ctx0, top_k, inp->get_k_idxs(), il);
             ggml_build_forward_expand(gf, top_k_kv);
@@ -3031,6 +3033,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         // batch that can be a verify is n_rs_seq + 1 (the rollback bound = the longest
         // enabled draft + 1), so the effective band is at least that wide; it is 1 without
         // speculation, which leaves the plain QSA_DECODE_BAND in charge.
+        const int64_t qsa_decode_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_seq + 1);
         if (shortcut && n_kv <= width) {
             build_qsa_store_k(mctx_hyb, cur, il);
         } else if (qsa_dense_decode_until > 0 && n_tokens <= qsa_decode_band && n_kv < qsa_dense_decode_until &&
@@ -3677,9 +3680,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
 
-    build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
     // no rollback depth (no speculator): one state row, one tail write
     const size_t row_size = ggml_row_size(conv_states_all->type, row_total);
+    ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
+            state_cols, channels, n_seqs,
+            conv_input->nb[1], conv_input->nb[2],
+            ggml_row_size(conv_input->type, conv_input->ne[0] - state_cols));
+
+    ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
+            state_cols * channels, n_seqs,
+            conv_states_all->nb[1],
+            kv_head * row_size);
+
+    // copy the strided tail straight into the row (one copy, a 2D memcpy on CUDA) instead of cont + cpy;
+    // LLAMA_CONV_TAIL_CONT=1 restores the intermediate contiguous copy for A/B
+    static const bool tail_cont = [] { const char * e = getenv("LLAMA_CONV_TAIL_CONT"); return e != nullptr && atoi(e) != 0; }();
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_cont ? ggml_cont(ctx0, tail) : tail, dst));
 
     return conv_input;
 }

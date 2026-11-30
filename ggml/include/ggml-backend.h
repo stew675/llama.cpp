@@ -420,6 +420,20 @@ extern "C" {
     // Context management and operations for faster communication between backends, used for tensor parallelism (meta backend)
     typedef void * (*ggml_backend_comm_init_t)(ggml_backend_t * backends, size_t n_backends);
 
+    // A rank's CURRENT compute stream, for a collective served from ANOTHER per-arch variant library
+    // (issue #453 -- the mixed-architecture comm domain).  A rank this library does not own is otherwise
+    // ordered by an event pair: record on its stream, wait on ours, and the reverse on the way out.  Four
+    // driver calls per rank per collective, and at decode a pass issues ~640 collectives, so the pair is the
+    // whole per-call deficit against a library that owns every rank.
+    //
+    // The answer is a HANDLE the caller launches on, so the producing graph and the collective are ordered by
+    // stream order and cost nothing.  It is read PER CALL, never cached: a backend rotates its current stream.
+    //
+    // `nullptr` means "I cannot name it right now -- order me with events instead", and it is NEVER an error:
+    // a backend that is capturing a HIP graph must refuse, because a launch from another library would be
+    // captured into that graph.  A caller must therefore keep its event path for this answer.
+    typedef void * (*ggml_backend_comm_rank_stream_t)(ggml_backend_t backend);
+
     // Builds the communicator for the case where each rank is a separate process, so a process
     // owns one backend of the communicator rather than all of them.
     //

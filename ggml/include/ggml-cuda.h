@@ -50,6 +50,7 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 //
 // It is chosen LATE, from the MoE expert cache's SETTLED arena (the residency rule in
 // `ggml_cuda_moe_transport_decide`), not from the free VRAM at startup: the buffers are a carve INSIDE the slab,
+// so their cost is the decode hot set they take out of the arena.  `ggml_backend_cuda_transport_bufs_set` is the
 // only writer and ignores a second, different value (a count that follows every arena re-size flaps).
 // `GGML_SCHED_PIPELINE_BUFS` overrides the count -- a user override always wins, and `set` then declines.
 GGML_BACKEND_API int  ggml_backend_cuda_transport_bufs(void);

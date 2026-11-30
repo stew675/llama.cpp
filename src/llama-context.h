@@ -423,6 +423,18 @@ private:
     // `LLAMA_META_VIEW_SLOT_ROLE=1` is the BUG-REPRODUCTION arm (a diagnostic, never a configuration): it posts
     // the pre-fix role-derived slot (`alt ? 1 : 0`), which makes a target and its draft share one pair again, so
     // a gate can prove its own arm is not vacuous without holding a pre-fix build (`scripts/gate-meta-slot.sh`).
+    int  meta_slot_pair = -1;   // the pair this context holds, -1 before/after the holding
+    int  meta_slot_base = 0;    // = 2 * meta_slot_pair, i.e. the context's two view slots
+    void meta_bind_view_slot(bool alt) const {
+        static const bool role_slot = [] {
+            const char * e = getenv("LLAMA_META_VIEW_SLOT_ROLE");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        ggml_backend_meta_set_view_slot(role_slot ? (alt ? 1 : 0) : meta_slot_base + (alt ? 1 : 0));
+    }
+
+    // whether this ubatch is the draft context's second graph (the draft step) rather than its ingest /
+    // KV-injection graph; the batch kind, not `n_outputs`, is the discriminator for DFlash/DFlash2
     bool sched_alt_for(const llama_ubatch & ubatch) const;
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache

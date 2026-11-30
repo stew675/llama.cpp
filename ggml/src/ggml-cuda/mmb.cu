@@ -1607,7 +1607,10 @@ static mmb_ctx_state & mmb_state() {
 // same dump.
 enum mmb_geom_id { MMB_GEOM_GFX11_SPLIT = 0, MMB_GEOM_R4_256x128 = 1 };
 
+struct mmb_arch_cfg {
     int  min_t          = 512;   // prefill-only: n_tokens >= this may use mmb
+    int  glu_thresh     = 32;    // expert rows >= this take the BN=128 routed-GLU tile
+    int  routed_thresh  = 32;    // expert rows >= this take the BN=128 routed tile
     int  tall_mode      = 2;     // 0 off, 1 narrow tall-M tile, 2 wide (iq4_nl HC down/inject)
     int  tiny_m         = 1;     // warp-per-token F32 kernel for M <= 8 (the hc *_inject pair)
     int  tiny_tt        = 1;     // tokens per warp in that kernel
@@ -1628,11 +1631,16 @@ enum mmb_geom_id { MMB_GEOM_GFX11_SPLIT = 0, MMB_GEOM_R4_256x128 = 1 };
     int  hc16           = 0, down16 = 0, gatemix = 1, blk16 = 0, res16 = 0;   // gatemix default ON (policy 2026-09-21; RDNA3_5-only at its call site)
     int  glu            = 1;     // fused routed gate+up+GLU
     int  bf16w          = 1;     // BF16 dense weights
+    int  bf16_dense     = 0;     // BF16 dense weights take MMB even where mmb_dense_flag() is off (see mmb_bf16_dense)
+    int  bf16_min_t     = 512;   // n_tokens >= this may take the BF16 dense tile (see mmb_bf16_min_t)
     int  tiny_m_bf16    = 0;     // the tiny-M warp-per-token kernel for BF16 weights with M <= 8 (see mmb_tiny_m_bf16_ok)
     int  small_tile     = 0;     // BF16 dense on the R4 path: smaller tiles when the 256x128 grid is small (see mmb_small_tile_grid)
     int  small_grid     = 64;    // ... the workgroup count a tile must reach to be taken
     int  routed         = 1;     // the routed MoE (MUL_MAT_ID) path + its fused GLU
     int  dense_geom     = MMB_GEOM_GFX11_SPLIT;  // see mmb_geom_id
+    int  big_q4k_only   = 0;     // 128x256 dense tile only for Q4_K weights (others take 128x128)
+};
+
 static mmb_arch_cfg mmb_arch_defaults(const int cc) {
     mmb_arch_cfg c;   // the gfx1151 / pre-S11 values for every field
     if (GGML_CUDA_CC_IS_RDNA4(cc)) {
@@ -1873,7 +1881,7 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
     // of the compute (`ggml_cuda_mmb_yield_caches`), so it never outlives the graph and the slab's wide band
     // may serve it (or, when the band is not armed, the pool, exactly as before).
     auto * buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
-    ctx.pool_stack_push(buf, mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
+    ctx.pool_stack_push(buf, (void *) buf->get(), mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
     cache.push_back({mmb_root(t), t->data, n, buf});
     return buf->get();
 }
@@ -2259,7 +2267,7 @@ uint16_t * ggml_cuda_mmb_slot_reserve(ggml_backend_cuda_context & ctx, int slot,
     if (e.buf && cap < n) { ctx.pool_stack_kill(e.buf); e.buf = nullptr; }
     if (!e.buf) {
         e.buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
-        ctx.pool_stack_push(e.buf, mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
+        ctx.pool_stack_push(e.buf, (void *) e.buf->get(), mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
         cap = n;
     }
     e.root = mmb_root(t); e.data = t->data; e.n = n;
@@ -2465,10 +2473,28 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * 
             mmb_tiny_m_launch<false>(src0->data, Xf, Xh != nullptr, (float *) dst->data, M, K, T, mmb_tiny_m_f32_tt(), stream);
             return;
         }
-        dim3 grid((M + 127) / 128, (T + 127) / 128);
         static const bool two = [] { const char * e = getenv("LLAMA_MMB_F32SPLIT"); return e && atoi(e) >= 2; }();
-        if (two) mmb_f32split_kernel<128, 128, 32, 64, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
-        else     mmb_f32split_kernel<128, 128, 32, 64, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+        // On RDNA3/4 HIP, multiProcessorCount (nsm) reports WGPs (2 CUs each), so nsm*2 is the CU count (e.g. 32 WGPs = 64 CUs on R9700).
+        const int nsm   = ggml_cuda_info().devices[ctx.device].nsm;
+        const int gx128 = (M + 127) / 128;
+        const int gy128 = (T + 127) / 128;
+        const int wg128 = gx128 * gy128;
+        if (wg128 < nsm) {
+            // Small M*T (e.g. Qwen4-35B router M=256, T=512: 128x128 gives only 8 WGs on 64 CUs):
+            // 64x32 tile (4x2 waves, TM=1, TN=1) launches 4x16 = 64 WGs, saturating all CUs with identical F32 math.
+            dim3 grid((M + 63) / 64, (T + 31) / 32);
+            if (two) mmb_f32split_kernel<64, 32, 16, 16, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+            else     mmb_f32split_kernel<64, 32, 16, 16, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+        } else if (wg128 < nsm * 2) {
+            // Medium M*T (e.g. M=256, T=2048: 128x128 gives 32 WGs on 64 CUs): 64x64 gives 128 WGs.
+            dim3 grid((M + 63) / 64, (T + 63) / 64);
+            if (two) mmb_f32split_kernel<64, 64, 16, 32, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+            else     mmb_f32split_kernel<64, 64, 16, 32, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+        } else {
+            dim3 grid(gx128, gy128);
+            if (two) mmb_f32split_kernel<128, 128, 32, 64, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+            else     mmb_f32split_kernel<128, 128, 32, 64, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data, M, K, T);
+        }
         CUDA_CHECK(cudaGetLastError()); return;
     }
     if (src0->type == GGML_TYPE_BF16 && mmb_tiny_m_bf16_ok(K, M)) {

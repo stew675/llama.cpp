@@ -1605,6 +1605,8 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         // at the params level in llama-model.cpp, not here, so the arch itself stays allowed.  The
         // MTP draft head (`gemma4-assistant`) is a single layer pinned to rotation 0 while it reads
         // the target's rotating KV caches, so its meta ratio check asserts; reject it explicitly so
+        // an MTP load fails cleanly and a non-MTP load proceeds (issue #99).
+        case LLM_ARCH_GEMMA4_ASSISTANT:
         case LLM_ARCH_MAMBA:
         case LLM_ARCH_MAMBA2:
         case LLM_ARCH_JAMBA:

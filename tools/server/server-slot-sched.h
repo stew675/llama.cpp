@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <functional>
 #include <list>
 #include <memory>
 #include <vector>
@@ -57,8 +58,16 @@ struct server_prompt_data {
     common_state_data main;
     common_state_data drft;
 
+    // the bytes of state that were saved
     size_t size() const {
         return main.size() + drft.size();
+    }
+
+    // the memory those buffers RESERVE.  take() resizes a recycled buffer down without giving any of it back, so an
+    // entry can cost the process far more than the state it holds, and the cache limit is enforced on this, never on
+    // size() (issue #482)
+    size_t capacity() const {
+        return main.capacity() + drft.capacity();
     }
 };
 
@@ -66,8 +75,21 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
+    // the bytes of state, the checkpoints included: what the per-token estimate is about
     size_t size() const {
         size_t res = data.size();
+
+        for (const auto & ckpt : prompt.checkpoints) {
+            res += ckpt->size();
+        }
+
+        return res;
+    }
+
+    // the bytes reserved, the checkpoints included: a checkpoint is sized exactly and never comes from the buffer pool,
+    // so its size() is its footprint
+    size_t capacity() const {
+        size_t res = data.capacity();
 
         for (const auto & ckpt : prompt.checkpoints) {
             res += ckpt->size();
@@ -91,15 +113,33 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // buffers of states that were restored or evicted, kept for the next save: a large state buffer costs about as much to
+    // zero-fill and fault in as to copy from the device, and as much again to free (LLAMA_SERVER_CACHE_REUSE=0: off)
+    std::vector<common_state_data> spare;
+
+    // the cached states' state bytes, and the bytes they reserve: the limit is enforced on the reserved ones
     size_t size() const;
+    size_t capacity() const;
+
+    // the spare buffers' reserved bytes, and the whole cache's: states plus spares.  `--cache-ram` bounds `reserved()`
+    size_t spare_size() const;
+    size_t reserved() const;
 
     size_t n_tokens() const;
+
+    // a buffer of n bytes (a spare one if one is a reasonable fit), and the way back for a buffer that is no longer
+    // needed
     common_state_data take(size_t n);
     void recycle(common_state_data && buf);
+
+    // drop spare buffers, smallest first, until the cache reserves no more than `budget` bytes
+    void trim_spare(size_t budget);
 
     // the cached prompt that load() would restore for tokens_new into a slot holding prompt (states.end(): none).
     // Split out of load() so the residency/parking policy can hold that entry out of the eviction its own save may
     // cause (block 12).
+    std::list<server_prompt_cache_state>::iterator find(const server_prompt & prompt, const server_tokens & tokens_new,
+                                                        const std::vector<common_adapter_lora_info> & lora_new);
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
@@ -127,18 +167,40 @@ struct server_slot_info {
     const server_prompt * prompt = nullptr;
 };
 
+// why the plan refused the task.  The caller defers the task either way (and the same release wake re-offers it),
+// so this is not a control path: it exists because "no slot is available" is the wrong thing to print when a slot
+// IS free and the request cannot be admitted into the KV cache, and because a gate needs a non-vacuous count.
+enum class server_slot_refusal {
+    none = 0,     // a slot was chosen (id_slot >= 0)
+    no_slot,      // every slot is busy, or the task's own pinned slot is
+    no_capacity,  // a free slot exists, but the task cannot be admitted into the KV cache right now
+};
+
 struct server_slot_plan {
     // -1 if no slot is available; a busy slot if the task asks for it by id, the caller defers the task
     int id_slot = -1;
 
     // save the slot state to the prompt cache, then load the best match for the task
     bool update_cache = false;
+
+    // id_slot == -1: why, so the caller logs the honest reason
+    server_slot_refusal why = server_slot_refusal::no_slot;
 };
 
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
 
+    // The KV admission ORACLE: may this task be admitted into the KV cache at all right now?  Injected by the
+    // owner (the server context, which owns the context size and the slots' held cells), so the scheduler stays a
+    // decision object that knows nothing about cells, reserves or margins.  It is asked ONCE, before a candidate
+    // is chosen, and a refusal travels the caller's existing "no slot is available -> defer" path -- so there is
+    // no second defer site, the release wake and the deferred count cover it for free, and a prompt pinned to an
+    // idle `id_slot` is refused by the same path.  It therefore MUST stay slot-INDEPENDENT: a whole-request
+    // go/no-go, never "does it fit on this candidate" (that would have to be asked per candidate, inside the
+    // selection loops below, and a refinement such as "reuse this slot's resident prefix" would silently be
+    // wrong here).  Null = admit everything (the stock behaviour).
+    std::function<bool(const server_task &)> admit;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;

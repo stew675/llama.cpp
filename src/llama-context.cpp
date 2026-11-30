@@ -1,5 +1,7 @@
 // Fold (r96, PR #189): std::find in llama_state_sync_all.
 #include <algorithm>
+#include <mutex>
+
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -497,6 +499,51 @@ static bool ggml_backend_dev_implements_kq_derived(ggml_backend_dev_t dev) {
     }
 }
 
+namespace {
+
+// The Meta backend keeps a rotating PAIR of view containers per (buffer, view slot), and a slot pair is a
+// resource of the BUFFER: every context that uses the same model tensors shares it (see
+// `llama_context::meta_slot_base`).  So each LIVE context needs its own pair, and the pair must be an identity
+// -- never a role (`alt ? 1 : 0`), which gives a target plus a drafter only two pairs for three contexts.
+//
+// A process-wide allocator hands out the lowest free pair and takes it back when the context is destroyed, so a
+// sequence of short-lived contexts (llama-bench's per-test contexts, common's `--fit` trial context) reuses pair
+// 0 instead of counting up.  Only a FIFTH context alive at once cannot be served: it wraps to pair 0 with one
+// WARN, which is the pre-fix behaviour and is the only honest answer left.
+class llama_meta_slot_pairs {
+public:
+    static constexpr int n_pairs = 4;   // ggml-backend-meta.cpp's g_meta_n_view_slots / 2
+
+    int acquire() {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (int i = 0; i < n_pairs; ++i) {
+            if (!used[i]) {
+                used[i] = true;
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    void release(int pair) {
+        if (pair < 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        used[pair] = false;
+    }
+
+private:
+    std::mutex mtx;
+    bool       used[n_pairs] = {};
+};
+
+llama_meta_slot_pairs & meta_slot_pairs() {
+    static llama_meta_slot_pairs inst;
+    return inst;
+}
+
+} // namespace
 
 llama_context::llama_context(
         const llama_model & model,
@@ -513,6 +560,26 @@ llama_context::llama_context(
 
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
+
+    // the Meta backend view slot PAIR this context owns (see meta_slot_base): a target plus an in-model MTP
+    // draft is TWO contexts over one model, and a role-derived slot gave them one shared pair, which resolved
+    // the target's graph-local views of a merged-layout GGUF's hc weights through the draft's per-device
+    // tensors (issue #430: incoherent output from the first verify step under `-sm tensor`).
+    meta_slot_pair = meta_slot_pairs().acquire();
+    if (meta_slot_pair < 0) {
+        LLAMA_LOG_WARN("%s: %d contexts are already alive and the Meta backend has only %d view-slot pairs: "
+                "this context WRAPS to pair 0 and shares its views with the first one.  A graph that registers "
+                "graph-local views over a Meta-buffer tensor (the merged-layout hyper-connection weights) can "
+                "then resolve the other context's per-device tensors\n",
+                __func__, llama_meta_slot_pairs::n_pairs, llama_meta_slot_pairs::n_pairs);
+        meta_slot_pair = 0;
+    }
+    meta_slot_base = 2*meta_slot_pair;
+    // DEBUG, not INFO: a per-context line at INFO would change the startup log of every single-context run
+    // (llama-cli, llama-bench, every gate) for a diagnostic only a multi-context run reads.
+    LLAMA_LOG_DEBUG("%s: this context %p owns Meta view slots %d/%d (slot pair %d of %d)\n",
+            __func__, (const void *) this, meta_slot_base, meta_slot_base + 1,
+            meta_slot_pair, llama_meta_slot_pairs::n_pairs);
 
     const auto & hparams = model.hparams;
 
@@ -537,7 +604,6 @@ llama_context::llama_context(
         cparams.n_rs_seq = 0;
     }
 
-    // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
     // Delta-net rollback keeps ONE state and the inputs of the last ubatch; the gdn op replays the kept
     // tokens before the new ones.  That is the delivery's only rollback engine (campaign TODO #401,
     // measured on the delivery's own shapes: 4.5x less recurrent state than the snapshot engine it
@@ -1273,6 +1339,9 @@ llama_context::llama_context(
 
 llama_context::~llama_context() {
     // give the Meta view-slot pair back: the pair belongs to the BUFFER, so a later context may reuse it
+    meta_slot_pairs().release(meta_slot_pair);
+    meta_slot_pair = -1;
+
     for (auto & be : state_pipe_evs) {
         for (ggml_backend_event_t ev : be.second) {
             if (ev != nullptr) {
@@ -1594,6 +1663,8 @@ void llama_context::sched_reserve() {
 
     // a reserve builds, allocates AND resolves a graph, so it must run under THIS context's view slot: the
     // reserve can happen with no alt-state change, i.e. without going through sched_alt_select()
+    meta_bind_view_slot(sched_alt_in_use);
+
     sched_need_reserve = false;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
@@ -4727,6 +4798,8 @@ ggml_status llama_context::graph_compute(
     // resolving a graph reads the Meta backend's per-view-slot state, so bind on this path too: it is the one
     // choke point every resolve goes through, including the ones that do not pass sched_alt_select() (the KV
     // cache's own cache-compute graph).  Same thread-local store, same reason as in sched_alt_select().
+    meta_bind_view_slot(sched_alt_in_use);
+
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 

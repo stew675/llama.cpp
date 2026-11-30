@@ -1830,8 +1830,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                                 if (hb == nullptr || hb == ggml_backend_cpu_buffer_type()) {
                                     continue;
                                 }
+                                if (weight_buft_supported(hparams, t_meta, scale_meta, op, hb, dev)) {
                                     buft = hb;
                                     break;
+                                }
                             }
                         }
                         if (buft == nullptr) {
@@ -2296,8 +2298,6 @@ bool llama_model_loader::load_all_data(
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
-    // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
-    // NVMe raid configurations might require more / larger buffers.
     // 4 staging buffers for async uploads, each sized `buffer_size` below (LLAMA_LOAD_STAGE_MB,
     // default 4 MiB).  NVMe raid configurations might require more / larger buffers.
     constexpr size_t n_buffers = 4;
@@ -2307,8 +2307,6 @@ bool llama_model_loader::load_all_data(
         alignment = std::max(file->read_alignment(), alignment);
     }
 
-    // Buffer size: balance between memory usage and I/O efficiency
-    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
     // Buffer size: balance between memory usage and I/O efficiency.  `n_buffers` slots are
     // allocated (4), so the staging ring holds n_buffers * buffer_size of pinned host memory.
     // 4 MiB per slot measured best on gfx1201 + NVMe (Flash-Next, `-sm tensor --load-mode none`:
@@ -2403,17 +2401,14 @@ bool llama_model_loader::load_all_data(
 
         // If the backend is supported, create pinned memory buffers and events for synchronisation.
         for (size_t idx = 0; idx < n_buffers; ++idx) {
-            auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
             auto * buf_host = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
 
-            if (!buf) {
+            if (!buf_host) {
                 LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
                     ggml_backend_dev_name(dev));
                 return nullptr;
             }
 
-            host_buffers.emplace_back(buf);
-            host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf));
             host_buffers.emplace_back(buf_host);
             host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf_host));
 
@@ -2482,7 +2477,6 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
-        const bool from_mapping = use_mmap || lazy.has(cur);
         // wip/apu-expert-gtt P2: a resident expert table the GTT store holds is filled STRAIGHT from the GGUF
         // into its slot -- the buffered `pread` arm (15.7 GB/s measured, and it needs no alignment round-out,
         // unlike `O_DIRECT` whose 4096-byte requirement a 32-byte-aligned GGUF offset cannot meet).  Two
@@ -2525,7 +2519,6 @@ bool llama_model_loader::load_all_data(
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {
                     const auto & lmlock = lmlocks->at(weight->idx);
-                    lmlock->grow_to(weight->offs + n_size);
                     const bool hole = host_expert_is_hole(ggml_get_name(cur) != nullptr ? ggml_get_name(cur) : "");
                     if (hole) {
                         // TODO #333: the `-lme` budget is the operator's explicit reservation, and a hole is a
@@ -2555,9 +2548,6 @@ bool llama_model_loader::load_all_data(
                     }
                 }
 
-                auto & mmap_used = mmaps_used[weight->idx];
-                mmap_used.first  = std::min(mmap_used.first,  weight->offs);
-                mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
                 // the tensor points directly into the mapping; the page must survive the load
                 mark_mmap_used(weight->idx, weight->offs, n_size);
             } else {
@@ -2587,7 +2577,7 @@ bool llama_model_loader::load_all_data(
         } else {
             const auto & file = files.at(weight->idx);
 
-            if (ggml_backend_buffer_is_host(cur->buffer)) {
+            if (store_fill || ggml_backend_buffer_is_host(cur->buffer)) {
                 file->seek(weight->offs, SEEK_SET);
                 file->read_raw(cur->data, n_size);
                 if (store_fill) {
@@ -2661,15 +2651,10 @@ bool llama_model_loader::load_all_data(
                     const size_t buf_size       = read_size + align - 1;
 
                     // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
-                    const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
-                    if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
-                        // free the old buffer first, so only one is alive
-                        read_buf.reset();
-                        read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
-                        if (!read_buf) {
-                            throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
                     void * stage_base = nullptr;
+                    if (llama_load_anon_mlock()) {
                         // LLAMA_LOAD_ANON_MLOCK: OUR anon+THP+mlock buffer, page-aligned (what O_DIRECT needs)
+                        if (anon_stage.n < buf_size || anon_stage.n > 2*buf_size) {
                             llama_load_anon_free(anon_stage.p, anon_stage.n);
                             anon_stage.p = llama_load_anon_alloc(buf_size);
                             anon_stage.n = buf_size;
@@ -2679,6 +2664,7 @@ bool llama_model_loader::load_all_data(
                             }
                         }
                         stage_base = anon_stage.p;
+                    } else {
                         const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
                         if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
                             // free the old buffer first, so only one is alive
@@ -2690,7 +2676,6 @@ bool llama_model_loader::load_all_data(
                         }
                         stage_base = ggml_backend_buffer_get_base(read_buf.get());
                     }
-                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
                     uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) stage_base, align);
                     file->seek(aligned_offset, SEEK_SET);
                     file->read_raw_unsafe(read_dst, read_size);
@@ -2760,11 +2745,7 @@ bool llama_model_loader::load_all_data(
         // unmap offloaded tensors and metadata
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
-                const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
-                mapping->unmap_fragment(0, mmap_used.first);
-                if (mmap_used.second != 0) {
-                    mapping->unmap_fragment(mmap_used.second, mapping->size());
                 auto used = mmaps_used.at(idx);
                 std::sort(used.begin(), used.end());
                 size_t pos = 0;
@@ -2776,6 +2757,7 @@ bool llama_model_loader::load_all_data(
                     }
                     pos = std::max(pos, end);
                 }
+                if (pos < mapping->size()) {
                     mapping->unmap_fragment(pos, mapping->size());
                 }
             }

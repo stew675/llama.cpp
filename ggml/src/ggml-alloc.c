@@ -17,6 +17,8 @@
 
 //#define AT_PRINTF(...) GGML_LOG_DEBUG(__VA_ARGS__)
 #define AT_PRINTF(...)
+
+// GGML_GLU_INPLACE (on unless 0): a GLU may take the memory of its gate, so an FFN's gate, up and GLU output
 // are not all live at once.  The allocator's own preconditions do the gating -- the parent must have the same
 // layout (the two-input form: the one-input form halves ne[0] and never qualifies) and exactly one reader with
 // no views -- so the saving is the gate buffer itself: Qwen3.8-27B UD-Q4_K_XL, 1 GPU, -ub 2048, -fa 1, -c 16384:

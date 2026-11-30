@@ -2,6 +2,7 @@
 //
 //   sched_alt_select / sched_alt_for  block 09's second scheduler -- the one the host-resident MoE offload runs on
 //                                     (`-ncmoe`/`-lme`), switched per ubatch by `process_ubatch`
+//   verify_batch_width                the speculative verify width (block 12's n_rs_seq + 1, band-limited)
 //
 // T7 split the DERIVED kq mask (block 05's `kq_mask_kvs`/`kq_mask_packed_reachable`) out into
 // `src/llama-context-mask.cpp`, so each block's patch carries only its own code.  `verify_batch_width` stays
@@ -48,6 +49,7 @@ void llama_context::sched_alt_select(bool alt) {
     // and the Meta backend's pointer-keyed view lookup resolves a recycled address to the other graph's
     // per-device tensors: silently the wrong device pointers (issue #430), or a null tensor for a buffer the two
     // share (`GGML_ASSERT` in ggml_backend_tensor_set_async, `INVARIANTS.md` r806).  A thread-local int store.
+    meta_bind_view_slot(alt);
     if (alt == sched_alt_in_use) {
         return;
     }
@@ -102,6 +104,10 @@ uint32_t llama_context::verify_batch_width() const {
     // the rollback bound: one state plane plus the pending columns of the last ubatch, i.e. n_rs_seq + 1
     // per-seq tokens (the delivery's replay engine, TODO #401; the snapshot engine's separate `n_rs_batch`
     // bound is gone with it)
+    const uint32_t n_rollback = cparams.n_rs_seq + 1;
     const int band = llama_model_moe_cache_band(&model);
+    if (band > 1 && (uint32_t) band < n_rollback) {
         return (uint32_t) band;
+    }
+    return n_rollback;
 }
