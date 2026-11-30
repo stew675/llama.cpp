@@ -188,6 +188,7 @@ llama_build_and_test(test-fa-causal.cpp LINK ggml LABEL "main behavior backend")
 # Phase 1 Pageable-RAM AVX2/scalar CPU-miss expert pool planner, exact kernels, and concurrency
 # tests (MOE_CPU_MISS_POOL, opt-in default OFF; PR #645): CPU-only, Release-active, no model/GPU needed.
 llama_build_and_test(test-moe-cpu-pool.cpp LABEL "main behavior")
+llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
