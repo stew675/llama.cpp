@@ -698,60 +698,11 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
-#if defined(__AVX2__) || defined(__AVX512F__)
-// four consecutive Q2_0 weights per byte: byte b becomes b & 3, (b >> 2) & 3, (b >> 4) & 3, (b >> 6) & 3 (OR, never add: the overlapping copies only touch masked-off bits)
-static inline __m256i q2_0_unpack_32_avx2(const uint8_t * qs) {
-#if defined(__AVX512VBMI__) && defined(__AVX512VL__)
-    const __m256i shifts = _mm256_setr_epi8(
-            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
-            32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62);
-    const __m256i bits = _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i *) qs));
-    return _mm256_and_si256(_mm256_multishift_epi64_epi8(shifts, bits), _mm256_set1_epi8(3));
-#else
-    __m256i v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) qs));
-    v = _mm256_or_si256(v, _mm256_slli_epi32(v, 12));
-    v = _mm256_or_si256(v, _mm256_slli_epi32(v,  6));
-    return _mm256_and_si256(v, _mm256_set1_epi32(0x03030303));
-#endif
-}
-
-// 32 weights against one Q8_0 block: sum((v - 1) * y) = sum(v * y) - sum(y), exact for every int8 y
-static inline __m256 q2_0_dot_32_avx2(const uint8_t * qs, const int8_t * qy) {
-    const __m256i v = q2_0_unpack_32_avx2(qs);
-    const __m256i y = _mm256_loadu_si256((const __m256i *) qy);
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-    const __m256i p = _mm256_dpbusd_epi32(_mm256_setzero_si256(), v, y);
-    const __m256i s = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(1), y);
-    return _mm256_cvtepi32_ps(_mm256_sub_epi32(p, s));
-#elif defined(__AVXVNNI__)
-    const __m256i p = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), v, y);
-    const __m256i s = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(1), y);
-    return _mm256_cvtepi32_ps(_mm256_sub_epi32(p, s));
-#else
-    const __m256i p = _mm256_sub_epi16(_mm256_maddubs_epi16(v, y), _mm256_maddubs_epi16(_mm256_set1_epi8(1), y));
-    return _mm256_cvtepi32_ps(_mm256_madd_epi16(p, _mm256_set1_epi16(1)));
-#endif
-}
-
-static inline __m256 q2_0_acc_block_avx2(const block_q2_0 * x, const block_q8_0 * y, __m256 acc) {
-    const float  dx = GGML_CPU_FP16_TO_FP32(x->d);
-    const __m256 d0 = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(y[0].d));
-    const __m256 d1 = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(y[1].d));
-    const __m256 p0 = q2_0_dot_32_avx2(x->qs + 0, y[0].qs);
-    const __m256 p1 = q2_0_dot_32_avx2(x->qs + 8, y[1].qs);
-#if defined(__FMA__)
-    acc = _mm256_fmadd_ps(d0, p0, acc);
-    return _mm256_fmadd_ps(d1, p1, acc);
-#else
-    acc = _mm256_add_ps(acc, _mm256_mul_ps(d0, p0));
-    return _mm256_add_ps(acc, _mm256_mul_ps(d1, p1));
-#endif
 }
 #endif
 
 void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
 #if defined(__AVX2__)
-    assert(n % QK2_0 == 0);
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
@@ -760,21 +711,6 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     const block_q2_0 * GGML_RESTRICT x = vx;
     const block_q8_0 * GGML_RESTRICT y = vy;
-    const int nb = n / QK2_0;
-
-    // two Q2_0 blocks per step, each into its own accumulator (two FMA chains)
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    int i = 0;
-    for (; i + 1 < nb; i += 2) {
-        acc0 = q2_0_acc_block_avx2(x + i + 0, y + 2*i + 0, acc0);
-        acc1 = q2_0_acc_block_avx2(x + i + 1, y + 2*i + 2, acc1);
-    }
-    if (i < nb) {
-        acc0 = q2_0_acc_block_avx2(x + i, y + 2*i, acc0);
-    }
-
-    *s = hsum_float_8(_mm256_add_ps(acc0, acc1));
 #else
     ggml_vec_dot_q2_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
@@ -795,7 +731,6 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const block_q8_0 * GGML_RESTRICT y = vy;
 
     int ib = 0;
-    float sumf = 0;
 
 #if defined(__AVX2__)
     // Initialize accumulator with zeros
@@ -931,7 +866,6 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
             sumi1 += (v1 * y[ib].qs[j + qk/2]);
         }
 
-        int sumi = sumi0 + sumi1;
         sumf += sumi*GGML_CPU_FP16_TO_FP32(x[ib].d)*GGML_CPU_FP16_TO_FP32(y[ib].d);
     }
 
@@ -1012,7 +946,6 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const int nb = n / QK_MXFP4;
 
     int ib = 0;
-    float sumf = 0;
 
 #if defined __AVX2__
 
@@ -1096,7 +1029,6 @@ void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     const int nb = n / QK_NVFP4;
     int ib = 0;
-    float sumf = 0;
 
 #if defined(__AVX2__)
 
@@ -1402,7 +1334,6 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const block_q8_0 * GGML_RESTRICT y = vy;
 
     int ib = 0;
-    float sumf = 0;
 
 #if defined(__AVX2__)
     // Initialize accumulator with zeros
@@ -1443,7 +1374,6 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     sumf = hsum_float_8(accum);
 #endif
     for (; ib < nb; ++ib) {
-        int sumi = 0;
 
         for (int j = 0; j < qk; j++) {
             sumi += x[ib].qs[j]*y[ib].qs[j];
@@ -1468,7 +1398,6 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const int nb = n / QK_K;
 
 #if defined(__AVX2__)
-    __m256 sumf = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
         // 16-bit sums
@@ -1600,7 +1529,6 @@ void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const int nb = n / QK_K;
 
 #if defined(__AVX2__)
-    __m256 sumf = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
         // 16-bit sums, because 256*127 still fits
@@ -1693,7 +1621,6 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
         const __m128i h_scales = _mm256_extracti128_si256(all_scales, 1);
         const __m256i scales[2] = {MM256_SET_M128I(l_scales, l_scales), MM256_SET_M128I(h_scales, h_scales)};
 
-        __m256i sumi = _mm256_setzero_si256();
 
         for (int j = 0; j < QK_K/128; ++j) {
 
@@ -1831,7 +1758,6 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
         }
 
         // sumf += dall * isum - dmin * summs in 32bits
-        __m256i sumi = MM256_SET_M128I(sumi_1, sumi_0);
         acc = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&dall), _mm256_cvtepi32_ps(sumi)), acc);
     }
 
@@ -1895,7 +1821,6 @@ void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
         const __m256i hbits = _mm256_loadu_si256((const __m256i*)x[i].hmask);
 
         // integer accumulator
-        __m256i sumi = _mm256_setzero_si256();
 
         int bit = 0;
         int is  = 0;
@@ -2100,7 +2025,6 @@ void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
         }
 
         // multiply with block scale and accumulate
-        __m256i sumi = MM256_SET_M128I(sumi_1, sumi_0);
         acc = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi)), acc);
 
     }
@@ -2168,7 +2092,6 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
         const __m128i sc128  = _mm256_extracti128_si256(mins_and_scales, 0);
         const __m256i scales = MM256_SET_M128I(sc128, sc128);
 
-        __m256i sumi = _mm256_setzero_si256();
 
         for (int j = 0; j < QK_K/64; ++j) {
 
@@ -2273,7 +2196,6 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
         }
 
         __m256 vd = _mm256_set1_ps(d);
-        __m256i sumi = MM256_SET_M128I(sumi_1, sumi_0);
         acc = _mm256_add_ps(_mm256_mul_ps(vd, _mm256_cvtepi32_ps(sumi)), acc);
 
     }
@@ -2352,7 +2274,6 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
         const __m256i hbits = _mm256_loadu_si256((const __m256i*)x[i].qh);
         __m256i hmask = mone;
 
-        __m256i sumi = _mm256_setzero_si256();
 
         int bit = 0;
 
@@ -2486,7 +2407,6 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
         }
 
         __m256 vd = _mm256_set1_ps(d);
-        __m256i sumi = MM256_SET_M128I(sumi_1, sumi_0);
         acc = _mm256_add_ps(_mm256_mul_ps(vd, _mm256_cvtepi32_ps(sumi)), acc);
 
     }
@@ -2538,7 +2458,6 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
         const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
         const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5);
 
-        __m256i sumi = _mm256_setzero_si256();
 
         int is = 0;
 
@@ -3696,7 +3615,6 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         const uint8_t  * qs = x[i].qs;
         const uint16_t * qh = x[i].qh;
 
-        __m256i sumi = _mm256_setzero_si256();
         int sumi1 = 0;
         for (int ib = 0; ib < QK_K/32; ib += 2) {
 #ifdef __BMI2__
@@ -4014,7 +3932,6 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
     const int nb = n / QK4_NL;
 
     int ib = 0;
-    float sumf = 0;
 
 #if defined __AVX2__
 

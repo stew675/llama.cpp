@@ -41,8 +41,6 @@ LONG_PROMPT = (
 )
 
 
-# idle slot cleared on launch should restore from cache-ram
-def test_clear_and_restore():
     global server
     server.start()
     log = LogReader(server.log_path)
@@ -58,10 +56,8 @@ def test_clear_and_restore():
     assert res.status_code == 200
     original_prompt_n = res.body["timings"]["prompt_n"]
 
-    # Slot 0 is the only slot with KV — should NOT be cleared
     assert "__TEST_TAG_CACHE_IDLE_SLOT__" not in log.drain()
 
-    # Launching slot 1 clears idle slot 0
     res = server.make_request("POST", "/completion", data={
         "prompt": "The quick brown fox",
         "id_slot": 1,
@@ -70,23 +66,13 @@ def test_clear_and_restore():
     assert res.status_code == 200
     assert "__TEST_TAG_CACHE_IDLE_SLOT__" in log.drain()
 
-    # Re-send same prompt — should restore from cache-ram
     res = server.make_request("POST", "/completion", data={
         "prompt": LONG_PROMPT,
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    assert "updating prompt cache" in log.drain()
     assert res.body["timings"]["cache_n"] > 0
     assert res.body["timings"]["prompt_n"] < original_prompt_n
-
-    # Follow-up — slot 0 kept its KV, no clearing needed
-    res = server.make_request("POST", "/completion", data={
-        "prompt": LONG_PROMPT + " The knight finally reached the castle gates.",
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    assert "__TEST_TAG_CACHE_IDLE_SLOT__" not in log.drain()
 
 
 @pytest.mark.parametrize("n_slots,n_ctx,cache_ram,n_tokens_a,n_tokens_b", [

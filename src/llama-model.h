@@ -695,8 +695,6 @@ struct llama_device {
 };
 
 struct llama_meta_device_get_split_state_userdata {
-    size_t                     n_devices;
-    const struct llama_model * model;
 };
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
@@ -1018,7 +1016,6 @@ struct llama_model {
 
     size_t size() const; // file size
     size_t n_tensors() const;
-    size_t n_devices() const;
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;
@@ -1026,6 +1023,8 @@ struct llama_model {
     bool no_alloc() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    size_t max_host_expert_slice_bytes() const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;

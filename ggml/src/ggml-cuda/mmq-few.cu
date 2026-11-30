@@ -37,7 +37,6 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
         case GGML_TYPE_IQ4_NL: return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
         case GGML_TYPE_IQ4_XS: return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
         default:               return 0;
-    }
 }
 
 // Q4_K and Q5_K also need the src1 sums for their mins.
@@ -99,11 +98,9 @@ static __device__ __forceinline__ void mmq_few_load_y(mmq_few_y_frag & yf, const
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         yf.qs[j] = y[j*WARP_SIZE + threadIdx.x];
-    }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         yf.ds[j] = y[4*WARP_SIZE + 4*(threadIdx.x % 4) + j];
-    }
 }
 
 static __device__ __forceinline__ int2 mmq_few_get_b(const mmq_few_y_frag & yf, const int s) {
@@ -1201,7 +1198,6 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
 }
 
 static bool mmq_few_use_wmma(const int cc) {
-    return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
 static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {

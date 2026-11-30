@@ -356,7 +356,6 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 break; // process new tasks
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
                     return (!queue_tasks.empty() || !running);
                 });
                 if (res) {
@@ -442,9 +441,7 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
 
         for (size_t i = 0; i < queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
-                server_task_result_ptr res = std::move(queue_results[i]);
                 queue_results.erase(queue_results.begin() + i);
-                return res;
             }
         }
     }
@@ -459,9 +456,7 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
 
         for (int i = 0; i < (int) queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
-                server_task_result_ptr res = std::move(queue_results[i]);
                 queue_results.erase(queue_results.begin() + i);
-                return res;
             }
         }
 
@@ -588,7 +583,6 @@ server_response_reader::batch_response server_response_reader::wait_for_all(cons
     batch_res.results.clear();
     batch_res.results.resize(id_tasks.size());
     while (has_next()) {
-        auto res = next(should_stop);
         if (res == nullptr) {
             batch_res.is_terminated = true;
             return batch_res;

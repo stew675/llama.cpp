@@ -549,11 +549,9 @@ struct llama_sampler_backend {
         return name_ext.c_str();
     }
 
-    void init(bool support) {
         GGML_ASSERT(this->is_init == false);
 
         this->is_init = true;
-        this->support = support;
     }
 
     // copy the state that is not tied to the current sampling graph
@@ -672,8 +670,6 @@ static void llama_sampler_chain_accept(struct llama_sampler * smpl, llama_token 
 
     time_meas tm(chain->t_sample_us, chain->params.no_perf);
 
-    for (auto & smpl : chain->samplers) {
-        llama_sampler_accept(smpl.ptr, token);
     }
 
     chain->n_sample++;
@@ -686,26 +682,20 @@ static void llama_sampler_chain_apply(struct llama_sampler * smpl, llama_token_d
 
     bool is_backend = chain->is_init;
 
-    for (auto & smpl : chain->samplers) {
-        if (is_backend && smpl.is_backend) {
             continue;
         }
 
         is_backend = false;
 
-        if (smpl.ptr->iface->apply == nullptr) {
             continue;
         }
 
-        llama_sampler_apply(smpl.ptr, cur_p);
     }
 }
 
 static void llama_sampler_chain_reset(struct llama_sampler * smpl) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
-    for (auto & smpl : chain->samplers) {
-        llama_sampler_reset(smpl.ptr);
     }
 }
 
@@ -714,8 +704,6 @@ static struct llama_sampler * llama_sampler_chain_clone(const struct llama_sampl
 
     auto * result = llama_sampler_chain_init(chain_src->params);
 
-    for (const auto & smpl : chain_src->samplers) {
-        llama_sampler_chain_add(result, llama_sampler_clone(smpl.ptr));
     }
 
     return result;
@@ -724,8 +712,6 @@ static struct llama_sampler * llama_sampler_chain_clone(const struct llama_sampl
 static void llama_sampler_chain_free(struct llama_sampler * smpl) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
-    for (auto & smpl : chain->samplers) {
-        llama_sampler_free(smpl.ptr);
     }
 
     delete chain;
@@ -744,22 +730,18 @@ static bool llama_sampler_chain_backend_init(
     bool res = true;
     bool backend_prefix = true;
 
-    for (auto & smpl : chain->samplers) {
         bool cur_prefix = backend_prefix;
 
         // to be able to run a sampler on the backend, it has to:
         // - have the .backend_init() API implemented
         // - return true during .backend_init()
         // - support the requested per-sequence output limit
-        if (cur_prefix && smpl.ptr->iface->backend_init) {
-            if (!smpl.ptr->iface->backend_init(smpl.ptr, buft, n_outputs_max_per_seq)) {
                 cur_prefix = false;
             }
         } else {
             cur_prefix = false;
         }
 
-        smpl.is_backend = cur_prefix;
         backend_prefix = cur_prefix;
 
         res = res && cur_prefix;
@@ -778,13 +760,9 @@ static void llama_sampler_chain_backend_accept(
         struct ggml_tensor * selected_token) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
-    for (auto & smpl : chain->samplers) {
-        if (!smpl.is_backend) {
             break;
         }
 
-        if (smpl.ptr->iface->backend_accept) {
-            smpl.ptr->iface->backend_accept(smpl.ptr, ctx, gf, selected_token);
         }
     }
 }
@@ -798,13 +776,9 @@ static void llama_sampler_chain_backend_apply(
 
     GGML_ASSERT(chain->is_init && "llama_sampler_chain_backend_init() not called");
 
-    for (auto & smpl : chain->samplers) {
-        if (!smpl.is_backend) {
             break;
         }
 
-        if (smpl.ptr->iface->backend_apply) {
-            smpl.ptr->iface->backend_apply(smpl.ptr, ctx, gf, data);
         }
     }
 }
@@ -812,13 +786,9 @@ static void llama_sampler_chain_backend_apply(
 static void llama_sampler_chain_backend_set_input(struct llama_sampler * smpl) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
-    for (auto & smpl : chain->samplers) {
-        if (!smpl.is_backend) {
             break;
         }
 
-        if (smpl.ptr->iface->backend_set_input) {
-            smpl.ptr->iface->backend_set_input(smpl.ptr);
         }
     }
 }

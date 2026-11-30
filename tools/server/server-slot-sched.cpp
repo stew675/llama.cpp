@@ -81,6 +81,9 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
+common_state_data server_prompt_cache::take(size_t n) {
+
+void server_prompt_cache::recycle(common_state_data && buf) {
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -135,8 +138,6 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // check if we can allocate enough memory for the new state
     try {
-        state_data_tgt.resize(state_size_tgt);
-        state_data_dft.resize(state_size_dft);
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
@@ -209,7 +210,9 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
     }
 
-    return it_best;
+        const std::vector<common_adapter_lora_info> & lora_new) {
+    int lcp = 0;
+
 }
 
 bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
@@ -360,7 +363,6 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         if (ret) {
             // a busy slot is returned untouched, the caller defers the task
             if (ret->is_processing) {
-                return { ret->id, false };
             }
 
             SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
@@ -441,17 +443,14 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     }
 
     if (ret == nullptr) {
-        return {};
     }
 
     // cache prompts only for the tasks that reuse them
     if (prompt_cache == nullptr || task.is_stateless()) {
-        return { ret->id, false };
     }
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
     update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
 
-    return { ret->id, update_cache };
 }

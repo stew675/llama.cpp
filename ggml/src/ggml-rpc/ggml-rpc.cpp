@@ -1080,6 +1080,7 @@ static ggml_backend_buffer_i ggml_backend_rpc_buffer_interface = {
     /* .set_tensor_n    = */ NULL,
     /* .get_tensor_n    = */ NULL,
     /* .cpy_tensor_n    = */ NULL,
+    /* .get_tensor_split_plan = */ NULL,
 };
 
 static const char * ggml_backend_rpc_buffer_type_name(ggml_backend_buffer_type_t buft) {
@@ -1234,6 +1235,9 @@ static ggml_backend_buffer_type_i ggml_backend_rpc_buffer_type_interface = {
     /* .get_alloc_size      = */ ggml_backend_rpc_buffer_type_get_alloc_size,
     /* .get_alloc_size_n    = */ NULL,
     /* .is_host             = */ NULL,
+    /* .get_compute_margin_pct = */ NULL,
+    /* .alloc_buffer_usage  = */ NULL,
+    /* .get_compute_chunk_bytes = */ NULL,
 };
 
 static const char * ggml_backend_rpc_name(ggml_backend_t backend) {
@@ -1388,7 +1392,24 @@ static ggml_backend_i ggml_backend_rpc_interface = {
     /* .graph_compute           = */ ggml_backend_rpc_graph_compute,
     /* .event_record            = */ ggml_backend_rpc_event_record,
     /* .event_wait              = */ ggml_backend_rpc_event_wait,
+    /* .stage_buffer            = */ NULL,
+    /* .stage_upload            = */ NULL,
+    /* .stage_gather            = */ NULL,
+    /* .stage_wait              = */ NULL,
+    /* .stage_d2d               = */ NULL,
+    /* .stage_h2d_gbps          = */ NULL,
+    /* .stage_input             = */ NULL,
     /* .graph_optimize          = */ NULL,
+    /* .moe_cache_update        = */ NULL,
+    /* .moe_cache_band          = */ NULL,
+    /* .moe_cache_gather        = */ NULL,
+    /* .moe_cache_remap         = */ NULL,
+    /* .moe_cache_pool_backed   = */ NULL,
+    /* .cpy_tensor_async_nowait = */ NULL,
+    /* .moe_cache_register      = */ NULL,
+    /* .moe_cache_in_place      = */ NULL,
+    /* .moe_cache_prefill_stream = */ NULL,
+    /* .stage_release           = */ NULL,
 };
 
 ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {
@@ -2875,6 +2896,33 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
     /* .event_new            = */ ggml_backend_rpc_device_event_new,
     /* .event_free           = */ ggml_backend_rpc_device_event_free,
     /* .event_synchronize    = */ ggml_backend_rpc_device_event_synchronize,
+    /* .moe_cache_set_reserve = */ nullptr,
+    /* .moe_cache_stats      = */ nullptr,
+    /* .slab_work_size       = */ nullptr,
+    /* .slab_headroom_bytes  = */ nullptr,
+    /* .slab_stage_set        = */ nullptr,
+    /* .slab_narrow_floor    = */ nullptr,
+    /* .slab_reserve_wide    = */ nullptr,
+    /* .slab_narrow2_floor   = */ nullptr,
+    /* .slab_compute_narrow2 = */ nullptr,
+    /* .moe_cache_set_host_source = */ nullptr,
+    /* .slab_compute_plain   = */ nullptr,
+    /* .slab_stage_region     = */ nullptr,
+    /* .slab_set_stage_cap    = */ nullptr,
+    /* .slab_set_stage_unit   = */ nullptr,
+    /* .slab_enabled         = */ nullptr,
+    /* .slab_stage_slots      = */ nullptr,
+    /* .moe_host_master_buft      = */ nullptr,
+    /* .moe_cache_band            = */ nullptr,
+    /* .moe_cache_forget          = */ nullptr,
+    /* .moe_heat_open             = */ nullptr,
+    /* .moe_heat_score            = */ nullptr,
+    /* .gtt_store_open            = */ nullptr,
+    /* .gtt_store_report          = */ nullptr,
+    /* .gtt_store_lockable        = */ nullptr,
+    /* .gtt_store_arena           = */ nullptr,
+    /* .gtt_store_free_bytes      = */ nullptr,
+    /* .gtt_store_arena_min       = */ nullptr,
 };
 
 // backend reg interface

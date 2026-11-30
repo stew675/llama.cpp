@@ -133,6 +133,7 @@ static ggml_backend_buffer_i ggml_backend_metal_buffer_shared_i = {
     /* .set_tensor_n  = */ ggml_backend_metal_buffer_shared_set_tensor_n,
     /* .get_tensor_n  = */ ggml_backend_metal_buffer_shared_get_tensor_n,
     /* .cpy_tensor_n  = */ ggml_backend_metal_buffer_shared_cpy_tensor_n,
+    /* .get_tensor_split_plan = */ NULL,
 };
 
 // private buffer
@@ -242,6 +243,7 @@ static ggml_backend_buffer_i ggml_backend_metal_buffer_private_i = {
     /* .set_tensor_n  = */ ggml_backend_metal_buffer_private_set_tensor_n,
     /* .get_tensor_n  = */ ggml_backend_metal_buffer_private_get_tensor_n,
     /* .cpy_tensor_n  = */ ggml_backend_metal_buffer_private_cpy_tensor_n,
+    /* .get_tensor_split_plan = */ NULL,
 };
 
 static bool ggml_backend_buffer_is_metal(ggml_backend_buffer_t buffer) {
@@ -677,6 +679,13 @@ static ggml_backend_i ggml_backend_metal_i = {
     /* .graph_compute           = */ ggml_backend_metal_graph_compute,
     /* .event_record            = */ ggml_backend_metal_event_record,
     /* .event_wait              = */ ggml_backend_metal_event_wait,
+    /* .stage_buffer            = */ NULL,
+    /* .stage_upload            = */ NULL,
+    /* .stage_gather            = */ NULL,
+    /* .stage_wait              = */ NULL,
+    /* .stage_d2d               = */ NULL,
+    /* .stage_h2d_gbps          = */ NULL,
+    /* .stage_input             = */ NULL,
     /* .graph_optimize          = */ ggml_backend_metal_graph_optimize,
 };
 

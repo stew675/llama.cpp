@@ -483,6 +483,7 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
         /* .set_tensor_n    = */ NULL,
         /* .get_tensor_n    = */ NULL,
         /* .cpy_tensor_n    = */ NULL,
+        /* .get_tensor_split_plan = */ NULL,
     };
     if (g_mock.memset) iface.memset_tensor = mock_buffer_memset_tensor;
     if (g_mock.set_n) iface.set_tensor_n = mock_buffer_set_tensor_n;
@@ -515,6 +516,9 @@ static ggml_backend_buffer_type_t mock_buft(void) {
             /* .get_alloc_size   = */ NULL,
             /* .get_alloc_size_n = */ NULL,
             /* .is_host          = */ mock_buft_is_host,
+            /* .get_compute_margin_pct = */ NULL,
+            /* .alloc_buffer_usage     = */ NULL,
+            /* .get_compute_chunk_bytes = */ NULL,
         },
         /* .device  = */ NULL,
         /* .context = */ NULL,

@@ -402,7 +402,6 @@ public:
 
         const auto & sp = seq_pos[seq_id];
 
-        auto it = sp.upper_bound({ p, std::numeric_limits<uint32_t>::max() });
         if (it == sp.begin()) {
             return LLAMA_TOKEN_NULL;
         }

@@ -1,5 +1,4 @@
 #include "llama-moe-cache.h"
-
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -67,7 +66,6 @@ struct moe_cache_lru {
         for (int32_t s = 0; s < n_slots; ++s) {
             prev[s] = s - 1;
             next[s] = s + 1 < n_slots ? s + 1 : -1;
-        }
         for (int c = 0; c < n_class; ++c) {
             head[c] = -1;
             tail[c] = -1;
@@ -424,7 +422,6 @@ struct llama_moe_cache::impl {
         if (devices.empty()) {
             throw std::runtime_error("MoE cache requires a GPU backend");
         }
-        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
             throw std::runtime_error("MoE cache does not support tensor parallelism");
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
@@ -902,6 +899,7 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
+        if (sel->op == GGML_OP_RESHAPE && sel->src[0] != nullptr) {
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
