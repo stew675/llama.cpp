@@ -199,6 +199,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # `--spec-draft-mtp-vocab`: the MTP draft vocabulary subset is PER CONTEXT.  BUILD only, like the other
+    # model-needing tests above: it wants `-m <a qwen35/qwen35moe file with an MTP head>`, so registering it in
+    # ctest would just add a red arm with no model to run on.
+    llama_build(test-mtp-draft-vocab.cpp)
+    target_include_directories(test-mtp-draft-vocab PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
