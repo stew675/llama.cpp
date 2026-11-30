@@ -46,7 +46,13 @@ enum fattn_kv_native_type : int {
     FATTN_KV_NATIVE_Q8_0 = 1, // raw q8_0 rows, dequantized while staging the tiles (V4, default)
     FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
     FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)
+    FATTN_KV_NATIVE_Q5_1 = 4, // raw q5_1 rows (issue #30 item 2, default)
+    FATTN_KV_NATIVE_IQ4_NL = 5, // raw iq4_nl rows (issue #30 item 2, default)
 };
+
+// The MMA kernel reads each operand with its own native type; the tile and vec kernels have a single
+// K/V type parameter and therefore one type for BOTH operands.  A caller passes this sentinel to
+// launch_fattn when the kernel derives the type per operand.
 static constexpr int FATTN_KV_NATIVE_PER_OPERAND = -1;
 
 // The native K/V type a kernel instantiated with `type_KV` reads through the *dequant loaders*

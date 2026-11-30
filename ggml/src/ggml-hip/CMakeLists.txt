@@ -252,3 +252,60 @@ if (GGML_HIP_RCCL)
 endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
+
+# ---- CROSS-ARCHITECTURE COLLECTIVE MODULE (issue #453, TODO #456; wip/mixed-ce-allreduce sec 14) ------------
+# One module that holds ONLY the collective's kernels, for EVERY architecture in the image's arch list, so a
+# `-sm tensor` split that spans per-arch backend libraries can run its all-reduce without RCCL and without a
+# hand-built fat library.  A per-arch library is ~350 MB of device code and cannot grow past ~2 GiB of TLS
+# relocations (INVARIANTS.md r401); this module is ~700 KiB for eleven arches, because the collective is all it
+# carries (measured, wip/mixed-ce-allreduce README sec 14.1).
+#
+# It is NOT a backend and the loader must never see it as one: `multi-ar.cu` has no `ggml_backend_init`, no
+# `ggml_backend_score` and no registry entry, and the file name is outside the `libggml-<backend>-*` pattern
+# (an arch-less candidate that matches it is opened on every start -- sec 14.1 finding (a)).  The comm layer opens
+# it privately, and only for a mixed split.
+#
+# Sources: this directory's `multi-ar.cu` (the ABI, the module's own host helpers, its allocator) plus the
+# DELIVERY's own `allreduce-hip.cu` -- the same source the fused pipeline is built from, so the arithmetic cannot
+# drift between the two.  Only the dynamic-backend configuration needs it (the published image), which is also the
+# only one where a split can span libraries; a static backend build ships no module and the comm layer falls back
+# to its per-rank exchange.
+if (GGML_BACKEND_DL AND NOT CXX_IS_HIPCC)
+    add_library(ggml-multi-ar SHARED
+        multi-ar.cu
+        ../ggml-cuda/allreduce-hip.cu
+    )
+    set_source_files_properties(multi-ar.cu ../ggml-cuda/allreduce-hip.cu PROPERTIES LANGUAGE HIP)
+    # The module carries the collective's CORE, not the delivery's backend entry points: it has no
+    # `ggml_backend_t` and no backend allocator, and leaving a reference to either is the coupling it removes.
+    target_compile_definitions(ggml-multi-ar PRIVATE GGML_MULTI_AR_NO_BACKEND_ENTRY)
+    target_include_directories(ggml-multi-ar PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    )
+    # `--no-undefined` is the check, not a detail: without it the link SUCCEEDS with the four host helpers the
+    # collective expects from a backend library left unresolved, and the module then binds them to whichever
+    # per-arch library happens to be loaded -- the coupling this module exists to remove, and the symbol class
+    # `scripts/check-shlib-symbols.sh` fails (sec 14.1 finding (b)).  On Windows the same guarantee IS the linker's
+    # default (an unresolved external is an error), and neither `-Wl,` nor `stdc++` is an option there -- the CRT
+    # supplies the C++ runtime -- so the contract is stated per platform instead of assumed.
+    if (WIN32)
+        target_link_libraries(ggml-multi-ar PRIVATE ggml-base hip::host)
+    else()
+        target_link_options(ggml-multi-ar PRIVATE
+            -Wl,--no-undefined
+            -Wl,--no-allow-shlib-undefined
+        )
+        # libstdc++ is explicit because `--no-undefined` refuses the C++ runtime symbols the collective's source
+        # uses (its exceptions and `std::vector`); the backend library gets them from its own link line.
+        target_link_libraries(ggml-multi-ar PRIVATE ggml-base hip::host stdc++)
+    endif()
+    set_target_properties(ggml-multi-ar PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        OUTPUT_NAME ggml-multi-ar
+    )
+    # The module's kernels are compiled for the arch list (all of it), which is what makes ONE module serve every
+    # rank of a mixed split.  `CMAKE_HIP_ARCHITECTURES` is the image's `ROCM_DOCKER_ARCH` in a per-arch loop build.
+endif()

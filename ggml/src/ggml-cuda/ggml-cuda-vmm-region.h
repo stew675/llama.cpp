@@ -116,6 +116,12 @@ void   ggml_cuda_vmm_region_free  (ggml_cuda_vmm_region * r);
 // when either [dst, dst + nbytes) or [src, src + nbytes) overlaps a live VMM region whose `cuMemSetAccess`
 // grants do not cover both physical endpoints (Windows WDDM/HIP grants owner access only; Linux best-effort
 // peer grants can fail under tight VRAM).  Lock-free single-atomic fast path when no VMM regions exist.
+bool   ggml_cuda_vmm_region_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes);
+
+// DIAGNOSTIC (block §3.7.6): write every MAPPED byte of the region to `path` at its own file offset, read
+// back through a device kernel (the access a host-location mapping is known to serve), so two arms' dumps are
+// byte-comparable and can separate "the bytes in the spill are wrong" from "the reader is wrong".  Triggered
+// at teardown by `LLAMA_KV_REGION_DUMP=<path>`.
 bool   ggml_cuda_vmm_region_dump  (ggml_cuda_vmm_region * r, const char * path);
 
 // DIAGNOSTIC (block §3.7.6): re-fingerprint every HOST mapping and report (stderr) any that no longer holds
