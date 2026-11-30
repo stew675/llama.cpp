@@ -403,67 +403,67 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
         case 1:
             ggml_cuda_kernel_launch(topk_moe_cuda<1, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 2:
             ggml_cuda_kernel_launch(topk_moe_cuda<2, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
                 (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 4:
             ggml_cuda_kernel_launch(topk_moe_cuda<4, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 8:
             ggml_cuda_kernel_launch(topk_moe_cuda<8, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 16:
             ggml_cuda_kernel_launch(topk_moe_cuda<16, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 32:
             ggml_cuda_kernel_launch(topk_moe_cuda<32, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 64:
             ggml_cuda_kernel_launch(topk_moe_cuda<64, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 128:
             ggml_cuda_kernel_launch(topk_moe_cuda<128, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 256:
             ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 288: // StepFun 3.7
             ggml_cuda_kernel_launch(topk_moe_cuda<288, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 384: // DeepSeek V4.1
             ggml_cuda_kernel_launch(topk_moe_cuda<384, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 512:
             ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 576:
             ggml_cuda_kernel_launch(topk_moe_cuda<576, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         default:
             GGML_ASSERT(false && "fatal error");
@@ -582,4 +582,9 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+    if (dev.warp_size != 32 || ggml_cuda_mmb_supported_mm(x, y, router) ||
+            !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+        return false;
+    }
+    // RDNA4, 256 experts: the one launch is slower than the two (Qwen3.6-35B-A3B tg128 about -1 % on R9700)
                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)

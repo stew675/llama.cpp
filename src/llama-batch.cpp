@@ -712,12 +712,10 @@ std::vector<int32_t> & llama_batch_allocr::get_out_ids() {
     return out_ids;
 }
 
-llama_pos llama_batch_allocr::seq_pos_min(llama_seq_id seq_id) const {
-    return seq_pos[seq_id].empty() ? -1 : *seq_pos[seq_id].begin();
+llama_pos llama_batch_allocr::seq_pos_min(llama_seq_id seq_id_l) const {
 }
 
-llama_pos llama_batch_allocr::seq_pos_max(llama_seq_id seq_id) const {
-    return seq_pos[seq_id].empty() ? -1 : *seq_pos[seq_id].rbegin();
+llama_pos llama_batch_allocr::seq_pos_max(llama_seq_id seq_id_l) const {
 }
 
 void llama_batch_allocr::split_reset() {
@@ -763,7 +761,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     return ubatch_add(idxs, idxs.size(), false);
 }
 
-llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t isolate_above) {
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
 
@@ -822,6 +820,42 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
     }
 
+    // When any sequence set still has a long run of tokens left, do not mix sequence sets: emit the longest one
+    // alone in full ubatch chunks.  A shortest-neighbour equal split would cut a long sequence at the
+    // neighbour's length, and the chunked GDN/SSM kernel's arithmetic (and its fixed sequential tail) depends on
+    // where each ubatch cuts the token stream.  Short decode/verify batches (<= isolate_above tokens per seq)
+    // stay mixed, so multi-slot decode/verify batching is unchanged.
+    if (isolate_above > 0 && n_seqs > 1) {
+        int      best_s     = -1;
+        uint32_t best_avail = 0;
+        std::vector<int32_t> best_idxs;
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            std::vector<int32_t> avail;
+            for (const int32_t idx : seq_set_map[cur_seq_set[s]]) {
+                if (!used[idx]) {
+                    avail.push_back(idx);
+                }
+            }
+            if ((uint32_t) avail.size() > best_avail) {
+                best_avail = (uint32_t) avail.size();
+                best_s     = (int) s;
+                best_idxs  = std::move(avail);
+            }
+        }
+        if (best_s >= 0 && best_avail > isolate_above) {
+            int32_t take = (int32_t) std::min<uint32_t>(best_avail, n_ubatch);
+            if (n_keep_tail > 0 && best_avail > n_ubatch) {
+                const int32_t remaining = (int32_t) best_avail - take;
+                if (remaining > 0 && remaining < (int32_t) n_keep_tail) {
+                    take = (int32_t) best_avail - (int32_t) n_keep_tail;
+                }
+            }
+            std::vector<int32_t> idxs(best_idxs.begin(), best_idxs.begin() + take);
+            for (const int32_t idx : idxs) {
+                used[idx] = true;
+                ++n_used;
+            }
+            return ubatch_add(idxs, 1, true);
         }
     }
 
