@@ -387,10 +387,44 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
 
     auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
     qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    static const bool order = [] { const char * e = getenv("LLAMA_NC_GDN_ORDER"); return e == nullptr || atoi(e) != 0; }();
+    auto * z     = build_lora_mm(l.wg, x);
+    auto * alpha = build_lora_mm(l.ssm_alpha, x);
+    auto * bmm   = build_lora_mm(l.ssm_beta, x);
+    if (order) {
+        ggml_build_forward_expand(gf, z);
+        ggml_build_forward_expand(gf, alpha);
+        ggml_build_forward_expand(gf, bmm);
+    }
+    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, alpha, l.ssm_dt_b));
+    g = ggml_mul(ctx0, g, l.ssm_a);
+    if (hparams.ssm_decay_min < 0.0f) {
+        g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
+    }
+    auto * beta = ggml_sigmoid(ctx0, bmm);
+    auto * pq = build_lora_mm(l.wq, x);
+    auto * pk = build_lora_mm(l.wk, x);
+    auto * pv = build_lora_mm(l.wv, x);
+    if (order) {
+        ggml_build_forward_expand(gf, g);
+        ggml_build_forward_expand(gf, beta);
+        ggml_build_forward_expand(gf, pq);
+        ggml_build_forward_expand(gf, pk);
+        ggml_build_forward_expand(gf, pv);
+    }
+    auto * qkv = ggml_concat(ctx0, pq, pk, 0);
+    qkv = ggml_concat(ctx0, qkv, pv, 0);
+    if (order) {
+        // the concats right after wv, ahead of the conv-state gathers of the replay path (MTP decode and verify), so the
+        // backend can write q | k | v straight into them at every width -- one token under rs_replay included, where the
+        // gathers used to sit in between (node order only)
+        ggml_build_forward_expand(gf, qkv);
+    }
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
 
+    // the head axis (dim 1) sits inside the r steps, so the split dim is given, not read from the strides
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
                 width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
@@ -422,6 +456,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, z));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
     return build_lora_mm(l.wo, out);

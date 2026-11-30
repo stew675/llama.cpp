@@ -204,6 +204,7 @@ static __global__ void flash_attn_combine_results(
 #pragma unroll
                     had_dst[r*64 + e*warp_size + lane] = reg[e];
 #pragma unroll
+                for (int e = 0; e < 64/warp_size; ++e) {
                     const int64_t i_cont = r*64 + e*warp_size + lane;
                     const int64_t ib     = i_cont / QK8_1;
                     const int     iqs    = i_cont % QK8_1;
@@ -219,6 +220,7 @@ static __global__ void flash_attn_combine_results(
 
                     q8[ib].qs[iqs] = q;
                         q8[ib].ds = make_half2(d, d * sum);
+                }
             }
             return;
 
@@ -1148,6 +1150,8 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
 // instance takes f16-f16 with the launcher's classic F16 conversion (the vec family's rule).
 // F32 is not a native type -- the launcher stages it -- so it selects f16.
 #define FATTN_MMA_CASE(TK, TV)                                                                          \
+    if constexpr (GGML_CUDA_FA_##TK##_##TV) {                                                           \
+    }
 #define FATTN_MMA_PAIRS_ROW(TK) \
     FATTN_MMA_CASE(TK, F16)     \
     FATTN_MMA_CASE(TK, Q4_0)    \

@@ -45,6 +45,7 @@ static __device__ __forceinline__ float mmvq_add_rn(const float a, const float b
     float result;
     asm("v_add_f32_e32 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
     return result;
+}
 #else
 static __device__ __forceinline__ float mmvq_mul_rn(const float a, const float b) { return __fmul_rn(a, b); }
 static __device__ __forceinline__ float mmvq_add_rn(const float a, const float b) { return __fadd_rn(a, b); }
@@ -1525,7 +1526,9 @@ static __global__ void mul_mat_vec_q_ksplit_cat2(
         GGML_UNUSED_VARS(x_scale, gate_scale);
     }
 template<ggml_type type, bool weight_rule = false>
+static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
+        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false, const bool long_k = false, const bool small_m = false) {
     const int nwarps = weight_rule ? calc_nwarps_weight(type, ncols_dst, table_id, long_k, small_m) : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
     const int rpb = weight_rule ? calc_rows_per_block_weight(type, ncols_dst, table_id, small_k, nwarps) : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
@@ -1563,6 +1566,8 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
         // row concat with the GDN gate / beta epilogue: decode (alpha, beta and z), the verify band (alpha and beta) and the
         // RDNA4 verify row concat (wg | alpha | beta at 2..4 tokens)
         // Q8_0 at 2..4 columns: the RDNA4 verify row concat (never small_m there; long-K declined by its matcher)
+        if constexpr (mmvq_gdn_epi_direct_type(type) && (type != GGML_TYPE_Q8_0 || c_ncols_dst == 1 || (c_ncols_dst <= 4 && !small_m && !long_k)) && !small_k && !halve_iters &&
+                      c_ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
             GGML_ASSERT(!has_fusion && fusion.cat2_k < 0 && fusion.cat_dst[0] != nullptr);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
             ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, false, false, rows_per_block, long_k, small_m, true, true>, launch_params,
@@ -1570,6 +1575,7 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
             return;
+        }
         GGML_ABORT("GDN epilogue: unsupported launch");
     }
     if constexpr (c_ncols_dst == 1) {
@@ -3637,10 +3643,18 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
     const ggml_tensor * add = nullptr;
     const ggml_tensor * sp  = nullptr;
     int add_idx = -1, sp_idx = -1, gate_idx = -1, beta_idx = -1;
+    static const bool direct_env = [] { const char * e = getenv("GGML_CUDA_GDN_EPI_DIRECT"); return e == nullptr || atoi(e) != 0; }();
+    // the direct form (NemoChonk, one token) is RDNA4 only; the RESHAPE form keeps its existing table policy
+    const bool direct_on = direct_env && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
     const auto view_of = [&](const ggml_tensor * t) {
+        for (int k = 0; k < n_mm; ++k) {
             if (view[k] != nullptr && t == view[k]) {
                 return k;
             }
+            if (direct_on && view[k] == nullptr && t == mm[k]) {
+                return k;
+            }
+        }
         return -1;
     };
     int end = 0;
@@ -3691,15 +3705,37 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
     const ggml_tensor * x_b = mm[m.ib];
     const int64_t nvh = x_a->ne[0];
     const auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
+    const bool direct = view_idx[m.ia] < 0 && view_idx[m.ib] < 0;
+    // max_cols > 1 (the RDNA4 verify row concat only): the direct form at 2..max_cols columns, each column a token; dt / ssm_a
+    // are per head (broadcast over the tokens) and the epilogue indexes them by the row alone, so every column takes the
+    // one-token expression.  The RESHAPE form stays one-token here (the verify band has ggml_cuda_gdn_epi_verify_try_fuse).
+    const int64_t ncols = x_a->ne[1];
+    if (direct && !(direct_on && ncols >= 1 && ncols <= max_cols && x_b->ne[1] == ncols && x_a->ne[2] == 1 && x_b->ne[2] == 1 &&
+                    x_a->ne[3] == 1 && x_b->ne[3] == 1 && (add->src[0] == x_a || add->src[1] == x_a) && m.beta->src[0] == x_b &&
+                    (ncols == 1 || (ggml_are_same_shape(m.gate, x_a) && ggml_are_same_shape(m.beta, x_b))))) {
+        return 0;
+    }
+    if (!direct && x_a->ne[1] != 1 && max_cols > 1) {
+        return 0;
+    }
+    if (x_a->src[0]->type != x_b->src[0]->type ||
+            !(direct ? mmvq_gdn_epi_direct_type(x_a->src[0]->type) : mmvq_gdn_epi_type(x_a->src[0]->type)) ||
+            (!direct && (x_b->ne[0] != nvh || !ggml_are_same_shape(x_a, x_b))) || !f32c(x_a) || !f32c(x_b) || !f32c(add) || !f32c(sp) || !f32c(m.gate) || !f32c(m.beta) ||
             !f32c(m.dt) || !f32c(m.a) || m.dt->ne[0] != nvh || ggml_nelements(m.dt) != nvh || m.a->ne[0] != nvh || ggml_nelements(m.a) != nvh ||
             ggml_nelements(add) != ggml_nelements(x_a) || ggml_nelements(m.gate) != ggml_nelements(x_a) ||
+            ggml_nelements(m.beta) != ggml_nelements(x_b) || (!direct && (view_idx[m.ia] < 0 || view_idx[m.ib] < 0))) {
         return 0;
+    }
     // the intermediates have no consumer outside the chain
     const int idxs[8] = { mm_idx[m.ia], mm_idx[m.ib], view_idx[m.ia], add_idx, sp_idx, gate_idx, view_idx[m.ib], beta_idx };
     const ggml_op ops[8] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
                              GGML_OP_RESHAPE, GGML_OP_UNARY };
+    const int idxs_d[6] = { mm_idx[m.ia], mm_idx[m.ib], add_idx, sp_idx, gate_idx, beta_idx };
+    const ggml_op ops_d[6] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_UNARY };
     const int outs[2] = { gate_idx, beta_idx };
+    if (direct ? !ggml_can_fuse_subgraph_ext(cgraph, idxs_d, 6, ops_d, outs, 2) : !ggml_can_fuse_subgraph_ext(cgraph, idxs, 8, ops, outs, 2)) {
         return 0;
+    }
     // Memory: the launch reads only the weights, the activation's Q8_1 copy (quantized by an earlier launch), dt and ssm_a,
     // and writes the MUL and SIGMOID outputs and any other matmul of the group.  The chain's intermediates are never
     // materialized, so the allocator placing the MUL / SIGMOID in place over them (it does, in most layers) is harmless;
