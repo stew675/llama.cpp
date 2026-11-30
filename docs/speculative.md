@@ -259,15 +259,51 @@ Example Video:
 
 - See #19164
 
+### n-gram v2 (`ngram-v2`)
+
+An exact suffix matcher, ported from rdna-lab (D169 ngram v2): it looks for the longest earlier occurrence of the
+current suffix (at least `--spec-ngram-v2-n-match` tokens, default 12) in the prompt plus the accepted tokens of the
+sequence, and drafts what followed it, up to `--spec-ngram-v2-n-max` tokens (default 63). A match is either exact or
+absent: nothing is hashed approximately and nothing is shared between sequences. Two rules from rdna-lab:
+
+- agreement: when several of the most recent matches (up to 64) are equally long but continue differently (a
+  numbered list, table rows), the draft stops at their first difference;
+- re-anchoring: after a draft is rejected at a token copied from the input (a copy with local edits: fixed typos,
+  renames), the next tokens look for their last two tokens just after the rejected one in the input and draft from
+  there, instead of waiting `n_match` tokens for the next full match. `LLAMA_NGRAM_V2_REANCHOR=0` turns it off,
+  `LLAMA_NGRAM_V2_TRACE=1` prints how often it fired.
+
+It chains with the model drafters like `ngram-mod` (`--spec-type draft-mtp,ngram-v2`).
+
+On a model that rolls back its recurrent state by replay (Qwen3.5/3.6/3.8, Qwen4, Clover MoE, NemoChonk, the KDA
+family), a draft longer than the rollback depth (at most 15 for the model drafters) is rolled back through a host
+checkpoint of the state.
+`LLAMA_NGRAM_V2_REPLAY=1` raises the depth to the n-gram draft length instead, so a partial accept is a device
+`seq_rm`. It costs memory (Qwen3.8 27B: 163 MiB of recurrent state per sequence at depth 3, 367 MiB at 63), needs
+`-np 1`, and runs verify batches wider than 16 rows on the sequential delta-net kernel, which can move a greedy
+near-tie; prefill and draftless decoding are unchanged.
+
+**Sample usage:**
+
+```
+llama-server ... --spec-type ngram-v2
+llama-server ... --spec-type draft-mtp,ngram-v2 --spec-draft-n-max 3
+LLAMA_NGRAM_V2_REPLAY=1 llama-server ... -np 1 --spec-type ngram-v2
+```
+
 ### Differences between ngram-simple, ngram-map and ngram-mod
 
 - ngram-simple looks for a previous matching n-gram and inserts the following m-gram.
 - ngram-map-k looks for a previous matching n-gram and inserts the following m-gram but uses an internal hash-map of n-grams in the current context window.
 - ngram-mod uses a hash pool which is shared across all server slots. The hash pool is a map from n-gram hash to the next token (not the next m-gram as in ngram-map).
+- ngram-v2 matches the exact longest suffix in the sequence's own prompt and accepted tokens, per sequence, and drafts the tokens that followed it.
 
 ## Command-Line Options
 
-If a draft model is combined with a draftless decoding the draftless decoding has higher precedence.
+If a draft model is combined with a draftless decoding the draftless decoding has higher precedence
+except for an n-gram speculator chained with `draft-mtp`/`draft-mtp-adaptive`, where the
+[hybrid arbiter](#hybrid-n-gram--mtp-arbiter) chooses per step (`LLAMA_SPEC_HYBRID_ARBITER=0`
+restores the unconditional precedence).
 
 ### Backend Sampling
 
@@ -287,7 +323,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-mtp|draft-mtp-adaptive|draft-dflash|draft-dspark|draft-dflash2|draft-lilicorr|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|ngram-cache]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -313,6 +349,12 @@ Use exactly one of these options:
 --spec-draft-n-ubatch                   N
                                         physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)
+--spec-draft-n-min-adaptive                     N
+                                        minimum adaptive MTP draft depth; the depth never drops below it (the default cold start is three steps below --spec-draft-n-max, bounded by this floor) (default: 3)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE)
+--spec-draft-n-start                    N
+                                        initial adaptive MTP draft depth: the first verify round of each generation starts here instead of the default cold start.  Clamped to [--spec-draft-n-min-adaptive, --spec-draft-n-max].  Use it to start deeper when the workload settles high (e.g. verbatim recall) or shallower for a short generation at a deep context, where a wide verify batch costs more.  Unset: three steps below the ceiling, bounded by the floor.
+                                        (env: LLAMA_ARG_SPEC_DRAFT_N_START)
 --spec-draft-p-split, --draft-p-split   P
                                         speculative decoding split probability (default: 0.10)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT)
@@ -435,6 +477,7 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `draft-dspark` | Use a DSpark draft model (DFlash backbone + semi-autoregressive Markov head) |
 | `draft-lilicorr` | Use a LiliCorr draft model (DFlash + candidate scorer conditioned on the target's hidden state) |
 | `draft-mtp` | Use Multi Token Prediction (MTP) heads from the main model |
+| `draft-mtp-adaptive` | Use MTP heads from the main model with an adaptive draft depth that tracks the current acceptance rate |
 | `ngram-cache` | Use n-gram cache lookup |
 | `ngram-simple` | Use simple n-gram pattern matching |
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
@@ -510,6 +553,16 @@ statistics ngram_map_k: #calls(b,g,a) = 6 1690 26, #gen drafts = 26, #acc drafts
 - `#gen tokens`: number of tokens generated by this implementation (including rejected tokens)
 - `#acc tokens`: number of tokens accepted by the main model
 - `dur(b,g,a): durations of begin (new prompt), generation and accumulation (process acceptance).
+
+## Hybrid N-gram + MTP Arbiter
+
+When an n-gram speculator (`ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-v2`, `ngram-mod`, or `ngram-cache`) is chained with `draft-mtp` or `draft-mtp-adaptive` (for example, `--spec-type ngram-simple,draft-mtp --spec-ngram-simple-size-n 4 --spec-ngram-simple-size-m 6 --spec-draft-n-max 4`), a lightweight EMA arbiter is enabled by default to avoid weak n-gram matches preempting a higher-acceptance MTP draft.
+
+- The arbiter tracks per-position acceptance EMAs for `draft-mtp*` and draft-length-bucketed acceptance EMAs for the n-gram candidate, updating only the estimator of whichever speculator proposed the verified batch.
+- When an n-gram candidate's expected accepted tokens (with a small bonus for skipping the MTP draft pass) beats `draft-mtp*`, the n-gram draft is used directly; otherwise `draft-mtp*` drafts (with the n-gram candidate retained as a fallback if MTP produces no draft).
+- A periodic exploration probe re-checks skipped n-gram hits so generation can adapt across phase transitions (such as reasoning into code or prompt quoting).
+- Keep n-gram draft lengths at or below 7 (`--spec-ngram-simple-size-m 6` or `--spec-ngram-mod-n-max 7`) to stay inside the 8-row greedy-exact verify band (`n_rs_seq <= 7`).
+- Set `LLAMA_SPEC_HYBRID_ARBITER=0` to disable the arbiter and fall back to the legacy unconditional priority order.
 
 ## Benchmarking
 
