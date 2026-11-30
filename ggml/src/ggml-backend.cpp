@@ -284,7 +284,9 @@ bool ggml_backend_dev_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_ex
     if (dev == nullptr || dev->iface.moe_cache_preflight == nullptr) {
         return false;   // backend has no MoE expert cache
     }
+    return dev->iface.moe_cache_preflight(dev, host_expert_bytes, aux_reserve_bytes, max_host_table_bytes);
 }
+
 void ggml_backend_dev_moe_cache_set_reserve(ggml_backend_dev_t dev, size_t bytes) {
     // WIP r42 (TODO #42): see ggml_backend_dev_moe_cache_preflight.
     if (dev == nullptr || dev->iface.moe_cache_set_reserve == nullptr) {
@@ -305,8 +307,11 @@ void ggml_backend_dev_moe_cache_forget(ggml_backend_dev_t dev) {
 // A backend that does not answer leaves `moe_heat_score` at -1, and the caller keeps its own tensor order.
 void ggml_backend_dev_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes, bool explicit_abs) {
     if (dev == nullptr || dev->iface.moe_cache_set_host_pool_budget == nullptr) {
+        return;
     }
+    dev->iface.moe_cache_set_host_pool_budget(dev, bytes, explicit_abs);
 }
+
 void ggml_backend_dev_moe_heat_open(ggml_backend_dev_t dev, const char * model_path) {
     if (dev == nullptr || dev->iface.moe_heat_open == nullptr) {
         return;
@@ -323,8 +328,12 @@ int64_t ggml_backend_dev_moe_heat_score(ggml_backend_dev_t dev, int layer, const
 
 void ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct) {
     if (dev == nullptr || dev->iface.moe_cache_set_host_fill_mode == nullptr) {
+        return;
     }
+    dev->iface.moe_cache_set_host_fill_mode(dev, direct);
 }
+
+// wip/apu-expert-gtt P2: the GTT expert store (see ggml-backend-impl.h for the contract).
 ggml_backend_buffer_type_t ggml_backend_dev_gtt_store_open(ggml_backend_dev_t dev, size_t extent_bytes, const char * source) {
     if (dev == nullptr || dev->iface.gtt_store_open == nullptr) {
         return nullptr;
@@ -394,13 +403,20 @@ int ggml_backend_dev_moe_cache_band(ggml_backend_dev_t dev) {
 }
 
 bool ggml_backend_dev_moe_cache_rearm(ggml_backend_dev_t dev) {
+    // OPEN 2 (TODO #42): re-arm the expert-cache arena after a compute-buffer drop returned the VRAM.
     if (dev == nullptr || dev->iface.moe_cache_rearm == nullptr) {
+        return false;
     }
+    return dev->iface.moe_cache_rearm(dev);
 }
+
 void ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_t dev, bool on) {
     if (dev == nullptr || dev->iface.moe_cache_set_host_pool == nullptr) {
+        return;
     }
+    dev->iface.moe_cache_set_host_pool(dev, on);
 }
+
 void ggml_backend_dev_moe_cache_set_host_source(ggml_backend_dev_t dev, const void * tensor_data, const char * path, size_t offs, int n_experts, size_t host_bytes, size_t total_bytes) {
     if (dev == nullptr || dev->iface.moe_cache_set_host_source == nullptr) {
         return;
@@ -3120,7 +3136,11 @@ static int sched_pipe_choose_bufs(ggml_backend_sched_t sched, const char ** sour
 static int64_t sched_gather_read(ggml_backend_sched_t sched) {
     int64_t total = -1;
     for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->backends[b]->iface.moe_cache_residency == nullptr) {
+            continue;
+        }
         int64_t c = 0, h = 0, r = 0;
+        sched->backends[b]->iface.moe_cache_residency(sched->backends[b], &c, &h, &r);
         total = (total < 0 ? 0 : total) + r;
     }
     return total;
@@ -3369,6 +3389,7 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
         return false;
     }
     int64_t covered = 0, host_bytes = 0, gather_read = -1;
+    backend->iface.moe_cache_residency(backend, &covered, &host_bytes, &gather_read);
     GGML_UNUSED(gather_read);
     const int64_t tok = tok_g;
     const double exposed = (double) (host_bytes - covered);
@@ -4248,7 +4269,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 // `-sm tensor` arm.  With the pre-pass the arena arms before the first ubatch, so the very first pass already
 // stages `1 - residency` of the bytes.
     bool pending = false;
+    for (int b = 0; b < sched->n_backends && !pending; b++) {
         ggml_backend_t backend = sched->backends[b];
+        pending = backend->iface.moe_cache_pending != NULL && backend->iface.moe_cache_pending(backend);
+    }
     if (!pending) {
         return;
     }

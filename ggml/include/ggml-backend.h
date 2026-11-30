@@ -43,10 +43,15 @@ extern "C" {
     GGML_API size_t                ggml_backend_buft_get_alloc_size_n(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
     GGML_API bool                  ggml_backend_buft_is_host         (ggml_backend_buffer_type_t buft);
     GGML_API ggml_backend_dev_t    ggml_backend_buft_get_device      (ggml_backend_buffer_type_t buft);
+
     // Early MoE expert cache auto-sizing (wip/moe-cache-autosize): called by the model layer after the
     // target context is allocated, before an auxiliary context is created.  No-op for backends without a
     // cache.  Returns true when a cache remains active.  `max_host_table_bytes` is the largest single
     // host-resident weight tensor (wip/slab-ring-region: sizes the slab's staging region).
+    GGML_API bool                  ggml_backend_dev_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes);
+
+    // WIP r42 (TODO #42): reserve `bytes` of this device's free VRAM for the post-prefill compute
+    // layout.  Called at the prefill -> decode transition, before the MoE expert cache arena is sized.
     GGML_API void                  ggml_backend_dev_moe_cache_set_reserve(ggml_backend_dev_t dev, size_t bytes);
 
     // WIP r42: aggregate the MoE expert cache arena's cumulative hit/miss counters (per-turn logging).
@@ -64,6 +69,13 @@ extern "C" {
     // Called at the prefill -> decode transition, after the wide compute layout is released and the narrow
     // one re-reserved, so the stood-down tables can be re-allocated while the survivors stay resident.
     // Returns true when anything was re-armed.
+    GGML_API bool                  ggml_backend_dev_moe_cache_rearm(ggml_backend_dev_t dev);
+
+    // wip/host-expert-dio-cache: enable the bounded pinned host pool (`--host-experts pool`) and register
+    // the on-disk source of a host-resident expert tensor.  Routed through the device API so a backend-DL
+    // build (and a Windows DLL) links without a direct ggml-cuda forward declaration (issue #130).
+    // No-op for a backend without the host pool.
+    GGML_API void                  ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_t dev, bool on);
     GGML_API void                  ggml_backend_dev_moe_cache_forget(ggml_backend_dev_t dev);
 
     // wip/host-expert-tier: the persisted per-expert heat prior, so the model loader can fill the pinned
@@ -73,9 +85,21 @@ extern "C" {
     // r273: `explicit_abs` = the operator typed this number (`-lme N`, `MOE_HOST_POOL_MIB`).  An explicit
     // absolute budget is a RESERVATION and is honoured in full; a derived one (`-lme auto`'s resolution)
     // is still subject to the pool's own MOE_HOST_POOL_RAM_PCT ceiling.
+    GGML_API void                  ggml_backend_dev_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes, bool explicit_abs);
     GGML_API void                  ggml_backend_dev_moe_heat_open(ggml_backend_dev_t dev, const char * model_path);
     GGML_API int64_t               ggml_backend_dev_moe_heat_score(ggml_backend_dev_t dev, int layer, const char * name, int n_experts, size_t host_bytes);
     // r212: tell the host pool how the model was loaded (1 = O_DIRECT) so its fills can mirror it.
+    GGML_API void                  ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct);
+
+    // wip/apu-expert-gtt P2: the GTT EXPERT STORE -- a UMA-only resident expert tier.  `open` accepts (or
+    // refuses) a budget of `extent_bytes` and answers the DEVICE buffer type to place the resident MoE expert
+    // tables in, or NULL when this device offers no GTT store (a discrete device, `MOE_EXPERT_GTT=0`, or a platform
+    // where the region cannot have one address for host and device -- with `iommu=off` the host VA IS the device
+    // VA, which is what lets one pointer be both the fill destination and the kernel's source).  The budget is
+    // the model loader's: it resolves `-lme` into bytes, so the same flag sizes the discrete box's pinned tier
+    // and this one, and `source` says which arm produced the number for the census.  `report` prints the
+    // once-per-load census with the bytes the loader read from the GGUF into the GTT store.  No-op for a backend
+    // without a GTT store.
     GGML_API ggml_backend_buffer_type_t ggml_backend_dev_gtt_store_open(ggml_backend_dev_t dev, size_t extent_bytes, const char * source);
     GGML_API void                  ggml_backend_dev_gtt_store_report(ggml_backend_dev_t dev, size_t filled_bytes, int n_tables, int64_t n_slots);
     // How many bytes the GTT store may lock (`RLIMIT_MEMLOCK`), or SIZE_MAX for unlimited / no lock.  The

@@ -741,6 +741,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                         mode = LLAMA_SPLIT_MODE_TENSOR;
                     } else if (m == "relaxed-tensor") {
                         // block 0300 (TEMPORARY): the tensor split that also admits a per-device scalar
+                        mode = LLAMA_SPLIT_MODE_RELAXED_TENSOR;
                     } else {
                         invalid_param = true;
                         break;

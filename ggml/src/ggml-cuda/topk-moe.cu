@@ -197,6 +197,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     const int n_expert_used = weights->ne[1];
 
     float clamp_val = -INFINITY;
+    const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
 
     topk_moe_trace(false, logits, denom, args);
     topk_moe_census(ctx.device, false, n_experts, n_rows, GGML_TYPE_COUNT, false);

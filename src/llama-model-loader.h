@@ -72,6 +72,7 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
+    static const int TENSOR_NO_SCALE        = 1 << 7; // this weight takes no dequantization scale
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -82,6 +83,21 @@ struct llama_model_loader {
 
     bool use_mmap = false;
     bool use_direct_io = false;
+    void plan_host_expert_placement(int n_layer_trunk);
+
+    // wip/apu-expert-gtt P2: the UMA arm of the same budget.  On an integrated GPU there is no host-expert
+    // tier (`-ncmoe`/`-cmoe` are refused there, r236), so `-lme` becomes the size of the registered GTT EXPERT
+    // STORE and has to engage it by itself.  The budget, the ceiling and the ranking are the SAME code as the
+    // discrete arm (`MOE_HOST_LIMIT_FRAC` of MemAvailable, descending hotness from the persisted prior); only
+    // the granularity differs -- a whole expert tensor here rather than a per-expert pool slot, because the
+    // GTT store is a placement, not a cache (eviction is P3).
+    //
+    // P3c: `n_layer_trunk` splits the candidate set into the TRUNK (what `-lme` buys) and the MTP/nextn HEAD
+    // (`layers[n_layer()]` and above), whose tables are pinned outside that budget.
+    //
+    // issue #439: the fit arithmetic charges a weight to the pool it will actually occupy, which needs the
+    // PLACEMENT -- `load_tensors` records it in `layer_on_device`/`output_on_device` before calling here.
+    void report_host_expert_placement();
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
@@ -95,6 +111,7 @@ struct llama_model_loader {
         // decide whether this tensor is read lazily
         // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
+        // set by the loader constructor; used by add()'s non-mmap fallback and manager transport choice
 
 
         bool any() const {
