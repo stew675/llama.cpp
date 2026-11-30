@@ -483,6 +483,9 @@ static __device__ __forceinline__ void dequantize_tq1_0(const void * vx, const i
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int e = tid + 64*k;
+        yy[e] = ggml_cuda_cast<dst_t>((float) (ggml_cuda_tq1_0_trit(x, e) - 1) * d);
+    }
+}
 
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_tq2_0(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
