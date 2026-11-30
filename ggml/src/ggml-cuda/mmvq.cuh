@@ -112,6 +112,9 @@ void ggml_cuda_mul_mat_id_weighted_rdna3_5(
 
 // scale_arm: the caller's only fusion is the weight-scale fold (fusion.x_scale), which the MMVQ epilogue applies itself
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band = false, const bool scale_arm = false);
+// The verify-width folds that stop at 4 tokens (Q8_0 row concat, NemoChonk GDN tail, router + top-k) at 5..8 tokens too: a pass
+// that verifies the drafts of two sequences.  RDNA4 only.  GGML_CUDA_VERIFY_FOLDS_WIDE=0: 4 tokens, as before.
+bool ggml_cuda_verify_folds_wide(int cc);
 // a MUL_MAT_ID whose src1 the MoE MMVQ path quantizes through the Q8_1 cache (src1->ne[1] = the expert count)
 bool ggml_cuda_glu_q8_1_mmid_ok(const ggml_tensor * mm);
 

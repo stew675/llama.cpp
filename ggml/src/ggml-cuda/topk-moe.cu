@@ -5,6 +5,7 @@
 #include "ggml.h"
 #include "topk-moe.cuh"
 #include "mmvf.cuh"
+#include "mmvq.cuh"
 #include "mmb.cuh"
 #include "common-rdna-host.cuh"
 
@@ -265,7 +266,7 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
     return true;
 }
 
-// Router MUL_MAT (1..4 token columns) + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused
+// Router MUL_MAT (1..4 token columns, RDNA4 1..8) + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused
 // router is mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed
 // softmax.  F32 weights with 64/128/256 experts and 1 token on every 32-wide arch, and 2..4 token columns on RDNA3 too;
 // BF16 weights, 512 experts and the 1..4-token verify columns (MTP) on RDNA4 and RDNA3 (RDNA3_5 + RDNA3_0).
@@ -290,7 +291,7 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
             (y->type != GGML_TYPE_F32 && !(y->type == GGML_TYPE_BF16 && (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16))) ||
             router->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[0] % 2 != 0 || !ggml_is_contiguous(y) ||
-            !ggml_is_contiguous(router) || y->ne[1] < 1 || y->ne[1] > 4 || y->ne[2] != 1 || y->ne[3] != 1 ||
+            !ggml_is_contiguous(router) || y->ne[1] < 1 || y->ne[1] > TOPK_MOE_ROWS_PER_BLOCK || y->ne[2] != 1 || y->ne[3] != 1 ||
             (x->ne[1] != 64 && x->ne[1] != 128 && x->ne[1] != 256 && x->ne[1] != 512)) {
         return false;
     }
@@ -299,6 +300,10 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
     // (the dispatcher asks ggml_cuda_should_use_mmvf with ne11 = 1 for every column count of the decode/verify band)
     if (dev.warp_size != 32 || ggml_cuda_mmb_supported_mm(x, y, router) ||
             !ggml_cuda_should_use_mmvf(x, y, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+        return false;
+    }
+    // 5..8 columns: two sequences' verify batches in one pass
+    if (y->ne[1] > 4 && !ggml_cuda_verify_folds_wide(dev.cc)) {
         return false;
     }
     // the BF16 router and 1..4 token columns: RDNA4 and RDNA3 (512 experts; the RDNA4-only BF16 cluster
@@ -350,7 +355,7 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
     const int n_experts = x->ne[1];
     const int n_tokens  = router->ne[1];   // token columns: logits [n_experts, n_tokens], one selection row each
     GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
-    GGML_ASSERT(n_tokens >= 1 && n_tokens <= 4 && ggml_nrows(router) == n_tokens);
+    GGML_ASSERT(n_tokens >= 1 && n_tokens <= TOPK_MOE_ROWS_PER_BLOCK && ggml_nrows(router) == n_tokens);
     L.n_expert_used = weights->ne[1];
     L.scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
     L.clamp_val = -INFINITY;
@@ -409,6 +414,10 @@ void ggml_cuda_router_topk_moe_launch(ggml_backend_cuda_context & ctx, const ggm
             case 2: launch_t(ne_c, x_c, std::integral_constant<int, 2>{}, y_c); break;
             case 3: launch_t(ne_c, x_c, std::integral_constant<int, 3>{}, y_c); break;
             case 4: launch_t(ne_c, x_c, std::integral_constant<int, 4>{}, y_c); break;
+            case 5: launch_t(ne_c, x_c, std::integral_constant<int, 5>{}, y_c); break;
+            case 6: launch_t(ne_c, x_c, std::integral_constant<int, 6>{}, y_c); break;
+            case 7: launch_t(ne_c, x_c, std::integral_constant<int, 7>{}, y_c); break;
+            case 8: launch_t(ne_c, x_c, std::integral_constant<int, 8>{}, y_c); break;
             default: GGML_ABORT("fatal error");
         }
     };
