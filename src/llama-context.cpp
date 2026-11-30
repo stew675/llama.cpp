@@ -376,6 +376,9 @@ static void llama_context_set_fa_tensor_parallel_hint(const llama_model & model)
         if (ggml_backend_dev_is_cuda(ggml_backend_dev_get(i))) {
             n_cuda_dev++;
         }
+    }
+    ggml_set_fa_tensor_parallel(llm_split_mode_is_tensor_like(model.split_mode()) && n_cuda_dev > 1);
+}
 
 // true when this build exposes the CUDA/HIP backend at all
 static bool ggml_backend_cuda_family_available() {
@@ -2603,6 +2606,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
+    if (sampler && llm_split_mode_is_tensor_like(model.split_mode())) {
         static bool warned = false;
         if (!warned) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
@@ -3031,9 +3035,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
         // that the previous compute is still reading.
+        // Kept against upstream 62d6c8cb3's removal (DECISIONS.md D103 sub-question 2): the delivery's CUDA
         // `set_tensor_async` is the async-input ring, which orders the upload against the NEXT graph, never
         // against the previous compute's reads of the destination -- so the destination side still needs this.
         if (cparams.pipeline_parallel) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
 
         n_reused++;
     } else {
@@ -6823,6 +6830,7 @@ llama_context * llama_init_from_model(
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }
 
+    if (llm_split_mode_is_tensor_like(model->split_mode())) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR\n", __func__);
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
