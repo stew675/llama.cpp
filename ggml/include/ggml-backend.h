@@ -604,6 +604,7 @@ extern "C" {
         GGML_BACKEND_SPLIT_AXIS_PARTIAL  = 11, // each backend has a partial sum
         GGML_BACKEND_SPLIT_AXIS_NONE     = 98, // the entire data is on a single device, effectively running without parallelization
 
+        // single-device (`GGML_BACKEND_SPLIT_AXIS_NONE`) tensor: the meta backend's single-device compatibility
         // check admits MIRRORED only, so a NONE + PER_DEVICE mix is a loud assert rather than a silent layout
         // for internal bookkeeping only:
         GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99,

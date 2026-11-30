@@ -40,6 +40,10 @@ struct llama_cparams {
     bool offload_kqv;
     bool flash_attn;
     bool auto_fa;
+    bool kq_mask_pos_2d;       // the caller can submit 2-D (M-RoPE) positions (a multimodal projector)
+    int  kq_mask_packed_reserve; // LLAMA_KQ_MASK_PACKED_RESERVE: -1 auto, 0 never, 1 always (issue #238)
+    bool fused_lid;          // use fused lightning indexer
+    bool auto_flid;
     bool fused_dsv4_hc_pre;
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;

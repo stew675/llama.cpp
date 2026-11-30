@@ -21,6 +21,7 @@ bool ggml_cuda_gdn_conv_gather_deferrable(const ggml_cgraph * cgraph, int node_i
             return true;
         }
 static int ggml_cuda_qk_pair_k_at(const ggml_cgraph * cgraph, const int i, const bool allow) {
+static int ggml_cuda_fa_had_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     const ggml_tensor *     denom;  // CLAMP, or SCALE(sum + bias) -- upstream 51ab45e3c
         const ggml_tensor * denom   = nullptr;
 static const ggml_tensor * ggml_cuda_get_mul_mat_scale(const ggml_tensor * scale_node, const ggml_tensor * mm_node) {
@@ -254,6 +255,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // behind the delivery's ordering-critical early-outs above, as upstream places it behind its own.
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
+            // a38695013 and these blocks do not thread it into fusion_data, so fusing would drop it.  The plain
             if (ggml_get_src_scale(gate, 0) || ggml_get_src_scale(up, 0)) {
                 continue;
             }

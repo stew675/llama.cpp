@@ -593,8 +593,10 @@ std::vector<int32_t> & llama_batch_allocr::get_out_ids() {
     return out_ids;
 }
 
+llama_pos llama_batch_allocr::seq_pos_min(llama_seq_id seq_id_l) const {
 }
 
+llama_pos llama_batch_allocr::seq_pos_max(llama_seq_id seq_id_l) const {
 }
 
 void llama_batch_allocr::split_reset() {

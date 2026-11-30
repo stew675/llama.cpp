@@ -210,6 +210,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
     }
 
+// policy holds the chosen entry out of the eviction its own save may cause (`server-context.cpp`).  Upstream's
         const std::vector<common_adapter_lora_info> & lora_new) {
     int lcp = 0;
 

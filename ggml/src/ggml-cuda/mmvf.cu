@@ -377,6 +377,12 @@ static __global__ void mul_mat_vec_f(
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
             // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
+            sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
+            if (tid % warp_size == 0) {
+                buf_cols[j][tid/warp_size] = sumf[j];
+            }
+        }
+        __syncthreads();
         if (tid < warp_size) {
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
@@ -602,6 +608,7 @@ static void mul_mat_vec_f_switch_fusion(
     const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, nbytes_shared, stream};
 
     if (fusion.sma_dst != nullptr) {
+        if constexpr (!is_multi_token_id && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
             return;
@@ -610,6 +617,7 @@ static void mul_mat_vec_f_switch_fusion(
     }
 
     if (fusion.gb_x2 != nullptr) {
+        if constexpr (!is_multi_token_id && (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, float>) && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
             return;
@@ -679,6 +687,7 @@ void launch_mul_mat_vec_f_cuda(
     // (block_size/warp_size) * ncols_dst <= 36, losing up to 17 % above that; fewer rows lose up to 37 %.
     // E.g. the 10240 x 320 BF16 hyper-connection up-projection of Flash-Next GSQ: 23.6 -> 14.1 us per token.
     // mul_mat_vec_f_vb reads src1 as a float pair (F32 src1 only, D105/T-33), so a BF16 src1 keeps the
+    if constexpr (!is_multi_token_id && std::is_same_v<T_y, float> &&
             (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>) && std::is_same_v<type_acc, float>) {
         constexpr int vb_rpb = 4;
         constexpr int vb_max_warps = 1792;
@@ -1473,6 +1482,8 @@ int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggm
             ggml_cuda_op_mul_mat_use_fwht(alpha_w) || ggml_cuda_op_mul_mat_use_fwht(beta_w) ||
             // D105/T-33: the beta arm reads src1 as scalar floats
             y->type != GGML_TYPE_F32 ||
+            !ggml_cuda_should_use_mmvf(wa, y->type, cc, warp_size, y->ne[1], /*mul_mat_id =*/ false) ||
+            !ggml_cuda_should_use_mmvf(wb, y->type, cc, warp_size, y->ne[1], /*mul_mat_id =*/ false)) {
         return 0;
     }
     ggml_cuda_mm_fusion_args_device gb{};
@@ -1535,6 +1546,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
             gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || gate->ne[0] != 1 || gate->ne[1] != nt ||
             mul->ne[1] != nt || add->ne[0] > INT_MAX ||
             ggml_cuda_op_mul_mat_use_fwht(gate) ||
+            !ggml_cuda_should_use_mmvf(w, y->type, cc, warp_size, nt, /*mul_mat_id =*/ false)) {
         return 0;
     }
     // the gate, the sigmoid and the product are not stored: nothing else may read them

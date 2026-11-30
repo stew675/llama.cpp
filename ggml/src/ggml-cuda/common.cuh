@@ -1920,6 +1920,7 @@ struct ggml_backend_cuda_context {
     int * moe_red_cnt = nullptr;
     // The packed FA KV-group bitmap (`flash_attn_mask_to_KV_blocks`) shared by the attention layers of ONE graph
     // evaluation (fattn.cu, GGML_CUDA_FA_KQ_BLOCKS_REUSE -- opt-in, off by default), owned by the context and freed
+    // with it (ggml_cuda_fattn_kq_blocks_free).  There is ONE buffer per context, so the guard is "the same
     // evaluation on the same stream": a second evaluation of this context, or another stream inside one
     // evaluation, declines and builds its own copy into the pool as before.  A captured graph bakes the pointer
     // in, so the buffer is never allocated inside a capture (a site that would need that declines instead).

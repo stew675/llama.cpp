@@ -284,6 +284,8 @@ public:
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
+    bool kq_mask_packed_reachable() const;
+
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -407,6 +409,11 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    bool kq_mask_pos_2d_seen = false;
+
+    const std::vector<llama_kv_cache *> & kq_mask_kvs() const;
+    mutable bool kq_mask_kvs_done = false;
+    mutable std::vector<llama_kv_cache *> kq_mask_kvs_store;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

@@ -190,6 +190,8 @@ public:
     // graph_build API
     //
 
+    uint32_t get_n_kv(const slot_info & sinfo, uint32_t n_tokens) const;
+
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -256,6 +258,10 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    bool kq_mask_derivable(const llama_ubatch & ubatch) const;
+
+    static bool kq_mask_derived_multiseq_enabled();
+    bool kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t n_seqs, llama_pos pos_max) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -425,6 +431,7 @@ public:
     // llama_kv_cache_context specific API
     //
 
+    uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
     ggml_type type_k() const;
@@ -464,6 +471,7 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    bool kq_mask_derivable(const llama_ubatch & ubatch) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
