@@ -119,6 +119,7 @@ static ggml_backend_buffer_i ggml_backend_amx_buffer_interface = {
     /* .set_tensor_n    = */ NULL,
     /* .get_tensor_n    = */ NULL,
     /* .cpy_tensor_n    = */ NULL,
+    /* .get_tensor_split_plan = */ NULL,
 };
 
 static const char * ggml_backend_amx_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
@@ -239,6 +240,9 @@ ggml_backend_buffer_type_t ggml_backend_amx_buffer_type() {
                         /* .get_alloc_size      = */ ggml_backend_amx_buffer_type_get_alloc_size,
                         /* .get_alloc_size_n    = */ NULL,
                         /* .is_host             = */ nullptr,
+                        /* .get_compute_margin_pct = */ nullptr,
+                        /* .alloc_buffer_usage   = */ nullptr,
+                        /* .get_compute_chunk_bytes = */ nullptr,
                         },
         /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
         /* .context = */ new ggml::cpu::amx::extra_buffer_type(),

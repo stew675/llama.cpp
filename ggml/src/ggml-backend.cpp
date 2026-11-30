@@ -37,9 +37,11 @@
     static const std::string v = []() { const char * e = getenv(name); return e != nullptr ? std::string(e) : std::string(); }(); \
     static const bool set = getenv(name) != nullptr; \
     return set ? v.c_str() : nullptr; \
+}())
 
 // Typed views over GGML_ENV_STR, same read-once convention: an integer is parsed in full, a flag is any
 // non-zero integer (presence with an empty value reads 0, as everywhere else in this file).
+#define GGML_ENV_INT(name, def) ([]() -> int { \
 }())
 
 #ifdef __APPLE__
@@ -215,13 +217,19 @@ size_t ggml_backend_buft_get_compute_margin_pct(ggml_backend_buffer_type_t buft)
     // optional, defaults to 0 (no slack: the buffer type is unaffected)
     if (buft->iface.get_compute_margin_pct) {
         return buft->iface.get_compute_margin_pct(buft);
+    }
     return 0;
 
+ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_usage(ggml_backend_buffer_type_t buft, size_t size, enum ggml_backend_buffer_usage usage) {
     GGML_ASSERT(buft);
+    if (size == 0) {
         // same dummy zero-sized buffer ggml_backend_buft_alloc_buffer returns
         return ggml_backend_buffer_init(buft, {}, NULL, 0);
     }
     // optional, defaults to the usage-agnostic allocation
+    if (buft->iface.alloc_buffer_usage) {
+    }
+}
 size_t ggml_backend_buft_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(buft);
     // optional, defaults to 0 (no chunk quantization: the buffer type is unaffected)
@@ -271,9 +279,11 @@ ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft)
     return buft->device;
 }
 
+bool ggml_backend_dev_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes) {
     if (dev == nullptr || dev->iface.moe_cache_preflight == nullptr) {
         return false;   // backend has no MoE expert cache
     }
+}
 void ggml_backend_dev_moe_cache_set_reserve(ggml_backend_dev_t dev, size_t bytes) {
     // WIP r42 (TODO #42): see ggml_backend_dev_moe_cache_preflight.
     if (dev == nullptr || dev->iface.moe_cache_set_reserve == nullptr) {
@@ -292,6 +302,10 @@ void ggml_backend_dev_moe_cache_forget(ggml_backend_dev_t dev) {
 
 // wip/host-expert-tier: the persisted per-expert heat prior, for the loader's pinned-master placement.
 // A backend that does not answer leaves `moe_heat_score` at -1, and the caller keeps its own tensor order.
+void ggml_backend_dev_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes, bool explicit_abs) {
+    if (dev == nullptr || dev->iface.moe_cache_set_host_pool_budget == nullptr) {
+    }
+}
 void ggml_backend_dev_moe_heat_open(ggml_backend_dev_t dev, const char * model_path) {
     if (dev == nullptr || dev->iface.moe_heat_open == nullptr) {
         return;
@@ -306,6 +320,7 @@ int64_t ggml_backend_dev_moe_heat_score(ggml_backend_dev_t dev, int layer, const
     return dev->iface.moe_heat_score(dev, layer, name, n_experts, host_bytes);
 }
 
+}
 ggml_backend_buffer_type_t ggml_backend_dev_gtt_store_open(ggml_backend_dev_t dev, size_t extent_bytes, const char * source) {
     if (dev == nullptr || dev->iface.gtt_store_open == nullptr) {
         return nullptr;
@@ -320,6 +335,8 @@ void ggml_backend_dev_gtt_store_report(ggml_backend_dev_t dev, size_t filled_byt
     dev->iface.gtt_store_report(dev, filled_bytes, n_tables, n_slots);
 }
 
+bool ggml_backend_dev_gtt_store_arena(ggml_backend_dev_t dev, size_t extent_bytes,
+                                      const int * pinned_layers, int n_pinned_layers) {
     if (dev == nullptr || dev->iface.gtt_store_arena == nullptr) {
         return false;
     }
@@ -372,9 +389,19 @@ int ggml_backend_dev_moe_cache_band(ggml_backend_dev_t dev) {
     return dev->iface.moe_cache_band(dev);
 }
 
+bool ggml_backend_dev_moe_cache_rearm(ggml_backend_dev_t dev) {
+    if (dev == nullptr || dev->iface.moe_cache_rearm == nullptr) {
+    }
+}
+void ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_t dev, bool on) {
+    if (dev == nullptr || dev->iface.moe_cache_set_host_pool == nullptr) {
+    }
+}
+void ggml_backend_dev_moe_cache_set_host_source(ggml_backend_dev_t dev, const void * tensor_data, const char * path, size_t offs, int n_experts, size_t host_bytes, size_t total_bytes) {
     if (dev == nullptr || dev->iface.moe_cache_set_host_source == nullptr) {
         return;
     }
+}
 ggml_backend_buffer_type_t ggml_backend_dev_moe_host_master_buft(ggml_backend_dev_t dev) {
     if (dev == nullptr || dev->iface.moe_host_master_buft == nullptr) {
         return nullptr;

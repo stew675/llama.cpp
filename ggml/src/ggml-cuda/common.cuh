@@ -94,6 +94,7 @@
 #define GGML_CUDA_CC_IS_RDNA3(cc)   (GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc))
 #define GGML_CUDA_CC_IS_RDNA4_M(cc) (cc >= GGML_CUDA_CC_RDNA4_M && cc < GGML_CUDA_CC_RDNA4)
 #define GGML_CUDA_CC_IS_RDNA4(cc)   (cc >= GGML_CUDA_CC_RDNA4)
+#define GGML_CUDA_CC_IS_GFX1151(cc)  (cc == (GGML_CUDA_CC_OFFSET_AMD + 0x1151))
 #define GGML_CUDA_CC_IS_GCN_APU(cc) ((cc) == GGML_CUDA_CC_GFX909 || (cc) == GGML_CUDA_CC_GFX90C)
 #define GGML_CUDA_CC_IS_GCN(cc)     ((cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_CDNA1) || GGML_CUDA_CC_IS_GCN_APU(cc))
 #define GGML_CUDA_CC_IS_CDNA(cc)    (!GGML_CUDA_CC_IS_GCN_APU(cc) && cc >= GGML_CUDA_CC_CDNA1 && cc < GGML_CUDA_CC_RDNA1)
@@ -144,6 +145,27 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 # else
 # define GGML_CUDA_RESTRICT __restrict__
 # endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+// Non-temporal (streaming) load/store for pure-streaming kernels: it keeps the access out of the
+// L2/MALL that the surrounding weight GEMMs need (see the WIP mmb-general notes).
+//
+// The builtins are CLANG's (HIP, MUSA and clang-CUDA).  nvcc has no equivalent, so a non-clang
+// compiler takes a plain access: the hint is a cache policy and never a value, so the staged bytes
+// are identical either way and no arithmetic moves -- a compiler without the builtin loses the hint,
+// never the result.  This matters because a hybrid HIP+CUDA tree compiles this same directory with
+// BOTH compilers (GGML_USE_HIP is set per backend target, so nvcc sees the macros' other branch);
+// GitHub issue #451 is the report that a bare builtin here made the delivery unbuildable by nvcc.
+#if defined(__clang__)
+#    define GGML_CUDA_NT_LOAD(p)     __builtin_nontemporal_load(p)
+#    define GGML_CUDA_NT_STORE(v, p) __builtin_nontemporal_store(v, p)
+#else
+#    define GGML_CUDA_NT_LOAD(p)     (*(p))
+#    define GGML_CUDA_NT_STORE(v, p) (*(p) = (v))
+#endif
+
+// The builtin only accepts pointers to builtin scalar/vector types, so wrapper types (__half,
+// bfloat16, float4, ...) fall back to a normal access -- a templated kernel therefore takes the hint
+// on its f32 path only, which is the path these activations use.
+
 
 // ---------------------------------------------------------------------------------------------------------
 
@@ -151,10 +173,41 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 
 #define GGML_CUDA_MAX_STREAMS 8
 
+// Stream-number layout (`TODO` #283).  Index 0 is the compute stream; the COPY streams are the next range,
+// and the concurrent-graph BRANCH streams come after them:
+//
+//   0                          the compute stream (`curr_stream_no` 0)
+//   1 .. 4                     copy streams: `copy_stream()` is index 1 -- load-bearing, every staging fill,
+//                              `stage_gather` and the pool fill use it, and a fill chain must stay on ONE
+//                              stream (INVARIANTS) -- and 2 .. 4 are reserved for a multi-copy-stream fill
+//                              (`wip/expert-transfer-engine/0002`, `MOE_STAGE_COPY_STREAMS` clamps to 4)
+//   5 .. 7                     `GGML_CUDA_GRAPH_OPT`'s concurrent fork/join branch streams
+//
+// The two ranges are disjoint BY CONSTRUCTION, which is the point: the fork/join scheduler used to map a
+// branch to `stream(device, branch_idx + 1)`, so branch 0 landed on `copy_stream()` and a split's whole-table
+// upload queued behind branch compute -- and the join event was recorded on that same stream, so the step
+// waited for the fill chain.  Never map a branch onto a copy index; `ggml_cuda_is_copy_stream_index()` is
+// asserted at both the mapping and the selection site.
+#define GGML_CUDA_STREAM_COPY_BASE    1
+#define GGML_CUDA_STREAM_COPY_COUNT   4
+#define GGML_CUDA_STREAM_BRANCH_BASE  (GGML_CUDA_STREAM_COPY_BASE + GGML_CUDA_STREAM_COPY_COUNT)
+#define GGML_CUDA_STREAM_BRANCH_COUNT 3
+
+static_assert(GGML_CUDA_STREAM_BRANCH_BASE + GGML_CUDA_STREAM_BRANCH_COUNT <= GGML_CUDA_MAX_STREAMS,
+              "the copy-stream and branch-stream ranges must fit GGML_CUDA_MAX_STREAMS");
+
+static inline bool ggml_cuda_is_copy_stream_index(int stream_no) {
+    return stream_no >= GGML_CUDA_STREAM_COPY_BASE &&
+           stream_no <  GGML_CUDA_STREAM_BRANCH_BASE;
+}
+
 [[noreturn]]
 void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
 
+// `device` is always a TABLE POSITION (an index into `ggml_cuda_info().devices[]`), never a runtime ordinal;
+// the HIP/CUDA runtime is addressed by `ggml_cuda_get_physical_device()`.
 void ggml_cuda_set_device(int device);
+// the CURRENT device as a table position (the runtime reports an ordinal, translated here)
 int ggml_cuda_get_device();
 
 #define CUDA_CHECK_GEN(err, success, error_fn)                                      \

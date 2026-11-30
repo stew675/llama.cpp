@@ -30,6 +30,7 @@
 //
 // Cache the *value*, not the getenv() pointer: the MSVC CRT returns a buffer that the next getenv()
 // call overwrites, so a cached `const char *` can end up pointing at a different variable's value.
+#define GGML_ENV_STR(name) ([]() -> const char * { \
 
 struct ggml_backend_meta_device;
 struct ggml_backend_meta_buffer_type;
@@ -165,6 +166,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
 // engine can read directly and fault on (ROCm 7.14, gfx1201) -- the `--load-mode none` startup fault.
 struct ggml_backend_meta_event_context {
     std::vector<ggml_backend_event_t> simple_events;
+};
 
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
@@ -176,13 +178,16 @@ struct ggml_backend_meta_event_context {
                 ggml_backend_event_free(e);
             delete ev_ctx;
             return nullptr;
+        }
         ev_ctx->simple_events.push_back(simple_ev);
     }
     return new ggml_backend_event{dev, ev_ctx};
 }
 
+static void ggml_backend_meta_device_event_free(ggml_backend_dev_t /*dev*/, ggml_backend_event_t event) {
     auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
         ggml_backend_event_free(e);
+    }
     delete ev_ctx;
     delete event;
 
@@ -208,6 +213,7 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     // ALL_GATHER is the meta backend's own collective (cross-device copies between the simple backends);
     // no simple backend has to implement it for the meta device to run it.
         return true;
+    }
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
     return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
         [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_supports_op(simple_dev, op); });
@@ -385,7 +391,9 @@ ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev,
 // `ggml_backend_meta_buffer_init_tensor_impl` uses to build each device's tensor (the split is
 // granularity-rounded, so it need not be even), and the byte size scales linearly with it because the
 // tensor is contiguous.
+    if (tensor == nullptr || split_state == nullptr || dev >= n_devs) {
         return 0;
+    }
     if (split_state->axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
         return ggml_nbytes(tensor);
     }
@@ -403,7 +411,9 @@ ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev,
     if (extent <= 0) {
         return 0;
     }
+    if (nbytes % (size_t) ne_axis != 0) {
         return nbytes;   // non-contiguous tensor: the whole tensor is the safe bound
+    }
 }
 
 ggml_backend_dev_t ggml_backend_meta_device(
@@ -507,10 +517,16 @@ static size_t ggml_backend_meta_buffer_type_get_max_size(ggml_backend_buffer_typ
     return max_size;
 }
 
+static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_buffer_type_t buft) {
+    // Conservative aggregation, matching get_max_size: the single meta allocation is split across the
+    // constituents, so only ask for slack when every one of them does.  A constituent that does not opt
+    // in (every non-AMD backend, and AMD builds without the opt-in) makes this 0 -- i.e. exactly the
+    // allocation size this build produced before the feature existed.
     for (size_t i = 0; i < n_simple_bufts; i++) {
         margin_pct = std::min(margin_pct, ggml_backend_buft_get_compute_margin_pct(ggml_backend_meta_buft_simple_buft(buft, i)));
     }
     return margin_pct == SIZE_MAX ? 0 : margin_pct;
+}
 
     for (size_t i = 0; i < n_simple_bufts; i++) {
         if (c == 0) {
@@ -664,6 +680,8 @@ ggml_backend_buffer_type_t ggml_backend_meta_kv_region_buft(ggml_backend_dev_t m
         ggml_backend_dev_t simple_dev = ggml_backend_meta_dev_simple_dev(meta_dev, i);
         ggml_backend_buffer_type_t simple_buft = nullptr;
         if (cells == 0) {
+            auto fn = (ggml_backend_meta_kv_region_buft_fn) ggml_backend_meta_simple_dev_proc(
+                    simple_dev, "ggml_backend_cuda_kv_region_buft");
             simple_buft = fn != nullptr ? fn(simple_dev) : nullptr;
         } else {
             auto fn = (ggml_backend_meta_kv_region_buft_split_fn) ggml_backend_meta_simple_dev_proc(

@@ -47,6 +47,7 @@
 // a batch of several sequences the derived kq mask cannot serve (see llama_kv_cache::kq_mask_derivable_seqs); a batch of
 // at most KQ_DERIVED_MULTISEQ_MIN_TOKENS tokens has only ubatches that keep the packed mask, which the reserve covers
         return false;
+    }
 
     // fixed-size, no allocation: this runs on every decode() batch until a latch fires
     llama_seq_id seqs[LLAMA_MAX_SEQ];
@@ -54,8 +55,11 @@
     uint32_t n_seqs = 0;
     llama_pos pos_max = 0;
 
+    for (const auto & tok : batch.tokens) {
         if (tok.seq_ids.size() > 1) {
             return true;
+        }
+        for (const llama_seq_id s : tok.seq_ids) {
                 return true;
             if (!seen[s]) {
                 seen[s] = true;
@@ -435,6 +439,9 @@ static ggml_tensor * llm_fused_op_query_tensor(ggml_context * ctx, llm_fused_op 
 // the op, so this query is also the split-safety condition (the same reason qsa_op_supported() asks it).
 // Returns true when all of them accept it; on a refusal `*refused_dev`/`*refused_il` name the culprit.
 // Returns false with `*refused_dev == nullptr` when the op could not even be constructed (nothing verified).
+static bool llm_fused_op_query_devices(
+        const llama_model & model, llm_fused_op op,
+        ggml_backend_dev_t * refused_dev, uint32_t * refused_il) {
     *refused_dev = nullptr;
     *refused_il  = 0;
 
@@ -563,6 +570,8 @@ llama_context::llama_context(
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
+        LLAMA_LOG_WARN("%s: %d contexts are already alive and the Meta backend has only %d view-slot pairs: "
+                __func__, llama_meta_slot_pairs::n_pairs, llama_meta_slot_pairs::n_pairs);
     }
 
 llama_context::~llama_context() {

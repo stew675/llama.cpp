@@ -427,7 +427,30 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
 
 }
 
+    llama_model * model = llama_model_mapping(arch, params);
+
+    if (model != nullptr) {
+        model->arch = arch;
+        if (llm_split_mode_is_tensor_like(params.split_mode) && !llm_arch_supports_sm_tensor(arch)) {
+            // [TAG_MOE_AMAX_SCALE] the ONLY refusal -sm relaxed-tensor relaxes is the MoE amax rescale's: no
+            // device holds a complete row, so each one pools its own slice and the factor differs per device
+            // -- which is exactly the per-device scalar the relaxed mode admits.  Every OTHER row of
+            // llm_arch_supports_sm_tensor() is refused for a reason the relaxed mode does not touch (ALiBi, a
+            // state tensor with no split state, an unsupported fused op), so it is refused there too: without
+            // that, the mode would be a blanket bypass of upstream's arch gate rather than a relaxation of
+            // the one rule it was added for.  `llm_arch_mmid_down_bf16()` is the amax set.
+            const bool amax_only = llm_arch_mmid_down_bf16(arch);
+            const bool relaxed   = params.split_mode == LLAMA_SPLIT_MODE_RELAXED_TENSOR;
+            if (!(relaxed && amax_only)) {
                                                                "LLAMA_SPLIT_MODE_TENSOR") +
+                        " not implemented for architecture '" + llm_arch_name(arch) + "'" +
+                        (!relaxed && amax_only ? "; this arch's MoE amax rescale needs '-sm relaxed-tensor'" : ""));
+            }
+        }
+    }
+
+    return model;
+}
 
 llama_model * llama_model_create(llama_model_loader & ml, const llama_model_params & params) {
     llm_arch arch = ml.get_arch();

@@ -974,8 +974,10 @@ void common_set_env(const std::string & name, const std::string & value) {
 #endif
 }
 
+    };
             if (line.size() > indent.size()) {
         }
+bool common_apply_optional_features(const std::string & tags_csv, std::string & err) {
     while (pos <= tags_csv.size()) {
         if (!tag.empty()) {
             for (const auto & f : common_optional_features()) {
@@ -984,6 +986,7 @@ void common_set_env(const std::string & name, const std::string & value) {
             }
             if (hit == nullptr) {
         if (comma == std::string::npos) {
+}
 #if !defined(_WIN32)
 static std::filesystem::path get_home_directory() {
     std::filesystem::path home = common_get_env("HOME");
@@ -1284,6 +1287,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 static common_draft_reserve common_draft_reserve_derive(const common_params & params) {
+    common_draft_reserve r = common_draft_reserve_estimate(
             params.speculative.draft.kv_window);
     if (r.ok) {
 
@@ -1769,10 +1773,13 @@ void common_moe_cache_fit(common_params & params) {
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
+        if (params.speculative.has_aux() && params.speculative.draft.n_max > moe_band - 1) {
+            LOG_WRN("--spec-draft-n-max %d is wider than this device's MoE expert-cache verify band "
 
 llama_model * common_init_result::model() {
     return pimpl->model.get();
 }
+llama_model * common_init_result::draft_model() {
 llama_model * common_init_result::take_draft_model() {
 }
 
@@ -1807,6 +1814,23 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
     common_init_result_ptr res(new common_init_result(params, model_only));
+common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool preload_draft) {
+    if ((params.kv_resident_cells != 0 || !common_get_env("LLAMA_KV_RESIDENT_CELLS").empty()) &&
+    if (params.speculative.draft.n_max > 7) {
+        static const bool clamp_enabled = []() {
+        if (params.speculative.draft.n_max > 15) {
+            if (clamp_enabled) {
+                LOG_WRN("--spec-draft-n-max %d exceeds the maximum of 15; clamping to 15 (a deeper "
+                LOG_ERR("--spec-draft-n-max %d is above the supported maximum of 15 and "
+        if (params.speculative.draft.n_max > 7) {
+            LOG_WRN("--spec-draft-n-max %d is above 7. While drafts this deep are supported, a verify batch of\n",
+    {
+        if (ngram_n_max > 7) {
+            LOG_WRN("the n-gram speculator drafts up to %d tokens, so a verify batch is up to %d rows.  Above\n",
+    {
+        if (n_verify > 1 && params.n_batch > 0 && params.n_batch < n_verify) {
+            LOG_WRN("speculative decoding with --spec-draft-n-max %d needs a verify batch of %d tokens, "
+    if (params.speculative.has_dft() && !params.speculative.uses_dft()) {
 
     llama_model * model = res->model();
     if (model == NULL) {
@@ -1924,6 +1948,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     }
 
     return res;
+}
 
 common_init_result::~common_init_result() = default;
 
@@ -2039,6 +2064,8 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
     }
 }
 
+bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
+bool common_memory::can_park() const {
 void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
     if (ctx_dft) {
@@ -2058,6 +2085,11 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+static void common_apply_backend_options(const common_params & params) {
+    if (params.wmma_verify == 0) {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * set_floor = (void (*)(int)) ggml_backend_reg_get_proc_address(
+        if (set_floor != nullptr) {
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -2071,6 +2103,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode = params.lazy_mode;
+    {
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
@@ -2111,6 +2144,15 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
     return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
 }
 
+static uint32_t common_ngram_replay_depth(const common_params & params) {
+    static const bool on = [] {
+    if (!on) {
+    if (n_max <= 0) {
+    if (params.n_parallel != 1) {
+        if (!logged) {
+            LOG_WRN("LLAMA_NGRAM_V2_REPLAY=1 ignored: the replay rollback of long n-gram drafts needs a single slot "
+    if (!logged) {
+        LOG_INF("LLAMA_NGRAM_V2_REPLAY=1: asking for a replay rollback of %d tokens for the n-gram drafts "
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
     auto cparams = llama_context_default_params();
 

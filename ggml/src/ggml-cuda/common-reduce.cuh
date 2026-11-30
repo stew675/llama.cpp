@@ -41,10 +41,55 @@ static __device__ __forceinline__ int ggml_cuda_any(int predicate, ggml_cuda_thr
     return __any_sync(mask, predicate);
 }
 
+// ---- the warp SUM-reduction implementation selector: ONE choice for EVERY call site ---------------
+// Three implementations of the warp sum reduction live here and exactly one is compiled per build, so
+// no kernel can mix two reduction orders -- two arms are two different fp32 associations, not a style:
+//
+//   * the delivery's DPP XOR butterfly (the DEFAULT on RDNA3/RDNA4, `GGML_CUDA_DPP_XOR` below): the XOR
+//     butterfly with DPP `row_xmask` for offsets 1-8 and `permlanex16` for 16, i.e. the same partner,
+//     the same offset and the same ORDER as `__shfl_xor` (16,8,4,2,1), so it is bit-identical to it;
+//   * upstream's `ec3dac264` ddp/ds_swizzle arm (`-DGGML_HIP_WARP_REDUCE_UPSTREAM`): quad_perm for the
+//     offsets 1-2, `row_half_mirror` for 4, `row_ror:8` for 8, `ds_swizzle` swap16 for 16 on wave32 and
+//     `row_bcast`+`wave_ror:1` on wave64.  The same butterfly with the offsets applied in the OPPOSITE
+//     order (1,2,4,8,16), so its result differs from the delivery's in the last bits.  OFF by default
+//     (`DECISIONS.md` D107): promoted only on a measured win, measured per device count;
+//   * the plain `__shfl_xor` loop: every non-HIP backend, and what `-DGGML_HIP_NO_DPP_XOR` selects.  That
+//     macro means "restore __shfl_xor" and therefore wins over the arm above.
+//
+// `only_lane0_is_used` is upstream's `ec3dac264` capability.  It is honoured by upstream's arm (the wave64
+// lane-0 shortcut) and accepted as a NO-OP by the other two, which already leave every lane with the correct
+// result -- a superset of "lane 0 only".  The choice is build-time on purpose: a device-side RUNTIME gate for
+// these reductions was implemented once and reproducibly wedged the FA prefill at ~4096 tokens with MTP
+// (`ENVIRONMENT.md` §14), so this is a compile-time gate and nothing here reads the environment.
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_WARP_REDUCE_UPSTREAM) && !defined(GGML_HIP_NO_DPP_XOR)
+#define GGML_CUDA_WARP_REDUCE_UPSTREAM 1
+#endif
+
+// RDNA3/RDNA4 (wave32): the XOR lane exchange of the warp butterflies via DPP (row_xmask for offsets 1-8,
+// permlanex16 for 16) instead of __shfl_xor (an LDS ds_bpermute each).  It moves the same value from the same lane,
+// so every reduction keeps its exact order and result.  GGML_HIP_NO_DPP_XOR at build time restores __shfl_xor.
+#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA4)) && !defined(GGML_HIP_NO_DPP_XOR)
+#define GGML_CUDA_DPP_XOR 1
+template <int offset>
+static __device__ __forceinline__ int ggml_cuda_xor_lane(int x) {
+    static_assert(offset == 16 || (offset >= 1 && offset <= 8), "wave32 xor offset");
+    if constexpr (offset == 16) {
+        return __builtin_amdgcn_permlanex16(0, x, 0x76543210, 0xfedcba98, false, false);
+    } else {
+        return __builtin_amdgcn_update_dpp(0, x, 0x160 | offset, 0xF, 0xF, false);
+    }
+}
+template <int offset>
+static __device__ __forceinline__ float ggml_cuda_xor_lane(float x) {
+    return __int_as_float(ggml_cuda_xor_lane<offset>(__float_as_int(x)));
+}
+#endif // GGML_CUDA_DPP_XOR
+
 // If only_lane0_is_used is set to true, then the performance can be better but only lane 0 is guaranteed to have the correct result.
 template<typename T, int width, bool only_lane0_is_used = false>
 static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
-#if defined(GGML_USE_HIP)
+#if defined(GGML_CUDA_WARP_REDUCE_UPSTREAM)
+    // upstream's arm (ec3dac264) -- offsets applied 1,2,4,8,16
     if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
         static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
         x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
@@ -70,18 +115,32 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
             return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
         }
         return x;
-    } else
-#endif // defined(GGML_USE_HIP)
-    {
+    } else {
 #pragma unroll
         for (int offset = width/2; offset > 0; offset >>= 1) {
             x += ggml_cuda_shfl_xor(x, offset, width);
         }
         return x;
     }
+#elif defined(GGML_CUDA_DPP_XOR)
+    // the delivery's arm (default) -- offsets applied 16,8,4,2,1, i.e. __shfl_xor's own order
+    static_assert(width <= 32, "wave32 DPP butterfly");
     GGML_UNUSED(only_lane0_is_used); // this arm already leaves every lane with the correct result
+    if constexpr (width >= 32) { x += ggml_cuda_xor_lane<16>(x); }
+    if constexpr (width >= 16) { x += ggml_cuda_xor_lane<8>(x); }
+    if constexpr (width >= 8)  { x += ggml_cuda_xor_lane<4>(x); }
+    if constexpr (width >= 4)  { x += ggml_cuda_xor_lane<2>(x); }
+    if constexpr (width >= 2)  { x += ggml_cuda_xor_lane<1>(x); }
+    return x;
+#else
+    // __shfl_xor -- every non-HIP backend, and -DGGML_HIP_NO_DPP_XOR
     GGML_UNUSED(only_lane0_is_used); // every lane receives the correct result
 #pragma unroll
+    for (int offset = width/2; offset > 0; offset >>= 1) {
+        x += ggml_cuda_shfl_xor(x, offset, width);
+    }
+    return x;
+#endif
 }
 
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
@@ -149,11 +208,21 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
+#if defined(GGML_CUDA_DPP_XOR)
+    static_assert(width <= 32, "wave32 DPP butterfly");
+    if constexpr (width >= 32) { x = fmaxf(x, ggml_cuda_xor_lane<16>(x)); }
+    if constexpr (width >= 16) { x = fmaxf(x, ggml_cuda_xor_lane<8>(x)); }
+    if constexpr (width >= 8)  { x = fmaxf(x, ggml_cuda_xor_lane<4>(x)); }
+    if constexpr (width >= 4)  { x = fmaxf(x, ggml_cuda_xor_lane<2>(x)); }
+    if constexpr (width >= 2)  { x = fmaxf(x, ggml_cuda_xor_lane<1>(x)); }
+    return x;
+#else
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
         x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width));
     }
     return x;
+#endif // GGML_CUDA_DPP_XOR
 }
 
 template<typename T, int width = WARP_SIZE>
