@@ -11,7 +11,26 @@
 static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk of out-of-bounds access.");
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
 
-// x holds the src1 values, type_src1 is GGML_TYPE_F32 or GGML_TYPE_BF16
+// halo-box merge (gated to gfx1151 / Strix Halo, validated): quantize_mmq_q8_1 splits its
+// gridDim.y work across ggml_cuda_quantize_mmq_q8_1_n_chunks(cc) consecutive 512-float slices
+// per block. The mmq q8_1 feed tensors have up to 262144 rows, so the unchunked form launches
+// tens of millions of tiny 128-thread blocks and is block-dispatch-bound on RDNA3.5; the 2x
+// block-count reduction measured ~1.5x faster per call with byte-identical output (each slice
+// is exactly the work one unchunked block did - per-slice element math is unchanged). GATED:
+// only the exact validated SKU gfx1151 (Strix Halo) enables it. gfx1150 (Strix Point) shares the
+// RDNA3.5 block dispatcher and likely benefits but is NOT validated; gfx120x/RDNA4 and all
+// non-AMD targets keep n_chunks = 1 = the upstream unchunked launch — RDNA4 A/B measured flat
+// on gfx1201 (2026-09-06, wip 1.2: pp8192/pp16384 r3 ON-vs-OFF within ±1% drift; gfx1201's
+// dispatcher does not share gfx1151's small-block dispatch bottleneck). The chunk count is a
+// runtime kernel argument (not a compile-time define): the HIP host pass does not see __gfx*__
+// macros, so a define would disagree between the host (gridDim.y) and device (loop) passes.
+static inline int ggml_cuda_quantize_mmq_q8_1_n_chunks(const int cc) {
+    return GGML_CUDA_CC_IS_GFX1151(cc) ? 2 : 1;
+}
+
+static_assert((4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) % QK8_1_MMQ == 0, "Quantization chunks must contain complete Q8_1 MMQ blocks.");
+
+// x holds the src1 values, type_src1 is GGML_TYPE_F32 or GGML_TYPE_BF16 (upstream 09c141064)
 typedef void (*quantize_cuda_t)(
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, const int n_chunks, cudaStream_t stream);
 
@@ -23,7 +42,15 @@ void quantize_row_q8_1_cuda(
 void quantize_mmq_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy,
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
-        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, const int n_chunks, cudaStream_t stream);
+
+void quantize_mmq_q8_1_glu_cuda(
+        const int64_t ne00, const int64_t gate_s01, const int64_t up_s01,
+        const int64_t ne0, const int64_t ne1, const int n_chunks, cudaStream_t stream);
+
+void quantize_mmq_q8_1_swiglu_cuda(
+        int64_t ne00, int64_t ne0, int64_t ne1, int logical_n1,
+        int64_t gate_s1, int64_t gate_st, int64_t up_s1, int64_t up_st, cudaStream_t stream);
 
 // src1 of the few-row MMQ in the layout of the MMA fragments. Per channel, 256 values and group of MMQ_FEW_NCOLS columns:
 //   qs: int4[4][32], [j][lane] holds the B fragments of sub-blocks 2j and 2j+1 of lane (g, t): the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of column g.
@@ -36,6 +63,12 @@ static constexpr int MMQ_FEW_Q8_1_INT4 = 4*WARP_SIZE + 4*4; // int4 per 256 valu
 void quantize_mmq_few_q8_1_cuda(
         const void * x, ggml_type type_src1, void * vy, mmq_q8_1_ds_layout ds_layout, bool nvfp4_order, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+
+// src1 of the few-row MMQ for RDNA3/RDNA4 WMMA, which multiplies 16 src1 columns and needs the same A and B data in both half-warps.
+// Used only for the 9..16-column band (the delivery's decode/verify band is 1..8 columns and stays on MMVQ).
+// Per channel, 256 values and group of MMQ_FEW_WMMA_NCOLS columns:
+//   qs: int4[8][16][2], [s][m][k] holds the values [16k, 16k + 16) of sub-block s of column m, the A fragments of lanes m and m + 16.
+//   ds: int4[8][2][2], [s][h][k] holds d (D4, float) or (d, sum) (DS4, half2) of sub-block s of the columns 2v + h, v = 4k .. 4k + 3.
 void quantize_mmq_few_wmma_q8_1_cuda(
         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
@@ -139,4 +172,5 @@ void quantize_scatter_mmq_q8_1_cuda(const void *    x,
                                     int64_t         n_tokens,
                                     int64_t         nrows_dst,
                                     int             n_expert_used,
+                                    const int       n_chunks,
                                     cudaStream_t    stream);
