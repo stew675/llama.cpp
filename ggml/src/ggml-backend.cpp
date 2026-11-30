@@ -231,6 +231,7 @@ ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_usage(ggml_backend_buffer_t
     // optional, defaults to the usage-agnostic allocation
     if (buft->iface.alloc_buffer_usage) {
         return buft->iface.alloc_buffer_usage(buft, size, usage);
+    }
     return buft->iface.alloc_buffer(buft, size);
 
 size_t ggml_backend_buft_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
@@ -282,6 +283,7 @@ ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft)
     return buft->device;
 }
 
+bool ggml_backend_dev_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes) {
     if (dev == nullptr || dev->iface.moe_cache_preflight == nullptr) {
         return false;   // backend has no MoE expert cache
     }

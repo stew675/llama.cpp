@@ -28,7 +28,9 @@
 #if !defined(GGML_CUDA_NO_FA)
 namespace {
 struct ggml_cuda_fattn_kv_pair_native_host_install {
+    ggml_cuda_fattn_kv_pair_native_host_install() {
         ggml_cuda_moe_cache_ops_set_fattn_kv_pair_native_host(ggml_cuda_fattn_kv_pair_native_host);
+    }
 };
 const ggml_cuda_fattn_kv_pair_native_host_install g_ggml_cuda_fattn_kv_pair_native_host_install;
 } // namespace

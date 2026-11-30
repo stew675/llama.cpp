@@ -197,6 +197,14 @@ llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
 # scheduler prefill MoE up+gate split-merge decision table (PR #622, default ON with
 # GGML_SCHED_PREFILL_MOE_MERGE=0 kill switch): CPU-only, no model/GPU needed.
 llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
+# MTP draft device h ping-pong / exact greedy argmax helpers + graph-cache LRU policy
+# (PR #623): CPU-only, no model/GPU needed.
+llama_build_and_test(test-mtp-helpers.cpp LABEL "main behavior")
+# RDNA4 exact INT8-WMMA Q5_0 / Q8_0 routed-expert unpacking and dot/SwiGLU oracle: CPU-only, no model/GPU needed.
+llama_build_and_test(test-moe-kq-i8-q50-q80.cpp LABEL "main behavior")
+# RDNA4 GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN admission & block partitioning plan:
+# CPU-only, no model/GPU needed (keeps 256-expert models inert per gate-router-topk.sh).
+llama_build_and_test(test-router-shexp-plan.cpp LABEL "main behavior")
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
@@ -209,6 +217,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # `--spec-draft-mtp-vocab`: the MTP draft vocabulary subset is PER CONTEXT.  BUILD only, like the other
+    # model-needing tests above: it wants `-m <a qwen35/qwen35moe file with an MTP head>`, so registering it in
+    # ctest would just add a red arm with no model to run on.
+    llama_build(test-mtp-draft-vocab.cpp)
+    target_include_directories(test-mtp-draft-vocab PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # the planner itself is pure and model-free: registered in ctest so the offline sweep grades it
+    llama_build_and_test(test-mtp-vocab-plan.cpp LABEL "main behavior")
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
