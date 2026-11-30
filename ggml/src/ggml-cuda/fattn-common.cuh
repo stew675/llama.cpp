@@ -2136,6 +2136,9 @@ void launch_fattn(
     const ggml_tensor * sinks   = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
 
+    const bool has_bias = ggml_flash_attn_ext_bias_is_indexed(dst);
+    const ggml_tensor * bias_table   = has_bias ? dst->src[6] : nullptr;
+    const ggml_tensor * bias_indices = has_bias ? dst->src[7] : nullptr;
 
     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
@@ -2489,6 +2492,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
+    const bool scan_mask = !has_bias && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -3058,6 +3062,11 @@ void launch_fattn(
         // wip/fa-stage-chunking: the whole-prefix launch keeps the shipping (final, normalized)
         // contract; only the chunk loop above uses the partial one.
         nullptr, 0,
+        fattn_bias_indexed{has_bias ? (const float   *) bias_table->data : nullptr,
+                           has_bias ? (const int32_t *) bias_indices->data : nullptr,
+                           has_bias ? bias_table->ne[0] : 0,
+                           has_bias ? bias_indices->ne[0] : 0,
+                           has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0}
     );
     CUDA_CHECK(cudaGetLastError());
 

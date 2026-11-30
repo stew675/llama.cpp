@@ -192,6 +192,7 @@ static std::pair<uint32_t, uint32_t> llama_kv_cache_seq_run(const llama_kv_cells
 }
 
 bool llama_kv_cache::seq_park(llama_seq_id seq_id) {
+    if (!can_park()) {
         return false;
     }
 
@@ -342,6 +343,7 @@ uint32_t llama_kv_cache::seq_rm_scan(llama_kv_cells & cells, llama_seq_id seq_id
     uint32_t new_head = cells.size();
 
     // only the used range can match: an empty cell's pos is -1 (bounds taken before the loop changes them).
+    // Parked sequences (seq_park) hold the cells from park_bound() up and no other sequence has a cell there, so a
     // sequence that is not parked stops below the bound -- the range get_n_kv() decodes over.  Without that a parked
     // idle slot at the top of the cache made every removal scan the whole cache (issue #273: 245760 cells scanned
     // per speculative step while the live sequence held 10.5K).

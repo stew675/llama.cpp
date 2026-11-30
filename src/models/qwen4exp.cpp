@@ -113,10 +113,15 @@ static int qsa_arch_gfx() {
 // cache + dense draft attention); the decode/verify arm stays opt-in (LLAMA_MTP_SPARSE_DECODE=1).
 static bool qwen4exp_mtp_sparse_enabled() {
     static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MTP_SPARSE");
         return env == nullptr || std::atoi(env) != 0;
     }();
     return enabled;
 }
+
+// LLAMA_QSA_OFF=1 forces the dense no-indexer regime everywhere (a plain-dense reference: no
+// indexer store, scoring or sparse selection at any layer).  graph_mtp consults it so the draft
+// matches the trunk's arm.
 static bool qwen4exp_qsa_off() {
     static const bool off = [] {
         const char * env = getenv("LLAMA_QSA_OFF");
@@ -533,6 +538,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         // ships blk.N.indexer.* and runs that layer with the same sparse attention as the trunk, so
         // inherit the trunk's ratio.  With the sparse draft off (the default) the layer stays dense
         // (no ratio), matching the pre-change behaviour.
+        if (qwen4exp_mtp_sparse_enabled() && hparams.n_layer_nextn > 0 && hparams.indexer_head_size > 0) {
             int32_t trunk_r = 0;
             for (uint32_t j = 0; j < hparams.n_layer(); ++j) {
                 if (hparams.dsv4_compress_ratios[j] > 0) { trunk_r = hparams.dsv4_compress_ratios[j]; }
@@ -1417,6 +1423,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // call per target chunk, as the reference does.  Otherwise it stays a plain KV cache.
     llm_graph_input_attn_kv * inp_attn = nullptr;
     const llama_memory_hybrid_idx_context * mctx_hyb = nullptr;
+    if (qwen4exp_mtp_sparse_enabled() && hparams.indexer_head_size > 0) {
         auto * inp_hyb = build_inp_mem_hybrid();
         const auto * m = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
         if (m->get_idx() != nullptr) {

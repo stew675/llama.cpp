@@ -84,6 +84,7 @@ public:
 
     // Parking (llama_memory_seq_park).  The indexer cache is a cell-for-cell mirror of the attention cache - cell j
     // is the same token in both, and the model asserts that the two ranges agree - so a park has to move both or
+    // neither.  can_park() asks both caches; seq_park() moves both and refuses (leaving everything where it is) when
     // they no longer mirror each other, which sends the caller to its save-and-clear fallback.
     bool can_park() const;
     bool seq_park(llama_seq_id seq_id, bool park);

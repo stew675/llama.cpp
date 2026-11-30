@@ -161,6 +161,7 @@ static bool gdn_conv_noop(const ggml_tensor * t) {
 }
 
 // A destination that IS the state row is the ONE overlap the fold must take, not refuse: that is the in-place
+// recurrent-state read (upstream #28841, llama_memory_recurrent_context::get_rs_in_place), where the conv state is a view
 // of the cache row the store writes back.  The kernel reads this channel's three taps into registers BEFORE it writes
 // the read is ordered ahead of the write inside one thread -- the same order the CPY it replaces would give.  Refusing
 // here is what does NOT work: it leaves the CONCAT fold in place with the snapshot CPY still in the graph, so the store

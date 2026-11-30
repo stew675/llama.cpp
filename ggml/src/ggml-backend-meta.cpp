@@ -4556,6 +4556,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             struct ggml_backend_graph_optimize_params mark_params = {
                 /* .add_alloc_dep     = */ [](void *, ggml_tensor *, ggml_tensor *) {},
                 // No scratch reservation in the MARKING pass: allocation has already happened, so a marks-only
+                // child must not add deps (see ggml-backend-impl.h).  NULL rather than a stub, so a child that
                 // asks anyway fails its own NULL check instead of silently reserving memory.  (The
                 // alloc-deps pass forwards the scheduler's real params, `add_scratch` included.)
                 /* .add_scratch       = */ nullptr,

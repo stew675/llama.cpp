@@ -610,6 +610,7 @@ struct ggml_cuda_unroll<1> {
 //     offsets 1-2, `row_half_mirror` for 4, `row_ror:8` for 8, `ds_swizzle` swap16 for 16 on wave32 and
 //     `row_bcast`+`wave_ror:1` on wave64.  The same butterfly with the offsets applied in the OPPOSITE
 //     order (1,2,4,8,16), so its result differs from the delivery's in the last bits.  OFF by default
+//     (`DECISIONS.md` D107): promoted only on a measured win, measured per device count;
 //   * the plain `__shfl_xor` loop: every non-HIP backend, and what `-DGGML_HIP_NO_DPP_XOR` selects.  That
 //     macro means "restore __shfl_xor" and therefore wins over the arm above.
 //

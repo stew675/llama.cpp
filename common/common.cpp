@@ -7,6 +7,7 @@
 
 #include "../src/llama-ext.h"
 
+#include "draft-reserve.h"
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
@@ -963,6 +964,85 @@ void common_set_env(const std::string & name, const std::string & value) {
 #endif
 }
 
+//
+// OPT-IN delivery features (`-of`).  See common.h for the contract; the rows are the feature list.
+//
+// DATED DECISION, r338: a feature whose benefit is real but whose numerics are not "rounding level" ships
+// OPT-IN, and the switch stays in the environment -- the risk this table removes is not that a feature is
+// opt-in, it is that nobody finds it, because an environment variable does not appear in `--help`.
+const std::vector<common_optional_feature> & common_optional_features() {
+    static const std::vector<common_optional_feature> table = {
+        { "tp-ffn-even", "LLAMA_TP_FFN_EVEN", "1",
+          "even FFN / shared-expert `-sm tensor` split: with no -ts (or an equal one) and a size that divides by the "
+          "device count, the FFN granularity drops from lcm(blck_size,128) toward lcm(blck_size,64), so an "
+          "evenly-divisible FFN really splits evenly (Flash-Next's 640-wide experts on 2 GPUs: 320/320 instead of "
+          "256/384; worth +7 % `draft-mtp` decode and +4 % prefill there).  The granularity IS the reduction's "
+          "grouping, so the text of every shape it reaches moves (2-device Flash-Next: mean KLD 0.0140 against the "
+          "recorded base, GREEDY-PURITY.md §104), and a non-128 gate/up slice loses the fused MMQ gate/up kernel in "
+          "prefill.  Inert below 2 devices, with an uneven -ts, and where no even split at 64 exists (Flash-Next at "
+          "3 and 4 devices; every 3-GPU shape the delivery validates)" },
+    };
+    return table;
+}
+
+std::string common_optional_features_help() {
+    // tag on its own line, then the description wrapped under it: an option's --help entry is laid out by the
+    // usage formatter, which rewraps embedded newlines, so the long text lives only in the `-of list` output.
+    std::string out;
+    const std::string indent = "      ";
+    const size_t      width  = 96;
+    for (const auto & f : common_optional_features()) {
+        out += string_format("    %s\n", f.tag);
+        std::istringstream words(f.doc);
+        std::string w;
+        std::string line = indent;
+        while (words >> w) {
+            if (line.size() + 1 + w.size() > width && line.size() > indent.size()) {
+                out += line + "\n";
+                line = indent;
+            }
+            if (line.size() > indent.size()) {
+                line += ' ';
+            }
+            line += w;
+        }
+        if (line.size() > indent.size()) {
+            out += line + "\n";
+        }
+    }
+    return out;
+}
+
+bool common_apply_optional_features(const std::string & tags_csv, std::string & err) {
+    size_t pos = 0;
+    while (pos <= tags_csv.size()) {
+        const size_t comma = tags_csv.find(',', pos);
+        std::string tag = tags_csv.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        const size_t first = tag.find_first_not_of(" \t");
+        const size_t last  = tag.find_last_not_of(" \t");
+        tag = first == std::string::npos ? std::string() : tag.substr(first, last - first + 1);
+        if (!tag.empty()) {
+            const common_optional_feature * hit = nullptr;
+            for (const auto & f : common_optional_features()) {
+                if (tag == f.tag) {
+                    hit = &f;
+                    break;
+                }
+            }
+            if (hit == nullptr) {
+                err = tag;
+                return false;
+            }
+            common_set_env(hit->env, hit->value);
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return true;
+}
+
 #if !defined(_WIN32)
 static std::filesystem::path get_home_directory() {
     std::filesystem::path home = common_get_env("HOME");
@@ -1145,6 +1225,7 @@ struct common_init_result::impl {
     common_threadpools threadpools;
 
     llama_model_ptr   model;
+    llama_model_ptr   model_dft;   // wip/slab-transient-absorption (step 4): loaded before the target context
     llama_context_ptr context;
 
     std::vector<llama_adapter_lora_ptr> lora;
@@ -1235,6 +1316,60 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+// The draft's post-slab footprint, derived from the draft's own GGUF (wip/slab-transient-absorption step 2).
+// `--fit` MEASURES the draft per device, but that measurement cannot work for an MTP draft (its context
+// requires `ctx_other`, which does not exist while fitting), so it silently fell back to zero and fit sized
+// the target as if the draft were free.  This value is what both `--fit` and the MoE preflight charge instead.
+static common_draft_reserve common_draft_reserve_derive(const common_params & params) {
+    common_draft_reserve draft_reserve;
+    if (!params.speculative.has_aux()) {
+        return draft_reserve;
+    }
+    const char * e = getenv("MOE_EXPERT_CACHE_AUX_RESERVE_MIB");
+    if (e != nullptr) {
+        draft_reserve.total = (size_t) atoll(e) * 1024 * 1024;
+        draft_reserve.ok    = true;
+        return draft_reserve;
+    }
+    // `n_ctx == 0` ("from the model") is resolved inside the estimator from the draft GGUF's own
+    // `context_length`: estimating with 0 would UNDER-estimate the reserve, the dangerous direction.
+    //
+    // An MTP draft has no GGUF of its own (it runs the target's nextn layer), and its KV window only reaches
+    // the expert arena if this reserve shrinks with it: the slab reserves `aux` BEFORE the draft context
+    // exists, and the surplus is not handed back.  So for an MTP draft whose window is active, estimate from
+    // the target's own metadata with the weights zeroed (they are shared) -- which is the draft's real
+    // post-slab footprint.  Without a window the flat constant stays, so no existing run changes.
+    // ONLY an embedded-head MTP draft (no `-md`: qwen3.5/3.6/3.8) -- that is the draft whose KV this window
+    // can actually shrink (`create_memory`'s plain kv_cache branch).  A separate MTP draft GGUF
+    // (qwen4exp/Flash-Next) keeps the flat constant: its context has its own geometry (and an indexer cache)
+    // and the window does not apply to it, so deriving 48 layers of KV from the target's metadata would cut
+    // the arena for a draft that is not windowed at all.
+    // The window predicate is the CACHE's own geometry function, not the bare policy: with `--kv-unified` a
+    // window can be declined for the sequence count (issue #264), and a reserve derived from a window the
+    //
+    // The ubatch passed in has to be the DRAFT context's, not the target's `-ub`: `MTP_DRAFT_N_UBATCH` caps it
+    // at 512 (TODO #42), and the window keeps `win + one batch` cells -- so reading the target's `-ub` sized the
+    // estimate for 52224 cells while the cache allocated 51712 (issue #297, the reporter's `kv cells 52224`
+    // against `draft cache 51712`).  `n_batch` bounds it the same way `llama_context` does.
+    const uint32_t n_ubatch_dft = std::min<uint32_t>(params.n_batch, common_speculative_draft_n_ubatch(params.n_ubatch));
+
+    uint32_t mtp_win = 0;
+    const bool mtp_shared = params.speculative.has_mtp() &&
+                            params.speculative.draft.mparams.path.empty() &&
+                            llama_spec_draft_kv_cells(params.n_ctx, n_ubatch_dft,
+                                                      (uint32_t) params.n_parallel, params.kv_unified,
+                                                      params.speculative.draft.kv_window,
+                                                      &mtp_win) != 0;
+    return common_draft_reserve_estimate(
+            mtp_shared ? params.model.path : params.speculative.draft.mparams.path,
+            params.n_ctx,
+            mtp_shared ? n_ubatch_dft : params.n_ubatch,
+            params.cache_type_k, params.cache_type_v,
+            mtp_shared,
+            (uint32_t) params.n_parallel, params.kv_unified,
+            params.speculative.draft.kv_window);
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;
@@ -1243,13 +1378,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     COM_TRC("%s", "fitting params to device memory ...\n");
     COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
 
+    const common_draft_reserve draft_reserve = common_draft_reserve_derive(params);
+
     // the draft context is created from the same base params and follows the main context, fit both together
+    const bool has_draft = params.speculative.has_aux() && params.speculative.has_dft();
+    const bool spec_mtp  = params.speculative.has_mtp();
 
     common_params params_dft = common_base_params_to_speculative(params);
 
     auto mparams_dft = common_model_params_to_llama(params_dft);
     auto cparams_dft = common_context_params_to_llama(params_dft);
     if (spec_mtp) {
+        cparams_dft.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+        cparams_dft.mtp_draft_vocab = params.speculative.draft.mtp_vocab;
     }
     cparams_dft.n_rs_seq = 0;
 
@@ -1258,6 +1399,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.mparams      =*/ &mparams_dft,
         /*.cparams      =*/ &cparams_dft,
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.reserve_bytes =*/ draft_reserve.ok ? draft_reserve.total : 0,   // used when measuring fails
     };
 
     common_fit_params(params.model.get_paths(), &mparams, &cparams,
@@ -1269,6 +1411,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+common_init_result::common_init_result(common_params & params, bool model_only, bool preload_draft) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -1382,13 +1525,175 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     }
 
+    // MoE expert cache early auto-sizing (wip/moe-cache-autosize): decide BEFORE the context exists, so
+    // that (a) the decision precedes every graph -- flipping `g_enabled` after graphs have been planned
+    // makes the MTP draft and the target plan different kernels -- and (b) the projected arena reflects
+    // the VRAM the WEIGHTS left free.  Called after the context instead, it would see only the headroom
+    // left after the KV cache, the compute buffers and the slab, and would decline the cache on every
+    // default run.  Subtract an estimate of the auxiliary (MTP draft) context's own memory so the
+    // projection is realistic; MOE_EXPERT_CACHE_AUX_RESERVE_MIB overrides it.
+    //
+    // wip/slab-transient-absorption (step 1): that estimate is now DERIVED from the draft's own GGUF
+    // (weights + KV(n_ctx) + a measured compute tier + slack; see `draft-reserve.h`) instead of being the
+    // flat `LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT`.  The constant is exactly the FIELD draft's footprint
+    // (2 647 weights + ~430 KV + 512 compute), so it was ~400 MiB short for the same draft at a longer
+    // context, which is the config that then ran with a thinner outside cushion than the headroom says.
+    // A draft we cannot estimate from its metadata (or a shared/embedded MTP head, whose weights are the
+    // target's) keeps the constant.
+    {
+        // r125 (issue #216): the draft reserve is the input to the MoE expert-cache / movable-boundary
+        // slab preflight, and `llama_model_moe_cache_preflight()` is a no-op for a model with no
+        // host-resident experts (a dense model, i.e. no `-ncmoe` / `-cmoe`).  Computing and PRINTING it
+        // anyway made a dense model's VRAM failure read as a slab/arena problem in issue #216, where the
+        // "keeping the flat 3584 MiB draft reserve" line was the first thing the report pointed at.  Gate
+        // the whole block on the host-expert map: with no arena to sit beside, there is no reserve.
+        const bool has_host_experts = llama_model_moe_host_expert_dev_count(model) > 0;
+        const bool has_aux = has_host_experts &&
+                (params.speculative.has_dft() || params.speculative.has_mtp());
+        const common_draft_reserve draft_reserve = common_draft_reserve_derive(params);
+        size_t aux_bytes = 0;
+        if (has_aux) {
+            // wip/slab-transient-absorption (step 1/2): the reserve derived above (the same value `--fit`
+            // uses as its fallback), or the flat default when it could not be derived.
+            const char * e = getenv("MOE_EXPERT_CACHE_AUX_RESERVE_MIB");
+            if (draft_reserve.ok) {
+                // wip/slab-transient-absorption (step 4): the draft MODEL is now loaded BEFORE the target
+                // context (below), so its weights are already resident when the slab is created and are
+                // measured there from the free VRAM.  They must NOT be charged to the slab's reserve a
+                // second time.  What still arrives AFTER the slab is the draft CONTEXT: its KV cache
+                // (which follows the layer placement, so it can sit entirely on one device), the 512 MiB
+                // Charging the whole KV to each device is the safe, bounded direction: the field draft's
+                // KV is 431 MiB total, so at most (n-1)/n of it is unused on a device.  (The old equal
+                // `1/n` split assumed the weights and KV were shared evenly; a 1-layer draft is placed as
+                // a whole layer on ONE device, which is what left device 1 ~510 MiB short.)
+                const size_t context_bytes = draft_reserve.total > draft_reserve.weights
+                                           ? draft_reserve.total - draft_reserve.weights
+                                           : draft_reserve.total;
+                if (e != nullptr) {
+                    aux_bytes = (size_t) atoll(e) * 1024 * 1024;
+                    LOG_INF("%s: MOE_EXPERT_CACHE_AUX_RESERVE_MIB=%.0f MiB overrides the derived draft "
+                            "context reserve (it is the reserve the slab holds back, i.e. WITHOUT the draft "
+                            "weights, which are loaded before the slab)\n",
+                            __func__, (double) aux_bytes / 1048576.0);
+                } else {
+                    aux_bytes = context_bytes;
+                    LOG_WRN("%s: slab draft reserve derived from '%s': draft CONTEXT %.0f MiB (kv %.0f + "
+                            "compute %.0f + slack %.0f); the draft's %.0f MiB of weights are loaded BEFORE "
+                            "this slab and are measured from the free VRAM instead of reserved.  The "
+                            "reserve is headroom + this.\n",
+                            __func__, params.speculative.draft.mparams.path.c_str(),
+                            (double) aux_bytes / 1048576.0, (double) draft_reserve.kv / 1048576.0,
+                            (double) draft_reserve.compute / 1048576.0, (double) draft_reserve.slack / 1048576.0,
+                            (double) draft_reserve.weights / 1048576.0);
+                }
+            } else {
+                aux_bytes = (size_t) LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT * 1024 * 1024;
+                LOG_INF("%s: keeping the flat %d MiB draft reserve (%s)\n", __func__,
+                        LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT,
+                        draft_reserve.note.empty() ? "not derivable" : draft_reserve.note.c_str());
+            }
+        }
+        llama_model_moe_cache_preflight(model, aux_bytes);
+    }
+
+    // wip/slab-transient-absorption (step 4): load the draft MODEL now, BEFORE the target context.  The
+    // slab is created inside `llama_init_from_model` and sizes itself from the free VRAM it measures, so
+    // with the draft's weights already resident their per-device (asymmetric) footprint is MEASURED rather
+    // than predicted -- the term the equal-split reserve got wrong (a 1-layer draft lands as a whole layer
+    // on one device: measured 1601.8 MiB vs 1091.8 MiB across two R9700s).  The draft CONTEXT still comes
+    // after the target context, because it needs `ctx_other`.
+    if (preload_draft && params.speculative.has_dft() && params.speculative.uses_dft()) {
+        common_params params_dft = common_base_params_to_speculative(params);
+        params_dft.load_progress_callback           = params.load_progress_callback;
+        params_dft.load_progress_callback_user_data = params.load_progress_callback_user_data;
+        pimpl->model_dft = common_speculative_load_model(params_dft);
+        if (!pimpl->model_dft) {
+            COM_ERR("failed to load draft model, '%s'\n", params.speculative.draft.mparams.path.c_str());
+            return;
+        }
+
+        // A drafter that taps the target's intermediate layers (DFlash/DFlash2/DSpark/LiLiCorr/Eagle3, i.e. the
+        // arches whose loader reads `<arch>.target_layers` into `target_layer_ids`) turns the extraction of those
+        // layers' inputs on when it ATTACHES -- after this context and its warm-up.  Preset them now, so the first
+        // graph reserve already sizes the compute buffers for them.  Measured on r405 (27B UD-Q4_K_M +
+        // DFlash2-Q4_K_M, `--spec-type draft-dflash2`): without the preset the target's `ROCm0 compute buffer
+        // size` is 107.84 MiB at load and 118.85 MiB after the first attach, i.e. a second `sched_reserve` at the
+        // first decode.
+        //
+        // READ THE LOADED DRAFT MODEL, never a second parse of its file and never a list of speculative TYPES.
+        // The drafter arch's own loader (src/models/dflash.cpp, eagle3.cpp) is the one place that knows the key,
+        // and a type allow-list here is a second list to keep in sync: the one this replaced named DFLASH and
+        // DSPARK only, so `--spec-type draft-dflash2`/`draft-lilicorr` attached (issue #400's `uses_dft()` half)
+        // but silently took the re-allocating path, while the two types it DID name were exactly the ones that
+        // already worked through the `draft-dflash` alias.  An arch without the key answers 0 layers.
+        const uint32_t n_lids = llama_model_target_layer_ids_n(pimpl->model_dft.get());
+        if (n_lids > 0) {
+            llama_model_set_embeddings_layer_inp_preset(model, llama_model_target_layer_ids(pimpl->model_dft.get()), n_lids);
+        }
+    }
+
+
+    // TODO #59/#96: bound the DRAFTLESS (n-gram) draft length by the MoE expert cache's verify band.
+    //
+    // `ngram-mod` (and the ngram-map family) draft as far as their n-gram match reaches -- 48..64 tokens by
+    // default, `--spec-ngram-mod-n-max` verbatim -- and every one of those tokens is a row of the verify
+    // batch.  The expert cache serves a routed `MUL_MAT_ID` from its arena only up to its decode/verify band
+    // (`MOE_EXPERT_CACHE_MAX_TOK`: 16 tokens on RDNA4, 8 on RDNA3/NVIDIA); above it the op leaves the arena
+    // and the routed experts are streamed from the pinned host master on EVERY verify step.  Measured on
+    // 2x R9700 `-ncmoe 36` (Flash-Next IQ4_NL, `prompts/recall.txt`, `-n 2000`): 159.2 t/s with a 16-row
+    // verify vs 55.0 t/s at 17 rows, and the README's `draft-mtp-adaptive,ngram-mod` recommendation
+    // 73.9 -> 168.3 t/s with the clamp.  The MTP/draft family is already bounded to 15 (i.e. a 16-row
+    // verify) by `LLAMA_SPEC_DRAFT_N_MAX_CLAMP` above.
+    //
+    // **The clamp is applied AFTER the context, on the arena's real state (TODO #96).**
+    // `llama_model_moe_cache_band()` answers from `moe_cache_enabled()`, and the arena is only ARMED at
+    // allocation, which is inside `llama_init_from_model` (its widest reserve), and a decline there calls
+    // run the stock streaming path with NO arena -- exactly the class in the issue #214 report
+    // (`the movable-boundary slab does NOT fit` + `moe_cache_disable_streaming`) -- and that cost the
+    // copy-heavy win the wide draft gives off the arena (2x R9700 control: 67.6 wide vs 52.2 capped t/s).
+    // A device-resident model, or one whose host experts are computed on the CPU, reports no band and is
+    // never clamped either: there the wide draft is the win (144.7 -> 378.7 t/s measured on the same model
+    // fully resident).  `LLAMA_SPEC_NGRAM_MOD_BAND_CLAMP=0` keeps the uncapped draft (A/B and bisect only).
+    // (TODO #117: a band is only reported for a model with HOST-RESIDENT experts, so a dense single-GPU or
+    // `-sm layer` run answers 0 however `moe_cache_enabled()` happens to be set.)
+    //
+    // The deferral is free: nothing between here and the speculator's construction reads the draft length.
+    // What must NOT be deferred is `cparams.n_rs_batch`, which stays the UNCLAMPED safety bound from
+    // `common_context_params_to_llama` -- it is the correctness bound (the widest per-seq batch a partial
+    // rollback can land in) and it floors the chunked-GDN threshold.  The slab's narrow (decode/verify)
+    // reserve takes the band-limited width instead (`llama_context::verify_batch_width()`), so a live arena
+    // still reserves for the clamped draft rather than for the wide one.
+
     llama_context * lctx = llama_init_from_model(model, cparams);
+    llama_model_set_embeddings_layer_inp_preset(model, nullptr, 0); // only this context: not an MTP draft context made later
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
         return;
     }
 
     pimpl->context.reset(lctx);
+
+    // TODO #59/#96: the band the CONTEXT reports is the one this run will have -- 0 when the slab declined
+    // or the arena was released to satisfy an allocation, so a no-arena config keeps its wide draft.
+    if (const int moe_band = llama_model_moe_cache_band(model); moe_band > 1) {
+        static const bool band_clamp_enabled = []() {
+            const char * env = getenv("LLAMA_SPEC_NGRAM_MOD_BAND_CLAMP");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (band_clamp_enabled) {
+            common_speculative_clamp_ngram_n_max(&params.speculative, moe_band - 1);
+        }
+        // The draft-based speculators (MTP / MTP-adaptive / draft-simple / eagle3) are bounded to 15 rather
+        // than to the band: that bound is a correctness one (the recurrent rollback snapshot set), and on
+        // RDNA4 the band happens to be 16.  On a part whose band is narrower (8 on RDNA3) a deep draft is
+        // the same performance trap, so say so once and leave the choice to the user.
+        if (params.speculative.has_aux() && params.speculative.draft.n_max > moe_band - 1) {
+            LOG_WRN("--spec-draft-n-max %d is wider than this device's MoE expert-cache verify band "
+                    "(%d tokens, i.e. n_max <= %d): with host-resident experts served through the arena, a "
+                    "deeper verify batch streams the routed experts from host memory on every step.\n",
+                    params.speculative.draft.n_max, moe_band, moe_band - 1);
+        }
+    }
 
     set_process_priority(params.cpuparams.priority);
 
@@ -1397,6 +1702,14 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
 llama_model * common_init_result::model() {
     return pimpl->model.get();
+}
+
+llama_model * common_init_result::draft_model() {
+    return pimpl->model_dft.get();
+}
+
+llama_model * common_init_result::take_draft_model() {
+    return pimpl->model_dft.release();
 }
 
 llama_context * common_init_result::context() {
@@ -1429,18 +1742,142 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
 }
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool preload_draft) {
+    // --spec-draft-n-max is capped at 15 (a clamp, not an error).  There are two independent
+    // bounds, and they have different severities:
+    //
+    // 1. correctness - recurrent rollback coverage.  A verify batch decodes n_max + 1 query rows
+    //    and a partial accept rolls the recurrent (chunked-GDN) state back into that same batch.
+    //    The sequential GDN kernel writes n_rs_seq + 1 = n_max + 1 rollback snapshots, and the
+    //    whole-batch chunked kernel threshold is floored at max(K, 16, n_rs_batch) with
+    //    n_rs_batch = n_max + 1, so every verify batch runs the sequential kernel and restores
+    //    snapshots it wrote.  The "16" in that floor is the constant the K-independent chunked
+    //    path was built around (K <= 16, i.e. n_max <= 15); a deeper draft makes K the active
+    //    floor and re-introduces the K-dependent prefill/verify boundary.  This bound is hard,
+    //    which is why the clamp stays at 15.  (test-rs-depth, the deterministic snapshot sweep,
+    //    is green for n_rs_seq 1..15 on qwen35 / dsv4 / kimi-k3 / qwen4exp, including deep
+    //    drafts n_tokens = n_rs_batch > K.)
+    //
+    // 2. greedy purity - kernel-family switches at 8 rows.  A verify wider than 8 rows changes
+    //    kernel family in more than one place: the HIP FA chooser switches from the tile kernel
+    //    to the MMA/WMMA kernel above 8 query rows (ggml/src/ggml-cuda/fattn.cu, the Q->ne[1] > 8
+    //    switch), and the matmuls switch from the MMVQ/MMVF families (ncols <= MMVQ_MAX_BATCH_SIZE
+    //    = 8) to MMQ.  None of these families is bit-identical to the W=1 kernel, so a verify of
+    //    more than 8 rows can disagree with a W=1 decode on a greedy near-tie (measured 2026-09-13:
+    //    27B UD-Q4_K_XL, W=1..8 one logits hash and W=9..16 another, with FA disabled too, so it is
+    //    not only the FA chooser).  This is a trade, not a correctness bound: depth 8..15 keeps the
+    //    throughput win (measured 2026-09-13: 27B UD-Q4_K_XL recall n_max 15 = 116 t/s vs 71 at
+    //    n_max 7) and only risks a near-tie flip, so it is allowed with a warning-level notice.
+    //    qwen4exp also had its own QSA decode arm flip at W > 8 (dense below, sparse above) on top
+    //    of these; the arm is now band-matched to the verify width (src/models/qwen4exp.cpp), so
+    //    that larger dense-vs-sparse divergence is gone and only the kernel-family near-ties remain.
+    //
+    // The clamp lives here rather than in the argument parser so it runs once, after the final
+    // verbosity is known, and before the model/context are created (both see the capped depth).
+    // The notices are W level: llama-server's default INFO threshold shows them, while llama-cli's
+    // default ERROR threshold hides them (-lv 2 to see them).  See GREEDY-PURITY.md 11 and 19.
+    //
+    // LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0 opts out for experiments: the depth is then honoured as given
+    // (with a warning).
+    if (params.speculative.draft.n_max > 7) {
+        static const bool clamp_enabled = []() {
+            const char * env = getenv("LLAMA_SPEC_DRAFT_N_MAX_CLAMP");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (params.speculative.draft.n_max > 15) {
+            if (clamp_enabled) {
+                // WRN: the clamp is a notice, not a failure, and the run continues.  Visibility
+                // note: llama-server's default INFO threshold shows it, while llama-cli's default
+                // ERROR threshold hides it (-lv 2 to see it).
+                LOG_WRN("--spec-draft-n-max %d exceeds the maximum of 15; clamping to 15 (a deeper "
+                        "verify batch is no longer covered by the recurrent rollback snapshot set).  "
+                        "Set LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0 to keep %d if you accept that risk.\n",
+                        params.speculative.draft.n_max, params.speculative.draft.n_max);
+                params.speculative.draft.n_max = 15;
+            } else {
+                LOG_ERR("--spec-draft-n-max %d is above the supported maximum of 15 and "
+                        "LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0 is set: keeping it.  A verify batch deeper "
+                        "than the recurrent snapshot set is not guaranteed to restore a correctly "
+                        "decoded boundary which may lead to incoherent model output.\n",
+                        params.speculative.draft.n_max);
+            }
+        }
+        if (params.speculative.draft.n_max > 7) {
+            // WRN: this is a trade, not a failure, and the run continues.  Reported as four
+            // separate warnings so each line stays short and readable in a terminal.
+            LOG_WRN("--spec-draft-n-max %d is above 7. While drafts this deep are supported, a verify batch of\n",
+                    params.speculative.draft.n_max);
+            LOG_WRN("%s", "more than 8 rows takes different flash-attention and matmul kernels. This means that\n");
+            LOG_WRN("%s", "the speculative drafter's output may drift non-deterministically on occasion. The output\n");
+            LOG_WRN("%s", "of the model still remains valid and coherent however.  Continuing...\n");
+        }
+    }
+
+    // The SAME notice for the DRAFTLESS n-gram family (r283).  Its width is a width control with no clamp
+    // into the pure band, and its default is already wide (ngram-mod 64, the ngram-map family 48), so a
+    // user who only asked for `--spec-type ngram-mod` is in the relaxed band without ever choosing a depth:
+    // warn, once, with the knob that narrows it.  The band is the VERIFY WIDTH (`n_max + 1` rows) and the
+    // first width that leaves the decode kernel families is 9 (n_max 8), which is exactly why the draft
+    // family's notice above fires at `> 7` too -- see GREEDY-PURITY.md 11, where the 8-row figure is a
+    // measurement (W=1..8 one logits class, W=9..16 another), not a conservative rounding.
+    {
+        const int32_t ngram_n_max = common_speculative_ngram_n_max(&params.speculative);
+        if (ngram_n_max > 7) {
+            LOG_WRN("the n-gram speculator drafts up to %d tokens, so a verify batch is up to %d rows.  Above\n",
+                    ngram_n_max, ngram_n_max + 1);
+            LOG_WRN("%s", "8 rows the flash-attention and matmul kernels reduce in a different order than a\n");
+            LOG_WRN("%s", "single-token decode, so the output may drift non-deterministically on a near-tie.  It\n");
+            LOG_WRN("%s", "stays valid and coherent.  Narrow it to the guaranteed band with --spec-ngram-mod-n-max 7\n");
+            LOG_WRN("%s", "(or the ngram-map family's size_m) if you would rather have the guarantee.\n");
+        }
+    }
+
+    // A speculative verify batch carries `n_max` drafts plus the sampled token, and the tools hand that
+    // batch to the target context as one `common_batch::get()` (-> `get_sub_batch()`), which is capped by
+    // the context's logical batch size (`llama_n_batch`).  A smaller `-b` therefore aborted in the batch
+    // add (`get_sub_batch: failed to add token ... at index N`) instead of decoding, and the abort came
+    // from a server worker after the model had loaded -- a crash with no usable diagnostic.  Raise
+    // `n_batch` to the smallest value that can carry one verify batch; the user's `-ub` is what bounds the
+    // per-launch memory, so this is a logical-batch hint only and changes no allocation.  Same shape as the
+    // n_max clamp above: a WRN and continue, never a failure.
+    {
+        const int32_t n_max_eff = common_speculative_n_max(&params.speculative);
+        const int32_t n_verify  = n_max_eff > 0 ? n_max_eff + 1 : 0;
+        if (n_verify > 1 && params.n_batch > 0 && params.n_batch < n_verify) {
+            LOG_WRN("speculative decoding with --spec-draft-n-max %d needs a verify batch of %d tokens, "
+                    "but -b/--batch-size is %d; raising n_batch to %d.  Set -b >= %d to silence this.\n",
+                    n_max_eff, n_verify, params.n_batch, n_verify, n_verify);
+            params.n_batch = n_verify;
+        }
+    }
+
+    // A draft model (`-md`) is only useful to a speculative type that drafts with it.  With `--spec-type none`
+    // -- or only model-free n-gram types -- the extra model used to be loaded, its context created and warmed
+    // up regardless: wasted VRAM, and for an arch whose graph always needs the target's hidden state
+    // (gemma4-assistant) that warm-up aborted the process on `ubatch->embd_state`, so a "plain baseline with
+    // the drafter loaded" run was impossible.  The creation sites are gated on `has_aux()` / `uses_dft()`;
+    // say so once, here.
+    if (params.speculative.has_dft() && !params.speculative.uses_dft()) {
+        LOG_WRN("%s: -md '%s' is set but no enabled speculative type drafts with a model; ignoring the draft "
+                "model (enable one with --spec-type, e.g. --spec-type draft-mtp)\n", __func__,
+                params.speculative.draft.mparams.path.c_str());
+    }
+
+    common_init_result_ptr res(new common_init_result(params, model_only, preload_draft));
 
     llama_model * model = res->model();
     if (model == NULL) {
         COM_ERR("failed to load model '%s'\n", params.model.path.c_str());
+        return res;
     }
 
     if (model_only) {
+        return res;
     }
 
     llama_context * lctx = res->context();
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
+        return res;
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -1456,6 +1893,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
         const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
         if (cvec.n_embd == -1) {
+            return res;
         }
 
         int err = llama_set_adapter_cvec(
@@ -1466,6 +1904,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
                 params.control_vector_layer_start,
                 params.control_vector_layer_end);
         if (err) {
+            return res;
         }
     }
 
@@ -1489,6 +1928,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         }
 
         if (!ok) {
+            return res;
         }
     }
 
@@ -1539,6 +1979,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         res->reset_samplers();
     }
 
+    return res;
 }
 
 common_init_result::~common_init_result() = default;
@@ -1583,6 +2024,7 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
     }
 
+    common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
     llama_memory_clear(mem, true);
 
@@ -1615,6 +2057,7 @@ done:
     llama_memory_clear(mem, true);
     llama_synchronize(ctx);
 
+    return res;
 }
 
 static void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -1654,8 +2097,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
 }
 
 bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
+    llama_synchronize(ctx_tgt);
+    return llama_memory_seq_park(llama_get_memory(ctx_tgt), seq_id, park);
+}
 
 bool common_memory::can_park() const {
+    return llama_memory_can_park(llama_get_memory(ctx_tgt));
+}
+
 void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
     if (ctx_dft) {
@@ -1675,8 +2124,36 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+// block 07 (r290): `--wmma-verify off|auto|N` -- the verify band's WMMA iu8 floor (0 = off, the default;
+// -1 = `auto`, which the backend resolves PER TYPE from the measured crossover).  Applied to every device
+// through the backend registry's own proc-address table: this is a kernel-family selector, so it
+// must be in place before the model's launchers are chosen, and the registry lookup is how `common` reaches
+// the RDNA4 CUDA backend without a CUDA symbol and without a new cross-backend interface member.  A backend
+// that does not answer (anything but the RDNA4 CUDA backend) is left alone; with the floor at its default of
+// 0 nothing is called at all, so the delivery's kernels -- and its byte-identical greedy contract, which this
+// option breaks by design while it is on -- are untouched.
+//
+// Why here: `common_model_params_to_llama()` is the one funnel every tool (llama-cli, llama-server,
+// llama-bench, llama-batched-bench, llama-perplexity, ...) passes through AFTER `llama_backend_init()` has
+// registered the backends and BEFORE any model or context exists.  `common_init_from_params()` would not do:
+static void common_apply_backend_options(const common_params & params) {
+    if (params.wmma_verify == 0) {
+        return;
+    }
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        auto * set_floor = (void (*)(int)) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(dev), "ggml_cuda_mmvq_wmma_set_min_cols");
+        if (set_floor != nullptr) {
+            set_floor(params.wmma_verify);
+        }
+    }
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
+
+    common_apply_backend_options(params);
 
     if (!params.devices.empty()) {
         mparams.devices = params.devices.data();
@@ -1687,6 +2164,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode = params.lazy_mode;
+    mparams.host_experts_mode = params.host_experts_mode;
+    // --limit-host-experts (-lme): the ONE knob for the non-swappable host-expert tier.  It is passed
+    // through as a BUDGET; the loader resolves it into a per-tensor placement (and logs the decision and
+    // the resulting tier once).  Nothing here touches the pool's own sizing: the pool is a different tier
+    // (per-EXPERT residency in the mapping) with its own documented knobs.
+    mparams.host_experts_limit_gib = params.host_experts_limit_gib;
+    // `-ncmoe N` hosts the LAST N trunk layers (the tail placement, the default).
+    // `LLAMA_HOST_EXPERTS_FROM_END=0` is the kill switch that restores the historical first-N placement.
+    {
+        const char * env = getenv("LLAMA_HOST_EXPERTS_FROM_END");
+        const bool from_end = env == nullptr || atoi(env) != 0;
+        mparams.n_cpu_moe_from_end = from_end ? params.n_cpu_moe : 0;
+    }
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
@@ -1709,6 +2199,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
+    mparams.load_mtp                    = params.load_mtp || params.speculative.has_mtp();
 
     return mparams;
 }
@@ -1732,6 +2223,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    // the longest draft any enabled speculator can produce plus the sampled token; a speculative
+    // verify batch with more tokens than this cannot be rolled back into
+    cparams.n_rs_batch        = std::max(1, common_speculative_n_max(&params.speculative) + 1);
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
@@ -1758,6 +2252,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.drop_compute_buffers = params.drop_compute_buffers;
+    // the delivery's KV-placement options (block 15; all three default off since r247)
+    cparams.spec_draft_kv_window = params.speculative.draft.kv_window;
+    cparams.kv_region_pool       = params.kv_region_pool;
+    cparams.kv_resident_cells    = params.kv_resident_cells;
+
+    // issue #238: a multimodal projector feeds 2-D (M-RoPE) positions into this context, and the packed KQ
+    // mask must be part of the compute reserve for those.  Without a projector the context only ever sees
+    // text positions, which are degenerate even on an M-RoPE model, so the much smaller derived layout is
+    // reserved instead (the draft context clears this in common_base_params_to_speculative).
+    cparams.pos_2d            = !params.mmproj.path.empty();
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
@@ -2255,6 +2760,7 @@ bool common_batch::set_embd_state_row(int32_t idx, int32_t row) {
 }
 
 int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output) {
+    token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, embd, { nullptr, 0, 0 }, {} };
     for (int32_t j = 0; j < n_pos; ++j) {
         t.pos[j] = pos[j];
     }
@@ -2263,6 +2769,7 @@ int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq
 }
 
 int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output) {
+    token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, { nullptr, 0, 0 }, { nullptr, 0, 0 }, {} };
     t.embd_row = row;
     for (int32_t j = 0; j < n_pos; ++j) {
         t.pos[j] = pos[j];
@@ -2275,6 +2782,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     GGML_ASSERT(batch && "common_batch was not initialized with a context");
     GGML_ASSERT(off >= 0 && n >= 0 && off + n <= size());
 
+    llama_batch_ext * res = batch.get();
     llama_batch_ext_clear(res);
 
     for (int32_t i = off; i < off + n; ++i) {
@@ -2327,6 +2835,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
     }
 
+    return res;
 }
 
 common_batch common_batch_get_one(llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {

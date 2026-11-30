@@ -280,6 +280,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 
 // FA ncols2, so nothing that reads the decision can drift from the kernel the dispatch launches.
 // Its body is the union -- upstream's rule (the GQA optimisation's group split, capped by head size)
+// plus the delivery's own measured refinements, which are the arms inside it: the split-aware RDNA
 // The RDNA band-WMMA cases are NOT a ncols2 value -- they choose a per-(head, geometry) instantiation
 static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * KQV     = dst;
@@ -354,6 +355,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const bool tensor_parallel = ggml_get_fa_tensor_parallel() && !GGML_CUDA_CC_IS_RDNA3_0(cc) &&
         !(rdna4_gqa_stock && GGML_CUDA_CC_IS_RDNA4(cc));
 
+    // The group split.  On Volta and on RDNA (except the split-aware cases above, where
     // `tensor_parallel` is true) it is preferable to minimize wasted compute vs. duplicate I/O for the
     // mask, so ncols2 is the largest power of two that DIVIDES the group; everywhere else it is the
     // tests computed.  Both are capped by head size (upstream 786da8594).
@@ -1031,6 +1033,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     // "consistent selection").  They differ for GQA 5/6/7/12/20 -- ncols2 is the box (8 for GQA 5)
+    // where gqa_ratio_eff is the largest power of two dividing the ratio (1) -- and substituting
+    // upstream's ncols2 in the four mma-vs-tile thresholds below measured NEUTRAL (median 1.000,
+    // 122/134 FA shapes within +-2 %).  Nothing measured argues for the deviation, so the delivery's
     // form stays (TRAPS.md T-31); the shared function decides ncols2 itself, not this threshold.
     int gqa_ratio_eff = 1;
     while (max_bias == 0.0f && (!mask || mask->ne[2] == 1) && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
@@ -1147,6 +1152,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // 4B, -0.2% on the 27B); MTP acceptance is bit-identical (the verify widths did not move).
     // the DKQ = 576 tile dispatch takes ncols2 = 16 (ratio % 16) or ncols2 = 4 (ratio % 4) and has no
     // other variant -- a ratio of 2, 3, 6, ... reaches GGML_ABORT("fatal error") at the end of
+    // launch_fattn_tile_switch_ncols2 (upstream e38ea719b's bug, measured on the ROCm CI), so the
     // selection must report it unsupported instead of picking the tile kernel.
     return tile_kernel;
 }

@@ -328,6 +328,7 @@ llama_kv_cache::llama_kv_cache(
 
     // patch-restructure T5: the pool's table/counter initialisation and its census live in
     // llama-kv-region.cpp
+    kv_pool_init_tables(no_alloc, __func__);
 
     {
         const size_t memory_size_k = size_k_bytes();
@@ -1111,6 +1112,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         uint32_t head_cur = v_heads[seq_to_stream[seq_id]];
 
+        // with parked sequences (seq_park), the search covers only the cells below them
         const uint32_t n_cells = parked.empty() ? cells.size() : park_bound();
 
         // if we have enough unused cells before the current head ->
@@ -1331,6 +1333,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo, uint32_t n_tokens) co
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
+        // parked sequences (seq_park) sit above every sequence that is decoded, so the range stops below them
         const uint32_t used = parked.empty() ? cells.used_max_p1() : cells.used_max_p1_below(park_bound());
         const uint32_t pad  = prefill && GGML_PAD(used, n_pad_cur) > n_pad_prefill_from ? n_pad_prefill : n_pad_cur;
 

@@ -125,6 +125,7 @@ void common_speculative_print_stats(const common_speculative * spec);
 // arena band the cache stops serving the routed `MUL_MAT_ID` from VRAM and the routed experts are
 // streamed from the pinned host master on every verify step, which on a host-expert config costs far
 // more than the extra accepted tokens buy (measured 2x R9700 `-ncmoe 36`, Flash-Next IQ4_NL, `-n 2000`:
+// 159.2 t/s at a 16-row verify vs 55.0 t/s at 17 rows).  `common_init_from_params` calls this with
 // `band - 1` when the target model's cache is active; a device-resident or CPU-expert config reports no
 // band and is never clamped (there the wide draft IS the win: 144.7 -> 378.7 t/s measured).
 //
@@ -135,6 +136,7 @@ bool common_speculative_clamp_ngram_n_max(common_params_speculative * spec, int3
 
 // The widest draft any ENABLED draftless (n-gram) speculator can produce, 0 when none is enabled.  The
 // draft-based family's depth is `speculative.draft.n_max`; this is the other half, and it is what the
+// greedy-purity notice in `common_init_from_params` reads, because a n-gram width is a verify-batch width
 // (`n_max + 1` rows) just as an MTP depth is.
 int32_t common_speculative_ngram_n_max(const common_params_speculative * spec);
 

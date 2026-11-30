@@ -319,7 +319,9 @@ static inline ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const g
 // The tile pair an OPERAND SET takes, which for an indexed-bias op is always F16 (upstream #33063).
 //
 // Upstream's biased launch stages BOTH operands (need_f16 = true) and applies the bias at the KQ level,
+// so the pair is the F16 one whatever the cache type is.  Keeping that rule here has a second, measured
 // reason: the native q8_0/q4_0/bf16 tile read (block 15/16's mechanism) does not work with the bias --
+// on a biased op it reads NaN (measured 2026-12-01, `test-backend-ops -o FLASH_ATTN_EXT`:
 // hs=128 nh=2 gqa=3 kv=768 nb=7 n_stream=2 sinks=1 q8_0 and q4_0, exact-size K/V; forcing the F16 pair,
 // or `GGML_CUDA_FA_KV_NATIVE=0`, reads the CPU result).  The F16 staging path is the one upstream's
 // biased kernels were validated on, and no delivery model is an indexed-bias op, so the native win is

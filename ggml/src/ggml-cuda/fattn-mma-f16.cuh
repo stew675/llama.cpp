@@ -2706,6 +2706,7 @@ static __global__ void flash_attn_ext_f16(
     // instance stages half2 tiles for EVERY K/V type (its native arms convert while staging), so the
     // launch passes half2 as T_K_stride/T_V_stride and these ARE the kernel's own units.
     // half2 (head 96 is 54 bytes), so the native arm addresses rows by byte and the staged tile
+    // strides divide by the element size here, where the staged row is always a whole number of half2.
     const int stride_K    = s11 / int(sizeof(half2));
     const int stride_V = V_is_K_view ? stride_K : s21 / int(sizeof(half2));
 
@@ -3180,6 +3181,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     extern DECL_FATTN_MMA_F16_CASE(576, 512,  1, 32, type_K, type_V); \
     extern DECL_FATTN_MMA_F16_CASE(576, 512,  2, 32, type_K, type_V);
 
+// dispatching TU never instantiates the mma family itself -- the delivery's measured 509 s/538 s
 // harmless because the dispatch names a pair only under `if constexpr (GGML_CUDA_FA_<TK>_<TV>)`.
 EXTERN_DECL_FATTN_MMA_F16_HEADS(GGML_TYPE_F16,     GGML_TYPE_F16);
 EXTERN_DECL_FATTN_MMA_F16_HEADS(GGML_TYPE_F16,     GGML_TYPE_Q4_0);
