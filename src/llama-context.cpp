@@ -47,10 +47,15 @@
 
 // a batch of several sequences the derived kq mask cannot serve (see llama_kv_cache::kq_mask_derivable_seqs); a batch of
 // at most KQ_DERIVED_MULTISEQ_MIN_TOKENS tokens has only ubatches that keep the packed mask, which the reserve covers
+static bool batch_needs_packed_multiseq(const llama_batch_ext & batch, const std::vector<llama_kv_cache *> & kvs) {
+    for (const auto & tok : batch.tokens) {
         if (tok.seq_ids.size() > 1) {
         }
         for (const llama_seq_id s : tok.seq_ids) {
         }
+    }
+}
+static bool batch_has_pos_2d(const llama_batch_ext & batch) {
     for (const auto & tok : batch.tokens) {
         if (tok.id != LLAMA_TOKEN_NULL) {
             continue;
@@ -60,6 +65,7 @@
         }
     }
     return false;
+}
 
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
@@ -404,6 +410,9 @@ static ggml_tensor * llm_fused_op_query_tensor(ggml_context * ctx, llm_fused_op 
 // the op, so this query is also the split-safety condition (the same reason qsa_op_supported() asks it).
 // Returns true when all of them accept it; on a refusal `*refused_dev`/`*refused_il` name the culprit.
 // Returns false with `*refused_dev == nullptr` when the op could not even be constructed (nothing verified).
+static bool llm_fused_op_query_devices(
+        const llama_model & model, llm_fused_op op,
+        ggml_backend_dev_t * refused_dev, uint32_t * refused_il) {
     *refused_dev = nullptr;
     *refused_il  = 0;
 
@@ -440,6 +449,7 @@ static ggml_tensor * llm_fused_op_query_tensor(ggml_context * ctx, llm_fused_op 
     ggml_free(ctx);
 
     return ok;
+}
 
 // the derived kq mask is only implemented by the CUDA/HIP backend.  A "meta" device (the
 // tensor-parallel wrapper used for multi-GPU tensor split) does not expose its sub-devices here, but
@@ -538,6 +548,10 @@ llama_context::llama_context(
     // draft is TWO contexts over one model, and a role-derived slot gave them one shared pair, which resolved
     // the target's graph-local views of a merged-layout GGUF's hc weights through the draft's per-device
     // tensors (issue #430: incoherent output from the first verify step under `-sm tensor`).
+        LLAMA_LOG_WARN("%s: %d contexts are already alive and the Meta backend has only %d view-slot pairs: "
+                "this context WRAPS to pair 0 and shares its views with the first one.  A graph that registers "
+                "graph-local views over a Meta-buffer tensor (the merged-layout hyper-connection weights) can "
+                "then resolve the other context's per-device tensors\n",
     const auto & hparams = model.hparams;
 
 

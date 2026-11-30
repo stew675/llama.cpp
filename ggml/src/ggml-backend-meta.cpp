@@ -227,6 +227,27 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
 // never places an offloaded node on this backend and `-sm tensor` silently executes the whole MoE on
 // the CPU.
 static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    if (meta_dev_ctx->simple_devs.empty()) {
+        return false;
+    }
+    // [TAG_META_OFFLOAD_MOE_ONLY]
+    // Only the host-resident *MoE expert* op, which is what this hook exists for: its weights are the
+    // ones the loader keeps in the host buffer (-ncmoe/-cmoe), and the split state of a MUL_MAT_ID is
+    // defined for a host weight.
+    //
+    // A *dense* op that has a host weight is a different situation: a CPU-offloaded layer (`-ngl` / a
+    // --fit that reduced n_gpu_layers) leaves the whole layer on the host, including its *state*
+    // (KV cache, GDN conv/ssm state).  The meta split-state model has no representation for a
+    // host-resident input of a split op (a GDN op reaches `handle_gated_delta_net`'s src_ss[5] assert,
+    // and a flash-attention op would fail the same way on a host KV), so claiming such an op aborts
+    // the context at the first wide prefill.  Upstream only offloads host-weight ops onto a *single*
+    // device (`-sm layer`), where the op and its state share one backend; the tensor split needs that
+    // design work first (issue #170).
+    if (op->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
 }
 
 static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -248,6 +269,12 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
     return true;
 }
 
+// wip/flash-next-prefill: the transport region's hooks, forwarded to the simple devices for the same reason as
+// the narrow-2 ones below -- the meta device owns no slab of its own.  This is LOAD-BEARING, not tidiness: the
+// ARM (`slab_stage_set`) is what makes a device's slab carve the region for a wide pass (and re-carve it after
+// the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
+// `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
+// gather or take the serial upload.
 static void ggml_backend_meta_device_slab_stage_set(ggml_backend_dev_t dev, bool arm) {
     ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
     for (ggml_backend_dev_t d : ctx->simple_devs) {
@@ -392,7 +419,9 @@ ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev,
 // `ggml_backend_meta_buffer_init_tensor_impl` uses to build each device's tensor (the split is
 // granularity-rounded, so it need not be even), and the byte size scales linearly with it because the
 // tensor is contiguous.
+    if (tensor == nullptr || split_state == nullptr || dev >= n_devs) {
         return 0;
+    }
     if (split_state->axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
         return ggml_nbytes(tensor);
     }
@@ -410,7 +439,9 @@ ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev,
     if (extent <= 0) {
         return 0;
     }
+    if (nbytes % (size_t) ne_axis != 0) {
         return nbytes;   // non-contiguous tensor: the whole tensor is the safe bound
+    }
 }
 
 ggml_backend_dev_t ggml_backend_meta_device(
@@ -514,10 +545,16 @@ static size_t ggml_backend_meta_buffer_type_get_max_size(ggml_backend_buffer_typ
     return max_size;
 }
 
+static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_buffer_type_t buft) {
+    // Conservative aggregation, matching get_max_size: the single meta allocation is split across the
+    // constituents, so only ask for slack when every one of them does.  A constituent that does not opt
+    // in (every non-AMD backend, and AMD builds without the opt-in) makes this 0 -- i.e. exactly the
+    // allocation size this build produced before the feature existed.
     for (size_t i = 0; i < n_simple_bufts; i++) {
         margin_pct = std::min(margin_pct, ggml_backend_buft_get_compute_margin_pct(ggml_backend_meta_buft_simple_buft(buft, i)));
     }
     return margin_pct == SIZE_MAX ? 0 : margin_pct;
+}
 
 static size_t ggml_backend_meta_buffer_type_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
     // Same conservative aggregation as the margin above: the one meta allocation is split across the
@@ -689,6 +726,8 @@ ggml_backend_buffer_type_t ggml_backend_meta_kv_region_buft(ggml_backend_dev_t m
         ggml_backend_dev_t simple_dev = ggml_backend_meta_dev_simple_dev(meta_dev, i);
         ggml_backend_buffer_type_t simple_buft = nullptr;
         if (cells == 0) {
+            auto fn = (ggml_backend_meta_kv_region_buft_fn) ggml_backend_meta_simple_dev_proc(
+                    simple_dev, "ggml_backend_cuda_kv_region_buft");
             simple_buft = fn != nullptr ? fn(simple_dev) : nullptr;
         } else {
             auto fn = (ggml_backend_meta_kv_region_buft_split_fn) ggml_backend_meta_simple_dev_proc(

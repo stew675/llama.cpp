@@ -33,6 +33,16 @@
 //
 // Cache the *value*, not the getenv() pointer: the MSVC CRT returns a buffer that the next getenv()
 // call overwrites, so a cached `const char *` can end up pointing at a different variable's value.
+#define GGML_ENV_STR(name) ([]() -> const char * { \
+    static const std::string v = []() { const char * e = getenv(name); return e != nullptr ? std::string(e) : std::string(); }(); \
+    static const bool set = getenv(name) != nullptr; \
+    return set ? v.c_str() : nullptr; \
+}())
+
+// Typed views over GGML_ENV_STR, same read-once convention: an integer is parsed in full, a flag is any
+// non-zero integer (presence with an empty value reads 0, as everywhere else in this file).
+#define GGML_ENV_INT(name, def) ([]() -> int { \
+}())
 
 #ifdef __APPLE__
 #include <sys/types.h>
