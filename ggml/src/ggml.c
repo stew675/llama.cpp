@@ -6094,6 +6094,8 @@ struct ggml_tensor * ggml_kv_pool(
     // K and V may have different cache types (the mixed K=q8_0 / V=q4_0|q5_1 pair); each operand's
     // mirror and pool copy must agree, and the two operands share the cell grid.
     GGML_ASSERT(mirror_k->type == pool_k->type);
+    GGML_ASSERT(mirror_v->type == pool_v->type);
+    GGML_ASSERT(mirror_k->ne[1] == mirror_v->ne[1] && pool_k->ne[1] == pool_v->ne[1]);
     GGML_ASSERT(mirror_k->ne[0] == pool_k->ne[0]);
     GGML_ASSERT(mirror_v->ne[0] == pool_v->ne[0]);
     GGML_ASSERT(tbl->ne[0] > 0 && inv->ne[0] > 0);  // one table entry per block, one inverse entry per slot
@@ -7652,7 +7654,7 @@ struct ggml_tensor * ggml_hc_mix(
         struct ggml_tensor  * w_inject,
         int64_t               hc,
         float                 eps) {
-    GGML_ASSERT(x->type        == GGML_TYPE_F32);
+    GGML_ASSERT(x->type        == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16);
     GGML_ASSERT(w_norm->type   == GGML_TYPE_F32);
     // Q8_0 down/up (inject F32 or Q8_0), or BF16 down/up/inject (Flash-Next GSQ-RCO keeps the hc weights in BF16);
     // a Q8_0 down may come with a Q6_K up (Unsloth UD-IQ4_XS); both Q8_0-up and Q6_K-up fused mixers are exact to
@@ -7675,8 +7677,8 @@ struct ggml_tensor * ggml_hc_mix(
     GGML_ASSERT(w_inject == NULL || (w_inject->ne[0] == hc_dim && w_inject->ne[1] == hc));
     GGML_ASSERT(x->ne[3] == 1);
 
-    // w_inject == NULL (the head call): no inject tail in the output
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,
+    // w_inject == NULL (the head call): no inject tail in the output; a BF16 stream writes BF16
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, x->type,
             n_embd + (w_inject ? hc : 0), n_tokens);
 
     ggml_set_op_params_i32(result, 0, (int32_t) hc);
@@ -7700,9 +7702,9 @@ struct ggml_tensor * ggml_hc_combine(
         struct ggml_tensor  * block_out,
         struct ggml_tensor  * inject,
         int64_t               hc) {
-    GGML_ASSERT(residual->type == GGML_TYPE_F32);
-    GGML_ASSERT(block_out->type == GGML_TYPE_F32);
-    GGML_ASSERT(inject->type == GGML_TYPE_F32);
+    GGML_ASSERT(residual->type == GGML_TYPE_F32 || residual->type == GGML_TYPE_BF16);
+    GGML_ASSERT(block_out->type == residual->type);
+    GGML_ASSERT(inject->type == residual->type);
     GGML_ASSERT(hc > 0);
 
     const int64_t n_embd   = residual->ne[0];
@@ -7715,7 +7717,7 @@ struct ggml_tensor * ggml_hc_combine(
     GGML_ASSERT(inject->ne[1] == n_tokens || inject->ne[1] == 1);
     GGML_ASSERT(residual->ne[3] == 1);
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, residual->type, n_embd, hc, n_tokens);
 
     ggml_set_op_params_i32(result, 0, (int32_t) hc);
 

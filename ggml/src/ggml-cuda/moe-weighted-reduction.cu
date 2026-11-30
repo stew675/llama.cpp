@@ -3,6 +3,7 @@
 #include "ggml-moe-weighted-reduction.h"
 #include "mmb.cuh"
 #include "mmvq.cuh"   // ggml_cuda_mwr_fold_serve_ok: the fold's own node conditions
+#include "convert.cuh"
 
 // HIP's float4 is a struct, and __builtin_nontemporal_load/_store only accept builtin scalar or
 // vector types, so use an ext_vector_type view of the same 16 bytes for the streaming access.
@@ -132,6 +133,61 @@ __device__ __forceinline__ uint16_t moe_f2bf(const float f) {
     uint32_t u = __float_as_uint(f);
     u += 0x7fffu + ((u >> 16) & 1u);
     return (uint16_t) (u >> 16);
+}
+
+static __device__ __forceinline__ float moe_bf16_round(const float f) {
+    return ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(f));
+}
+
+// BF16 activation stream (--act-type bf16): the graph chain is experts (BF16) * weights (F32) -> BF16,
+// then one VIEW + ADD per expert.  The MUL rounds each expert product to BF16.  The default graph
+// then fuses the ADD chain into one F32 reduction (`ggml_cuda_op_fused_add`), which accumulates
+// the BF16-rounded terms in F32 in left-to-right order and rounds once at the store; with
+// GGML_CUDA_DISABLE_FUSED_ADDMUL each ADD is its own kernel and rounds after every step.  Mirror
+// the arithmetic of the chain the graph actually runs:
+//   add_fused: term_e = bf16_round(experts_e * w_e); sum in F32; store bf16_round(sum).
+//   !add_fused: term_e = bf16_round(...); sum = bf16_round(sum + term_e) per step.
+static __global__ void moe_weighted_reduction_bf16_chain_v4(const nv_bfloat16 * __restrict__ experts,
+                                                            const float * __restrict__ weights,
+                                                            nv_bfloat16 * __restrict__ dst,
+                                                            const int64_t n_embd,
+                                                            const int     n_expert_used,
+                                                            const int     add_fused) {
+    const int64_t token = blockIdx.x;
+    const int64_t col4  = ((int64_t) blockIdx.y * blockDim.x + threadIdx.x) * 4;
+    if (col4 >= n_embd) {
+        return;
+    }
+    const uint64_t first_row = (uint64_t) token * n_expert_used;
+    auto term = [&](const ushort4 & h, const float w) {
+        float4 t;
+        t.x = moe_bf16_round(moe_bf2f(h.x) * w);
+        t.y = moe_bf16_round(moe_bf2f(h.y) * w);
+        t.z = moe_bf16_round(moe_bf2f(h.z) * w);
+        t.w = moe_bf16_round(moe_bf2f(h.w) * w);
+        return t;
+    };
+    float4 sum = term(*(const ushort4 *) (experts + first_row * n_embd + col4), weights[first_row]);
+    for (int expert = 1; expert < n_expert_used; ++expert) {
+        const uint64_t row = first_row + expert;
+        const float4   t   = term(*(const ushort4 *) (experts + row * n_embd + col4), weights[row]);
+        if (add_fused) {
+            sum.x += t.x;
+            sum.y += t.y;
+            sum.z += t.z;
+            sum.w += t.w;
+        } else {
+            sum.x = moe_bf16_round(sum.x + t.x);
+            sum.y = moe_bf16_round(sum.y + t.y);
+            sum.z = moe_bf16_round(sum.z + t.z);
+            sum.w = moe_bf16_round(sum.w + t.w);
+        }
+    }
+    nv_bfloat16 * d = dst + token * n_embd + col4;
+    d[0] = ggml_cuda_cast<nv_bfloat16>(sum.x);
+    d[1] = ggml_cuda_cast<nv_bfloat16>(sum.y);
+    d[2] = ggml_cuda_cast<nv_bfloat16>(sum.z);
+    d[3] = ggml_cuda_cast<nv_bfloat16>(sum.w);
 }
 
 // BF16 in, BF16 out: the only consumer is the fused HC combine, which reads block_out as BF16.
@@ -282,10 +338,11 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         weights,
                                          ggml_tensor *               dst,
                                          const ggml_tensor *         merge) {
-    GGML_ASSERT(experts->type == GGML_TYPE_F32);
+    GGML_ASSERT(experts->type == GGML_TYPE_F32 || experts->type == GGML_TYPE_BF16);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16);
+    GGML_ASSERT(experts->type == dst->type);
     GGML_ASSERT(merge == nullptr || merge->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(experts));
     GGML_ASSERT(ggml_is_contiguous(weights));
@@ -297,6 +354,18 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     const int64_t n_expert_used = experts->ne[1];
     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
     cudaStream_t  stream        = ctx.stream();
+
+    if (dst->type == GGML_TYPE_BF16) {
+        GGML_ASSERT(experts->type == GGML_TYPE_BF16 && expert_scale == nullptr && merge == nullptr);
+        GGML_ASSERT(n_embd % 4 == 0);
+        constexpr int threads = 256;
+        const dim3 blocks(n_tokens, (n_embd / 4 + threads - 1) / threads, 1);
+        static const bool add_fused = [] { const char * e = getenv("GGML_CUDA_DISABLE_FUSED_ADDMUL"); return e == nullptr || atoi(e) == 0; }();
+        moe_weighted_reduction_bf16_chain_v4<<<blocks, threads, 0, stream>>>((const nv_bfloat16 *) experts->data,
+                (const float *) weights->data, (nv_bfloat16 *) dst->data, n_embd, (int) n_expert_used, add_fused ? 1 : 0);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     // BF16 routed-down output for the BF16 HC block_out stream (LLAMA_HC_BLK16, default OFF): the
     // producer stored BF16 in place over the F32 buffer and the graph marked the tensor bf16-only,
@@ -364,6 +433,9 @@ int ggml_cuda_moe_weighted_reduction_try_fuse(ggml_backend_cuda_context & ctx, c
     if (!ggml_match_moe_weighted_reduction(cgraph, i, match)) {
         return 0;
     }
+    if (match.dst->type == GGML_TYPE_BF16 && (match.experts->ne[0] % 4 != 0 || match.expert_scale != nullptr)) {
+        return 0;   // the BF16 chain kernel needs the vec4 width and the single-MUL form
+    }
     int count = match.node_count;
     const ggml_tensor * merge = nullptr;
     // shared-expert merge (LLAMA_HC_BLK16, default OFF): the ADD(reduction, ffn_shexp_gated)
@@ -408,13 +480,18 @@ void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     (void) ggml_cuda_mwr_exact();   // names the arm under GGML_CUDA_MWR_DEBUG even when both paths are switched off
     ctx.mwr_fold_experts = nullptr;
     const ggml_tensor * node = cgraph->nodes[i];
-    if (!on || disable_mwr || node->op != GGML_OP_MUL_MAT_ID || node->type != GGML_TYPE_F32 || node->ne[2] != 1 ||
+    const bool bf16_chain = node->type == GGML_TYPE_BF16;
+    if (!on || disable_mwr || node->op != GGML_OP_MUL_MAT_ID ||
+            (node->type != GGML_TYPE_F32 && !bf16_chain) || node->ne[2] != 1 ||
             i + 1 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL || ggml_cuda_mmb_blk16()) {
         return;
     }
     ggml_moe_weighted_reduction_match match;
     if (!ggml_match_moe_weighted_reduction(cgraph, i + 1, match) || match.experts != node) {
         return;
+    }
+    if (bf16_chain && (match.dst->type != GGML_TYPE_BF16 || match.expert_scale != nullptr)) {
+        return;   // BF16 chain fold serves the unscaled single-MUL form only; the standalone MWR kernel covers the rest
     }
     const int output_idx = i + 1 + match.node_count - 1;
     if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i + 1, match.node_count, &output_idx, 1)) {
@@ -441,6 +518,9 @@ void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     // rather than run without its operand (TODO #405, T-47).
     const ggml_tensor * wscale = ggml_get_src_scale(node, 0);
     bool wscale_per_expert = false;
+    if (bf16_chain && wscale != nullptr) {
+        return;   // weight scale post-pass would add another BF16 rounding; leave to the standalone kernel
+    }
     if (wscale != nullptr) {
         const bool per_tensor = ggml_is_scalar(wscale);
         const bool per_expert = ggml_is_vector(wscale) && ggml_is_contiguous(wscale) &&
@@ -464,5 +544,7 @@ void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     // The reduction's arithmetic knob and its census, decided HERE (this file owns them) and carried to the mmvq
     // launcher through the context: the launcher must not name a kernel-family symbol (patch-restructure T4).
     ctx.mwr_fold_contract = !ggml_cuda_mwr_exact();
+    static const bool add_fused = [] { const char * e = getenv("GGML_CUDA_DISABLE_FUSED_ADDMUL"); return e == nullptr || atoi(e) == 0; }();
+    ctx.mwr_fold_bf16_add_fused = add_fused;
     ctx.mwr_fold_log      = ggml_cuda_mwr_debug();
 }

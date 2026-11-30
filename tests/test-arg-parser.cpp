@@ -398,6 +398,23 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
 
+    // --spec-draft-mtp-vocab accepts 0 (off; the default), an explicit N, and 'auto' (resolved from the
+    // model at load time, sentinel -1); anything else is rejected.
+    {
+        auto parse_vocab = [&](const char * value, int32_t expect) {
+            common_params p;
+            std::vector<std::string> a = {"binary_name", "-m", "model_file.gguf", "--spec-draft-mtp-vocab", value};
+            assert(true == common_params_parse(a.size(), list_str_to_char(a).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
+            assert(p.speculative.draft.mtp_vocab == expect);
+        };
+        parse_vocab("0", 0);
+        parse_vocab("98304", 98304);
+        parse_vocab("auto", -1);
+        common_params p_bad;
+        std::vector<std::string> a_bad = {"binary_name", "-m", "model_file.gguf", "--spec-draft-mtp-vocab", "banana"};
+        assert(false == common_params_parse(a_bad.size(), list_str_to_char(a_bad).data(), p_bad, LLAMA_EXAMPLE_SPECULATIVE));
+    }
+
     {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};
@@ -416,6 +433,45 @@ static void test(void) {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4x"};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
+    }
+
+    // the adaptive floor defaults to 3 and parses explicitly; values below 1 are rejected
+    argv = {"binary_name", "-m", "model_file.gguf"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
+    assert(params.speculative.draft.n_min_adaptive == 3);
+    argv = {"binary_name", "-m", "model_file.gguf", "--spec-draft-n-min-adaptive", "5"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
+    assert(params.speculative.draft.n_min_adaptive == 5);
+    argv = {"binary_name", "-m", "model_file.gguf", "--spec-draft-n-min-adaptive", "0"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
+
+    // the adaptive MTP type parses to the dedicated enum value
+    argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp-adaptive"};
+    common_params spec_params;
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), spec_params, LLAMA_EXAMPLE_SPECULATIVE));
+    assert(std::find(spec_params.speculative.types.begin(), spec_params.speculative.types.end(),
+                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != spec_params.speculative.types.end());
+
+    // a later `--spec-type none` clears an earlier selection, and a later non-none selection clears none
+    {
+        common_params p;
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp", "--spec-type", "none"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(p.speculative.types == std::vector<common_speculative_type>({COMMON_SPECULATIVE_TYPE_NONE}));
+        assert(!p.speculative.has_mtp());
+    }
+    {
+        common_params p;
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "none", "--spec-type", "draft-mtp"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(p.speculative.types == std::vector<common_speculative_type>({COMMON_SPECULATIVE_TYPE_DRAFT_MTP}));
+        assert(p.speculative.has_mtp());
+    }
+    {
+        common_params p;
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp", "--spec-type", "ngram-mod"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(p.speculative.types == std::vector<common_speculative_type>({COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_NGRAM_MOD}));
     }
 
     argv = {"binary_name", "-lm", "none"};

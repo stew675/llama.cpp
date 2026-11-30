@@ -16,6 +16,7 @@
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache-dsv4.h"
+#include "llama-kv-region.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
@@ -2128,6 +2129,37 @@ static bool llm_graph_f32_act(const ggml_tensor * w, bool experts) {
            (w_data->buffer != nullptr && llm_graph_buffer_cpu_only(w_data->buffer));
 }
 
+// Whether the CUDA/HIP backend is the one acting on a tensor (the mmvf F32-weight + BF16-src1 arm is CUDA/HIP-only;
+// every other backend keeps the F32 input cast so its existing F32 path is unchanged).
+static bool llm_graph_dev_is_cuda(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return false;
+    }
+    const auto type = ggml_backend_dev_type(dev);
+    if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return false;
+    }
+    const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    return name != nullptr && (strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0);
+}
+
+// The INPUT cast decision: a dense F32 weight on CUDA/HIP reads a BF16 activation directly (mmvf F32 x BF16),
+// so it does not need the F32 copy.  The result type still follows llm_graph_f32_act (F32).
+static bool llm_graph_f32_input_act(const ggml_tensor * w, bool experts) {
+    if (!llm_graph_f32_act(w, experts)) {
+        return false;
+    }
+    if (experts || w->type != GGML_TYPE_F32) {
+        return true;
+    }
+    const ggml_tensor * w_data = w->view_src ? w->view_src : w;
+    if (w_data->buffer == nullptr || llm_graph_buffer_cpu_only(w_data->buffer)) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w_data->buffer));
+    return !llm_graph_dev_is_cuda(dev);
+}
+
 // for the matmuls that read F32 activations, if the op before them cannot write F32 (a norm writes the type of its input)
 ggml_tensor * llm_graph_context::build_f32_input(ggml_tensor * cur) const {
     if (cur->type != GGML_TYPE_BF16) {
@@ -2165,7 +2197,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
 
     const bool f32_act = llm_graph_f32_act(w, false);
-    if (f32_act) {
+    if (llm_graph_f32_input_act(w, false)) {
         cur_mm = build_f32_input(cur_mm);
     }
 
@@ -2261,7 +2293,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
 
     const bool f32_act = llm_graph_f32_act(w, true);
-    if (f32_act) {
+    if (llm_graph_f32_input_act(w, true)) {
         cur_mm = build_f32_input(cur_mm);
     }
 
@@ -4244,6 +4276,18 @@ ggml_tensor * llm_graph_context::build_attn(
         // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
         // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
         // cannot stage exports no proc address and the hook is null.
+        if (mctx_cur->kv_stage_active()) {
+            static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
+            // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
+            // through `view_src`), so the buffer comes from the root.
+            const ggml_tensor * k_root = k;
+            while (k_root->view_src != nullptr) {
+                k_root = k_root->view_src;
+            }
+            if (declare != nullptr && k_root->buffer != nullptr) {
+                declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
+            }
+        }
     }
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;

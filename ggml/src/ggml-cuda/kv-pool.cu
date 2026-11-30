@@ -339,6 +339,8 @@ void ggml_cuda_kv_pool(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // K and V may carry different cache types (the mixed K=q8_0 / V=q4_0|q5_1 pair); each operand's
     // mirror and pool copy must agree, and both operands share the cell grid.
     GGML_ASSERT(mirror_k->type == pool_k->type);
+    GGML_ASSERT(mirror_v->type == pool_v->type);
+    GGML_ASSERT(mirror_k->ne[1] == mirror_v->ne[1] && pool_k->ne[1] == pool_v->ne[1]);
     GGML_ASSERT(wids == nullptr || wids->type == GGML_TYPE_I64);
     GGML_ASSERT(ctr->ne[0] >= 12);
 
@@ -355,6 +357,9 @@ void ggml_cuda_kv_pool(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(n_ids > 0 && n_pages > 0 && n_blocks > 0);
     GGML_ASSERT((int64_t) pool_k->ne[1] >= (int64_t) n_pages*page_cells);
     GGML_ASSERT((int64_t) mirror_k->ne[1] >= (int64_t) n_blocks*page_cells);
+    GGML_ASSERT((int64_t) pool_v->ne[1] >= (int64_t) n_pages*page_cells);
+    GGML_ASSERT((int64_t) mirror_v->ne[1] >= (int64_t) n_blocks*page_cells);
+    // the fill copies 4-byte words
     GGML_ASSERT(mirror_k->nb[1] % 4 == 0 && pool_k->nb[1] % 4 == 0);
     GGML_ASSERT(mirror_v->nb[1] % 4 == 0 && pool_v->nb[1] % 4 == 0);
 
