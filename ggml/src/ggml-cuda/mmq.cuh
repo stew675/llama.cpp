@@ -8,6 +8,7 @@
 #include "convert.cuh"
 #include "mmq-config.cuh"
 #include "mmid.cuh"
+#include "moe-expert-cache.h"
 #include "unary.cuh"
 #include "mmq-moe-kq.cuh"
 

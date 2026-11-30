@@ -301,6 +301,11 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
 }
 
                               const ggml_tensor * src0_0, const ggml_tensor * src0_1,
+            ggml_cuda_mmq_select_J(src0_i->type, fallback, cc, smpbo, GGML_PREC_Q8, /*ncols_opt=*/ne11,
+                J_best_i[i], nthreads_best_i[i]);
+            // On RDNA4 dense Q8_0, J=128 uses I=128; for small-M shapes (e.g. M=512, T=512..1024 -> 16..32 WGs on 64 CUs),
+            // dropping to J=64 (I=64 -> 64..128 WGs) fills all CUs without hurting large-M GEMMs.
+            // (On RDNA4 HIP, multiProcessorCount reports WGPs = CU/2, so nsm * 2 is the CU count.)
 void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
                               const ggml_tensor * ids_o) {
 }
@@ -956,8 +961,10 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
         // semantic lookup and costs the in-place serve.  Passing the gate node keeps the pre-r486 identity.
                                                                     ctx.device, ctx.stream(),
         if (serve == MOE_CACHE_SERVE_MIXED) {
+            moe_cache_fusion_launched(serve, 2);
             return 0;   // one lane would read a table the scheduler never copied: let the per-op chain resolve it
         }
+        moe_cache_fusion_launched(serve, 2);
     return 0;
 }
 
@@ -1023,6 +1030,7 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
         const moe_cache_serve_status serve = moe_cache_fusion_serve(
             next, weights, nullptr, ids, ctx.device, ctx.stream(), &src0_c, &ids_c, nullptr);
         if (serve == MOE_CACHE_SERVE_MIXED) {
+            moe_cache_fusion_launched(serve, 3);
             return 0;
         }
         if (serve == MOE_CACHE_SERVE_IN_PLACE) {
@@ -1030,6 +1038,7 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
         } else {
             ggml_cuda_mul_mat_q_swiglu(ctx, weights, ids, next, node);
         }
+        moe_cache_fusion_launched(serve, 3);
         return 1;
     }
     return 0;
