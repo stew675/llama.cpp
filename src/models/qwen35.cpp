@@ -673,23 +673,40 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
     if (model.d2t) {
+        // an assert on the LOADED head, not on the scatter: a d2t file ships a head trimmed to the table's width
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
-    cur = build_lora_mm(head_w, cur);
-    cb(cur, "result_output", -1);
 
-    if (model.d2t) {
-        const int64_t n_draft_vocab = cur->ne[0];
-        const int64_t n_outputs     = cur->ne[1];
-        const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
+    const int64_t n_outputs = cur->ne[1];
+    if (mtp_draft != nullptr && head_w == mtp_draft->src && n_outputs == 1) {
+        // --spec-draft-mtp-vocab wins over the file's d2t trim: this context drafts over a row subset of the head it
+        // scores with and scatters its logits into a full-vocab row of -inf.  ONE scatter per graph -- the d2t
+        // scatter below is skipped here, or the logits would be scattered twice from two different widths.  Only the
+        // draft changes; the target still verifies against the full vocabulary.
+        GGML_ASSERT(mtp_draft->n_keep == cparams.mtp_draft_vocab);
+        const int64_t n_sel = mtp_draft->head->ne[1];
+        const int64_t n_row = (int64_t) model.vocab.n_tokens();
+        ggml_tensor * sub = build_lora_mm(mtp_draft->head, cur);
+        cur = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_row), -INFINITY);
+        cur = ggml_set_rows(ctx0, cur, ggml_reshape_2d(ctx0, sub, 1, n_sel), mtp_draft->ids);
+        cur = ggml_reshape_2d(ctx0, cur, n_row, 1);
+        cb(cur, "result_output_mtp_vocab", -1);
+    } else {
+        cur = build_lora_mm(head_w, cur);
+        cb(cur, "result_output", -1);
 
-        ggml_tensor * logits = ggml_fill(ctx0,
-                ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
-        cur = ggml_set_rows(ctx0, logits,
-                ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
-                ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
-        cur = ggml_reshape_2d(ctx0, cur, n_vocab_full, n_outputs);
-        cb(cur, "result_output_d2t", -1);
+        if (model.d2t) {
+            const int64_t n_draft_vocab = cur->ne[0];
+            const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
+
+            ggml_tensor * logits = ggml_fill(ctx0,
+                    ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
+            cur = ggml_set_rows(ctx0, logits,
+                    ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
+                    ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
+            cur = ggml_reshape_2d(ctx0, cur, n_vocab_full, n_outputs);
+            cb(cur, "result_output_d2t", -1);
+        }
     }
 
     res->t_logits = cur;

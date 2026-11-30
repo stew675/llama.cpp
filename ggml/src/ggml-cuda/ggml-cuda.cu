@@ -8218,26 +8218,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (op_timing) {
                     CUDA_CHECK(cudaEventRecord(op_ev0[i], cuda_ctx->stream()));
                 }
-                ggml_cuda_gdn_conv_match gm;
-                if (ggml_cuda_gdn_conv_pattern_at_concat(cgraph, i, gm)) {
-                    // Until the SILU the fused kernel WRITES (`conv_out`), not the SSM_CONV it elides: the kernel
-                    // reads x / state while it writes conv_out, so a dep that ends at conv_idx frees x one node
-                    // too early and the allocator hands conv_out (and the SILU in place over it) the block x was
-                    // freed into -- then the kernel's 128-token tiles race, tile k reading what tile k-1 wrote
-                    // as y (issue #407).
-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), gm.conv_out);
-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), gm.conv_out);
-                    if (ggml_tensor * until = ggml_cuda_gdn_conv_norm_hold_until(cgraph, gm)) {
-                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
-                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), until);
-                    }
-                    // the conv + merged gate / beta one launch writes that chain's outputs at the conv
-                    if (ggml_tensor * until = ggml_cuda_gdn_conv_gate_beta_hold_until(cgraph, gm)) {
-                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
-                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), until);
-                        params->add_alloc_dep(params->user_data, gm.conv_out, until);
-                        params->add_alloc_dep(params->user_data, cgraph->nodes[i], until);
-                    }
+
+                const int64_t t_fw = g_cgc_on ? ggml_time_us() : 0;
+                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (t_fw) { const int64_t d = ggml_time_us() - t_fw; g_fwd_us += d; g_fwd_calls++;
+                            const int o = (int) node->op; if (o >= 0 && o < GGML_OP_COUNT) { g_opus[o] += d; g_opn[o]++; } }
+                if (!ok) {
+                    GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
                 if (op_timing) {

@@ -3383,6 +3383,230 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
 
 // A token id cutoff selects common tokens only if ids follow BPE merge order (an earlier merge is a more frequent pair).
 // Check it: the vocab must be BPE, and ids must increase with the rank of the first merge that makes each token.
+static bool mtp_draft_vocab_ids_follow_merge_order(const llama_vocab & vocab, std::string & why) {
+    if (vocab.get_type() != LLAMA_VOCAB_TYPE_BPE) {
+        why = "the tokenizer is not BPE";
+        return false;
+    }
+    const std::vector<std::string> merges = vocab.get_bpe_merges();
+    const int n_vocab = (int) vocab.n_tokens();
+    if (merges.size() < (size_t) n_vocab / 2) {
+        why = format("the tokenizer has only %zu merges for %d tokens", merges.size(), n_vocab);
+        return false;
+    }
+    std::vector<uint8_t> seen((size_t) n_vocab, 0);
+    llama_token prev = -1;
+    size_t n_first = 0;
+    size_t n_out_of_order = 0;
+    for (const std::string & m : merges) {
+        const size_t sp = m.find(' ');
+        if (sp == std::string::npos) {
+            continue;
+        }
+        const llama_token id = vocab.text_to_token(m.substr(0, sp) + m.substr(sp + 1));
+        if (id == LLAMA_TOKEN_NULL || id < 0 || id >= n_vocab || seen[(size_t) id]) {
+            continue;
+        }
+        seen[(size_t) id] = 1;
+        n_first++;
+        // Compare with the PREVIOUS merge-produced id, not with the running maximum: a tokenizer may map an
+        // early merge to a high id (gemma4 maps a few leading-space pieces to 2559xx) and that single peak
+        // would otherwise mark every later id as out of order.  A handful of inverted pairs are tolerated —
+        // they are a rounding error against the ordering, which is what a token-id cutoff needs.
+        if (prev >= 0 && id < prev) {
+            n_out_of_order++;
+        }
+        prev = id;
+    }
+    if (n_first < (size_t) n_vocab / 2 || n_out_of_order > n_first / 100) {
+        why = format("token ids do not follow BPE merge order (%zu of %zu merge-produced tokens out of order)",
+                n_out_of_order, n_first);
+        return false;
+    }
+    return true;
+}
+
+// The same rule applied to an explicit id list.  A d2t-trimmed head's row i is draft token d2t[i], so the subset's
+// ids are the MAPPED ones and a row prefix of that head is not automatically a low-id prefix: check the mapped ids
+// against the merge ranks (the same 1 % tolerance) before the subset may be used.
+static bool mtp_draft_vocab_ids_ranks_monotonic(const llama_vocab & vocab, const std::vector<int64_t> & ids,
+        std::string & why) {
+    if (vocab.get_type() != LLAMA_VOCAB_TYPE_BPE) {
+        why = "the tokenizer is not BPE";
+        return false;
+    }
+    const std::vector<std::string> merges = vocab.get_bpe_merges();
+    const int n_vocab = (int) vocab.n_tokens();
+    if (merges.size() < (size_t) n_vocab / 2) {
+        why = format("the tokenizer has only %zu merges for %d tokens", merges.size(), n_vocab);
+        return false;
+    }
+    std::vector<int32_t> rank((size_t) n_vocab, -1);
+    int32_t next_rank = 0;
+    for (const std::string & m : merges) {
+        const size_t sp = m.find(' ');
+        if (sp == std::string::npos) {
+            continue;
+        }
+        const llama_token id = vocab.text_to_token(m.substr(0, sp) + m.substr(sp + 1));
+        if (id == LLAMA_TOKEN_NULL || id < 0 || id >= n_vocab || rank[(size_t) id] >= 0) {
+            continue;
+        }
+        rank[(size_t) id] = next_rank++;
+    }
+    size_t n_cmp = 0;
+    size_t n_inv = 0;
+    int32_t prev = -1;
+    for (int64_t id : ids) {
+        if (id < 0 || id >= n_vocab) {
+            why = format("a mapped id (%lld) is outside the vocabulary", (long long) id);
+            return false;
+        }
+        const int32_t r = rank[(size_t) id];
+        if (r < 0) {
+            continue; // a special token no merge produces: it has no frequency to be monotonic about
+        }
+        n_cmp++;
+        if (prev >= 0 && r < prev) {
+            n_inv++;
+        }
+        prev = r;
+    }
+    if (n_cmp < ids.size() / 2 || n_inv > n_cmp / 100) {
+        why = format("the mapped ids do not follow BPE merge order (%zu of %zu out of order)", n_inv, n_cmp);
+        return false;
+    }
+    return true;
+}
+
+std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(int32_t n_keep, bool shared_target_head) const {
+    const ggml_tensor * out = output;
+    // probe contexts (common_fit_params) use a model with unallocated weights: no subset
+    if (n_keep <= 0 || out == nullptr || out->buffer == nullptr || out->data == nullptr) {
+        return nullptr;
+    }
+    // only the MTP graphs that were taught the subset use it, and only when they score with the model LM head:
+    // qwen35/qwen35moe/qwen4exp (their nextn block or the borrowed target head), and gemma4-assistant, whose
+    // `output` is its own tied token embedding
+    const bool own_head_always = arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP &&
+            arch != LLM_ARCH_GEMMA4 && !own_head_always) {
+        LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d ignored: not supported for this model\n", __func__, n_keep);
+        return nullptr;
+    }
+    // The nextn checks apply to a model whose own MTP block scores with this head.  They are skipped for a
+    // shared-NextN target (it owns no MTP block, n_layer_nextn == 0, so the layers[n_layer()] access would read
+    // past its layer array; the consumer there is the sidecar's graph, checked against src) and for
+    // gemma4-assistant, whose layer array has exactly n_layer() entries and no nextn sub-struct at all.
+    if (!own_head_always && !shared_target_head && (hparams.n_layer_nextn == 0 ||
+            layers[hparams.n_layer()].nextn.shared_head_head != nullptr)) {
+        LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d ignored: not supported for this model\n", __func__, n_keep);
+        return nullptr;
+    }
+    const int n_vocab = (int) vocab.n_tokens();
+    // A file that carries `d2t` ships an ALREADY TRIMMED head: `output` has d2t->ne[0] rows and row i is draft
+    // token d2t[i] (upstream's load_arch_tensors sets n_vocab_out from the table).  The subset is then a row prefix
+    // of THAT head and its scatter ids are the mapped token ids, so the cutoff is against the head's row count.
+    const bool    d2t_trimmed = d2t != nullptr && out->ne[1] > 0 && d2t->ne[0] == out->ne[1] && out->ne[1] < n_vocab;
+    const int64_t n_rows      = out->ne[1];
+    if (n_keep >= n_rows) {
+        return nullptr;
+    }
+
+    const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(out->buffer);
+
+    // the lock covers the build, so that contexts created at the same time with the same n_keep share one subset
+    std::lock_guard<std::mutex> lock(pimpl->mtp_draft_mutex);
+
+    auto & cache = pimpl->mtp_draft_cache;
+    for (auto it = cache.begin(); it != cache.end(); ) {
+        it = it->second.expired() ? cache.erase(it) : std::next(it);
+    }
+    const auto key = std::make_pair(n_keep, buft);
+    if (auto it = cache.find(key); it != cache.end()) {
+        return it->second.lock();
+    }
+
+    std::string why;
+    std::vector<int64_t> ids;      // the token id each selected row scatters to
+    std::vector<int64_t> rows;     // the HEAD ROW each selected row is copied from
+    ids.reserve(n_vocab);
+    rows.reserve(n_vocab);
+    if (d2t_trimmed) {
+        // the first n_keep DRAFT rows of the trimmed head, scattered to the token ids the table names.  A
+        // control/user-defined token is draftable on this arm only when the file's own draft rows contain it --
+        // the head has no row to copy otherwise (the census line says which arm ran).
+        std::vector<int64_t> map((size_t) n_rows);
+        ggml_backend_tensor_get(d2t, map.data(), 0, map.size() * sizeof(int64_t));
+        for (int64_t r = 0; r < n_keep; ++r) {
+            ids.push_back(map[(size_t) r]);
+            rows.push_back(r);
+        }
+        if (!mtp_draft_vocab_ids_ranks_monotonic(vocab, ids, why)) {
+            LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d declined on a d2t-trimmed head: %s\n", __func__, n_keep, why.c_str());
+            return nullptr;
+        }
+    } else {
+        if (!mtp_draft_vocab_ids_follow_merge_order(vocab, why)) {
+            LLAMA_LOG_ERROR("%s: mtp_draft_vocab = %d ignored: %s\n", __func__, n_keep, why.c_str());
+            return nullptr;
+        }
+        for (int t = 0; t < n_vocab; ++t) {
+            const int attr = (int) vocab.token_get_attr(t);
+            if (t < n_keep || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
+                ids.push_back(t);
+                rows.push_back(t);
+            }
+        }
+    }
+    const int64_t n_sel = (int64_t) ids.size();
+    if (n_sel >= n_rows) {
+        return nullptr;
+    }
+    const size_t row_bytes = out->nb[1];
+    std::vector<uint8_t> host((size_t) n_sel * row_bytes);
+    for (size_t j = 0; j < ids.size(); ) {
+        size_t k = j;
+        while (k + 1 < ids.size() && rows[k + 1] == rows[k] + 1) {
+            k++;
+        }
+        ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) rows[j] * row_bytes, (k - j + 1) * row_bytes);
+        j = k + 1;
+    }
+
+    auto res = std::make_shared<llama_mtp_draft_vocab>();
+    res->n_keep     = n_keep;
+    res->src        = out;
+    res->d2t_mapped = d2t_trimmed;
+    res->member.assign(((size_t) n_vocab + 7) / 8, 0);
+    for (int64_t id : ids) {
+        res->member[(size_t) id >> 3] |= (uint8_t) (1u << (id & 7));
+    }
+
+    ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
+    res->ctx.reset(ggml_init(ip));
+    res->head = ggml_new_tensor_2d(res->ctx.get(), out->type, out->ne[0], n_sel);
+    res->ids  = ggml_new_tensor_1d(res->ctx.get(), GGML_TYPE_I64, n_sel);
+    ggml_format_name(res->head, "mtp_draft_head_%d", n_keep);
+    ggml_format_name(res->ids,  "mtp_draft_ids_%d",  n_keep);
+    res->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(res->ctx.get(), buft));
+    if (!res->buf) {
+        LLAMA_LOG_ERROR("%s: mtp_draft_vocab = %d: buffer allocation failed, drafting over the full vocabulary\n", __func__, n_keep);
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(res->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(res->head, host.data(), 0, host.size());
+    ggml_backend_tensor_set(res->ids, ids.data(), 0, ids.size() * sizeof(int64_t));
+
+    LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d: MTP draft head uses %lld of %lld rows (%.2f MiB of %s, %s)%s\n", __func__, n_keep,
+                   (long long) n_sel, (long long) n_rows, (double) (n_sel * row_bytes) / 1048576.0, ggml_type_name(out->type),
+                   ggml_backend_buft_name(buft),
+                   d2t_trimmed ? ", mapped through the file's d2t table" : "");
+
+    cache[key] = res;
+    return res;
+}
+
 float llama_model::get_yarn_attn_factor(const llama_cparams & cparams) const {
     auto get_mscale = [](float scale, float mscale) {
         return scale <= 1.0f ? 1.0f : (0.1f * mscale * logf(scale) + 1.0f);
@@ -3436,6 +3660,17 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
+// The MTP drafter's KV window policy (see llama-ext.h).  `req` is the request: -1 = `auto` (the policy),
+// 0 = off (a full `-c` draft cache), N = N cells per sequence (floored at one batch).
+//
+// `auto` is THE CAP OR NOTHING.  The cap (65536 cells, one draft layer, ~1 GiB of a 27B at `-c 262144`) is where
+// the window stops buying anything: at or above the context the drafter works over it changes no draft, and every
+// cell below it that the window masks is a decode cost -- 7-9 % when the request is deeper than the window.
+// A window that would have to be SMALLER than the cap is therefore declined instead of granted: it saves at
+// most one batch of cells per sequence and guarantees the draft the drafter's oldest cells are gone.  The
+// pre-r246 policy took `n_ctx_seq/4` clamped to [32768, 65536], which at `-c 131072` picked 32768 -- a quarter
+// of the context, i.e. below the depth a 62k request reaches -- and cost 8 % of decode on BOTH builds
+// (issue #293, measured 2026-11-10: 55.14 t/s at a 32768 window against 59.81 with the window off).
 uint32_t llama_spec_draft_window_cells(uint32_t n_ctx_seq, uint32_t n_ubatch, int32_t req) {
     if (n_ctx_seq == 0 || req == 0) {
         return 0;

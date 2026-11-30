@@ -346,6 +346,8 @@ struct common_params_model {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    int32_t n_min_adaptive = 3; // minimum adaptive MTP draft depth (the default cold start is three steps below --spec-draft-n-max, bounded by this floor)
+    int32_t n_start        = 0; // explicit initial adaptive MTP draft depth; 0 = the default (clamped to [n_min_adaptive, n_max])
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
@@ -362,9 +364,22 @@ struct common_params_speculative_draft {
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
 
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
+    // `--spec-draft-n-cpu-moe N`: see `common_params::n_cpu_moe`
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    bool cache_type_k_set = false;
+    bool cache_type_v_set = false;
+
+    // MTP only: draft over token ids < N plus control tokens (0 = full vocabulary)
+    int32_t mtp_vocab = 0;
+
+    // MTP only (`--spec-draft-kv-window`): the draft context's KV window in CELLS per sequence.
+    // -1 = `auto` (the cap or nothing), 0 = a full `-c` draft cache, N = N cells.  The delivery's own option
+    // (formerly the LLAMA_SPEC_DRAFT_WINDOW env var, which r246 removed).
+    // DEFAULT 0 since r247: a window below the depth the request reaches costs decode (measured -9.7 % of
+    // MTP decode on a tensor split at 105k tokens), and the default path must not carry a placement
+    // decision.  `auto` and `N` are a conscious opt-in; see benchmarks/mtp-draft-window-depth.md.
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;

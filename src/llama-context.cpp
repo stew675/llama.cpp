@@ -1198,6 +1198,7 @@ llama_context::llama_context(
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
             const int32_t n_req = params.mtp_draft_vocab;
             if (n_req > 0) {
+                mtp_draft = model.mtp_draft_vocab_get(n_req);
                 if (mtp_draft == nullptr && model.output == nullptr && !model.no_alloc() && cparams.ctx_other != nullptr) {
                     // shared-NextN sidecar (nextn_shared_target_tensors): this draft owns no LM head and its graph scores
                     // with the head it borrows from the target model (see qwen4exp.cpp) - build the subset from that same
@@ -1841,6 +1842,10 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    ev_h_nextn_written_synced = true;
+    if (cparams.ctx_state_src != nullptr) {
+        cparams.ctx_state_src->ev_h_nextn_read_recorded = false;
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2492,6 +2497,7 @@ bool llama_context::h_nextn_dev_alloc() {
         buf_h_nextn_dev.reset();
         ctx_h_nextn_dev.reset();
         ev_h_nextn_written_recorded = false;
+        ev_h_nextn_written_synced   = false;
         ev_h_nextn_read_recorded    = false;
     };
 
@@ -2530,6 +2536,7 @@ bool llama_context::h_nextn_dev_alloc() {
     if (!buf_h_nextn_dev) {
         return fail("failed to allocate the h_nextn device buffer");
     }
+    ggml_backend_buffer_set_usage(buf_h_nextn_dev.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
 
     if (!ev_h_nextn_written) {
         ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
@@ -2566,10 +2573,13 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
-    if (ev_h_nextn_written_recorded) {
-        ggml_backend_event_synchronize(ev_h_nextn_written.get());
-    } else {
-        synchronize();
+    if (!ev_h_nextn_written_synced) {
+        if (ev_h_nextn_written_recorded) {
+            ggml_backend_event_synchronize(ev_h_nextn_written.get());
+            ev_h_nextn_written_synced = true;
+        } else {
+            synchronize();
+        }
     }
     ggml_backend_tensor_get(h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
@@ -2582,6 +2592,7 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     // a reader may still read these rows
     if (ev_h_nextn_read_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
+        ev_h_nextn_read_recorded = false;
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
@@ -3720,10 +3731,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
-        } else {
-            state_src->synchronize();
+        if (!state_src->ev_h_nextn_written_synced) {
+            if (state_src->ev_h_nextn_written_recorded) {
+                const bool is_metal = state_backend != nullptr &&
+                    strncmp(ggml_backend_name(state_backend), "Metal", 5) == 0;
+                if (state_backend && !is_metal) {
+                    ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+                } else {
+                    ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+                    state_src->ev_h_nextn_written_synced = true;
+                }
+            } else {
+                state_src->synchronize();
+            }
         }
     }
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
@@ -4000,6 +4020,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
+        ev_h_nextn_written_synced   = false;
     }
     if (state_src) {
         if (state_backend) {

@@ -655,6 +655,7 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_written;
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
+    bool ev_h_nextn_written_synced   = false;
     bool ev_h_nextn_read_recorded    = false;
 
     // keep copies of the per-sequence memory on the device
