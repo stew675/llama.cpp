@@ -684,6 +684,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_FLASH_ATTN_QSA:
             // the CPU reference implements the mask form only; the derived-visibility form
             // (cell_vis/q_vis, src[5]/src[6]) is CUDA-only and aborts here.  Refuse it so the
+            // graph builder's supports_op probe (qsa_derived_vis_supported) and the scheduler
             return op->src[5] == nullptr;
         default:
             return true;

@@ -136,10 +136,13 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         if (NOT MMA_SRCS)
             message(FATAL_ERROR "FlashAttention: no mma instance TUs for ${COMBINATION}")
         endif()
+        list(APPEND SRCS ${MMA_SRCS})
+        # the delivery's RDNA4 band variants (the band's own 64-column block, and the q8_0
         # fetch-ahead kernels), each its own TU
         list(APPEND SRCS ${BAND_SRCS})
     endforeach()
 
+    # the padded GQA-6 fold: an INSTANTIATION of its own (T-35), not a copy of the tile kernel
     list(APPEND SRCS ${GQA6_SRCS})
 
     set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)

@@ -1710,6 +1710,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             }
         }
         if (has_none_axis) {
+            // a PER_DEVICE operand (block 0300's MoE amax factor) has MIRRORED's per-backend extents but its own
+            // value, so it is compatible with a single-device tensor exactly like a MIRRORED one -- the result
             // stays on that device and the device's own factor is what the elementwise op applies.
             GGML_ASSERT(all_axes_none_or_mirrored);
             if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) {
@@ -2868,6 +2870,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             size_t j_single = n_bufs;
             for (size_t j = 0; j < n_bufs; j++) {
                 if (split_state.ne[j] != 0) {
+                    GGML_ASSERT(j_single == n_bufs && "split state: SPLIT_AXIS_NONE names more than one device");
                     j_single = j;
                 }
             }

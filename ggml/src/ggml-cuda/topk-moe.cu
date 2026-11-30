@@ -656,6 +656,7 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
             GGML_ASSERT(false && "fatal error");
     }
 // from below, op param 0) or, since upstream 51ab45e3c, SCALE with scale 1 whose bias is ADDED
+// (DeepSeek-V4.1 / Inkling 2).  Both are read here, so the fused kernel's denominator is the unfused
 static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
     float norm_bias = 0.0f;
             norm_bias = ggml_get_op_params_f32(denom, 1);

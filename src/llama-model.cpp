@@ -422,6 +422,7 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
             // device holds a complete row, so each one pools its own slice and the factor differs per device
             // -- which is exactly the per-device scalar the relaxed mode admits.  Every OTHER row of
             // llm_arch_supports_sm_tensor() is refused for a reason the relaxed mode does not touch (ALiBi, a
+            // state tensor with no split state, an unsupported fused op), so it is refused there too: without
             // the one rule it was added for.  `llm_arch_mmid_down_bf16()` is the amax set.
         }
     }
@@ -2168,6 +2169,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         }
 
         // the rotation blocks of the inputs of ffn_down, attn_output and ssm_out would straddle the device slices,
+        // and the sign vectors and the grouped GDN head order of ssm_out have no tensor split state.
         // equality would let the relaxed mode through to the meta backend's
         // GGML_ASSERT(split_state.ne[j] % div == 0) -- the abort this gate exists to prevent.  See
         }

@@ -87,6 +87,8 @@ struct kq_derived_t {
     const int * cell_pos; // per KV cell: INT32_MIN = always dropped (empty cell, or another sequence's)
     const int * tok_lo;   // per query token: inclusive lower bound of the visible position range
     const int * tok_hi;   // per query token: inclusive upper bound
+// upstream 94a1e4b72 typed the kernel signature (Q as float2*, mask as half*, sinks as float*) and
+// renamed the strides nb* -> s*; the delivery's extra operands (the half2 Q view, the kq block map, the
 // derived mask, the native-K/V selectors and the KV-chunk partial contract) ride after them.
 struct fattn_bias_indexed {
     const float   * bias;
@@ -1113,6 +1115,7 @@ struct flash_attn_load_tile_impl;
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob_check, use_sparse, KV_indirection, use_swizzle, half2, half2> {
             const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
         constexpr int cpy_nb = 16;
         constexpr int cpy_ne = cpy_nb / 4;
 
@@ -1120,6 +1123,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
         static_assert(!oob_check || use_sparse, "OOB check not compatible with cp_async");
         static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
         static_assert((J/2) % cpy_ne == 0, "bad J");
+        GGML_UNUSED(indices);
 
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
         const int chunks_per_row = D2 / cpy_ne;
@@ -1166,11 +1170,14 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, half2, half2> {
             const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        // tile family's F16 loader, and the tile kernel has always staged with the target's widest
         constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
         constexpr int cpy_ne = cpy_nb / 4;
 
         static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
         static_assert((J/2) % cpy_ne == 0, "bad J");
+        GGML_UNUSED(indices);
 
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
         const int chunks_per_row = D2 / cpy_ne;
@@ -1237,12 +1244,14 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, half2, float> {
             const half2 * const __restrict__ KV, float * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
         constexpr int cpy_nb = 16;
         constexpr int cpy_ne = cpy_nb / 4;
         constexpr int h2_per_chunk = cpy_ne / 2;
 
         static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
         static_assert(J % cpy_ne == 0, "bad J");
+        GGML_UNUSED(indices);
 
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
         const int chunks_per_row = D2 / h2_per_chunk;
@@ -1325,6 +1334,9 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                 const __align__(16) nv_bfloat162 zero[cpy_ne] = {{0.0f, 0.0f}};
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+
+                    const int64_t i_KV = KV_indirection ? (indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i) : k_VKQ_0 + i;
                     ggml_cuda_memcpy_1<cpy_nb>(
                         tile_KV + i*stride_tile + k*cpy_ne,
                         !oob_check || i < i_sup ? KV + i_KV*stride_KV + k*cpy_ne : zero);
@@ -1336,6 +1348,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 };
 
 // BF16 source rows with F16-math tiles: the conversion is done per 16-byte chunk, in registers, so
+// the tile buffer keeps the half2 layout the rest of the kernel expects (the delivery's
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, nv_bfloat162, half2> {
     static __device__ __forceinline__ void load(
         constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
@@ -1359,6 +1372,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     const __align__(16) nv_bfloat162 zero[cpy_ne] = {{0.0f, 0.0f}};
                     __align__(16) nv_bfloat162 tmp[cpy_ne];
                     __align__(16) half2 tmp_h2[cpy_ne];
+                    const int64_t i_KV = KV_indirection ? (indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i) : k_VKQ_0 + i;
                     ggml_cuda_memcpy_1<cpy_nb>(tmp, !oob_check || i < i_sup ?
                         KV + i_KV*stride_KV + k*cpy_ne : zero);
 #pragma unroll
@@ -2053,6 +2067,7 @@ static __global__ void flash_attn_q_to_half2(
 }
 
 // T_K_stride / T_V_stride are upstream 94a1e4b72's: the strides are passed divided by the element size
+// of the type the kernel reads, so a typed instance carries its own scale.  force_split (the delivery's)
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride, bool force_split = false>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
@@ -2114,6 +2129,8 @@ void launch_fattn(
     // skipped for that operand.  The predicates are shared with
     // ggml_cuda_flash_attn_ext_get_alloc_size, which sizes the node's scratch, so the two cannot
     // disagree on whether the scratch exists.
+    // The kernel's own native reading capability per operand (D104: it is a property of the typed
+    // (ggml_cuda_fattn_kv_native_type: type, block-contiguous rows, head width, the env gate).  A
     // F16 conversion -- so the node's scratch (ggml_cuda_flash_attn_ext_get_alloc_size, which asks the
     // same question through ggml_cuda_fattn_type_pair_compiled) is always reserved when it is used.
     // FATTN_KV_NATIVE_PER_OPERAND keeps the untyped caller's meaning: the operand decides.
@@ -2926,6 +2943,8 @@ void launch_fattn(
                 FATTN_KV_NATIVE_NONE, FATTN_KV_NATIVE_NONE,
                 part_meta, (int) k0,
                 // wip/fa-stage-chunking is MMA-prefill only and an indexed-bias op is dispatched to the
+                // tile or vec kernel (fused bias the MMA kernel does not implement), so a chunked launch
+                // never carries a bias -- the kernel ignores it (GGML_UNUSED(bias)).
             CUDA_CHECK(cudaGetLastError());
 
             sk_fold(ntiles_kv_c, nblocks, part, chunk_fix.ptr, part_meta);

@@ -4346,6 +4346,7 @@ struct test_hc_combine : public test_case {
 };
 
 // GGML_OP_HC_COMBINE -> GGML_OP_HC_MIX as one whole graph: the combine+norm fusion the qwen4exp band runs
+// by default (ggml_cuda_hc_combine_mix_try_fuse, GGML_CUDA_FUSE_HC_COMBINE_MIX).  The fused kernel writes the
 // combine result and the mixer's grouped norm in one launch, so the pair needs its own case: a single-op
 // HC_COMBINE case cannot reach it, and the fusion is default-on.  Both weight classes have their own kernel
 // (hc_mix_combine_rms_gamma for BF16, hc_mix_combine_rms_gamma_q8 for Q8_0), so both are gated here: the BF16 arm
@@ -12550,6 +12551,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int inject : {1, 2}) {
             test_cases.emplace_back(new test_hc_mix(512, 4, 64, nt, inject));
             test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, inject));
+            // Qwen4-35B-A3B: n_embd 2048, low rank 256 -> 8 Q8 blocks per up row, rpb_up 8.  That is the shape the
+            // fused up+collapse path admits beside Flash-Next's 320 (r432), and its own oracle: the generic path it
+            // must reproduce is hc_mix_up_silu_dot<8, 8> + collapse.
+            test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, inject));
         }
         // BF16 hc weights (Flash-Next GSQ-RCO): the CUDA fused arm exists only at hc_lr == 320
         test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, 1, GGML_TYPE_BF16));
@@ -12574,6 +12579,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nt : {1, 2, 3, 5, 8}) {
         test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, nt, 1));
         test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, nt, 1, GGML_TYPE_Q8_0));
+        // the low-rank-256 pair (Qwen4-35B-A3B): the same whole-graph fusion over the up path's 256 admission
+        test_cases.emplace_back(new test_hc_combine_mix(2048, 4, 256, nt, 1, GGML_TYPE_Q8_0));
     }
     test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, 5, 0));
     test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, 5, 0, GGML_TYPE_Q8_0));
@@ -16280,6 +16287,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 128, 64,   4, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1, 1));
     // upstream's GET_ROWS(n_slots) fused-cache shapes: K == 1 (the delivery's form at its default
+    // single state) and the state read through a non-zero slot index
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, /*K=*/1, false, /*n_slots=*/4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, /*K=*/1, false, /*n_slots=*/4));
 
@@ -16418,6 +16426,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t nt : {1, 2, 3, 4, 5, 8}) {
         test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, 1));
         test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, 1, GGML_TYPE_BF16));
+        // Qwen4-35B-A3B's shape: n_embd 2048, low rank 256, the up+collapse admission added at r432
+        test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, 1));
     }
 
     // HC_COMBINE at the same shapes, broadcast (decode) and per-token (verify) block_out/inject

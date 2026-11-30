@@ -277,7 +277,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 // ggml_cuda_flash_attn_ext_has_mask() lives in fattn-common.cuh since r268: the tile and band
 // launchers ask the same predicate as the kernel chooser and this dispatch (see its comment there).
 
+// FA ncols2, so nothing that reads the decision can drift from the kernel the dispatch launches.
 // Its body is the union -- upstream's rule (the GQA optimisation's group split, capped by head size)
+// The RDNA band-WMMA cases are NOT a ncols2 value -- they choose a per-(head, geometry) instantiation
 static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * KQV     = dst;
     const ggml_tensor * Q       = dst->src[0];
@@ -657,6 +659,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     if (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
         static bool warned = false;
         if (!warned) {
+            GGML_LOG_WARN("%s: no FlashAttention MMA kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
                 __func__, ggml_type_name(type_K), ggml_type_name(type_V), ggml_type_name(type_K), ggml_type_name(type_V));
             warned = true;
         }
@@ -845,6 +848,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * kv_rows = dst->src[5];
 
     // A bias is legal here only in the INDEXED form: upstream's `set_bias` also expresses a dense K*Q
+    // bias, which no kernel of this backend implements (its own set_bias_validate refuses the dense
+    // form outright), so the dense case is refused at the chooser rather than reaching a kernel.
     if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
         return BEST_FATTN_KERNEL_NONE;
     }
@@ -935,7 +940,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // the tile and vec kernels implement the indexed bias, the mma kernel does not
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        // The delivery's tile kernel reads K/V natively for a q8_0/bf16 cache (and the vec kernel reads
         // the cache type it was instantiated for); neither follows a rows list, which is the delivery's
+        // long-standing split -- without a bias, kv_rows goes to the MMA kernel or nowhere.  A biased op
         // carrying rows (dst->src[5]) is therefore refused here rather than served by an unmeasured
         // arm: the op takes the CPU backend (ggml_cuda_flash_attn_ext_supported -> false), exactly as a
         // rows op with no MMA arm does.  The combination is an opt-in one (LLAMA_KV_ROWS_DISABLE=0) no
@@ -1132,6 +1139,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // Cost, measured 3x gfx1201, q8_0 KV: tg128 -0.5..-0.9%, pp512 -0.2% (within noise on the
     // 4B, -0.2% on the 27B); MTP acceptance is bit-identical (the verify widths did not move).
     // the DKQ = 576 tile dispatch takes ncols2 = 16 (ratio % 16) or ncols2 = 4 (ratio % 4) and has no
+    // selection must report it unsupported instead of picking the tile kernel.
     return tile_kernel;
 }
 
@@ -1167,6 +1175,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         } break;
         case BEST_FATTN_KERNEL_MMA_F16: {
             // V4 / block 15: a q8_0 (dequantized) or bf16 (converted) K/V cache is read natively by
+            // the kernel's typed arm, so the F16 staging copy (and the whole-cache conversion pass) is
             // into THIS scratch, so the scratch must exist for both operands then.  Getting that wrong
             // is a write past the node's allocation: the sentinel clobber the 7581-case
             const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));

@@ -3599,6 +3599,7 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
     // upstream 679d8677b's shape (one host io, the ON_DEVICE switch inside the try, a throw instead of
+    // the GGML_ASSERT); the delivery's `this` (its state-staging hook) is kept on both ctors
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size, this);
 
     try {
