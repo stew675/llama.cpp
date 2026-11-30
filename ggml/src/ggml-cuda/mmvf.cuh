@@ -21,3 +21,5 @@ void ggml_cuda_op_mul_mat_vec_f(
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
 bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, int cc, int warp_size, int64_t ne11, bool mul_mat_id);
+// mul_mat_vec_f's block size for a row of ncols values (the launch's own picker)
+int64_t ggml_cuda_mmvf_block_size(int64_t ncols, int cc, int warp_size);

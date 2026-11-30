@@ -1711,7 +1711,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             }
         }
         if (has_none_axis) {
-            // if at least one NONE, then all other sources must be NONE with same dev or MIRRORED:
             // if at least one NONE, then all other sources must be NONE with same dev, MIRRORED or PER_DEVICE:
             // a PER_DEVICE operand (block 0300's MoE amax factor) has MIRRORED's per-backend extents but its own
             // value, so it is compatible with a single-device tensor exactly like a MIRRORED one -- the result
@@ -2966,6 +2965,7 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
                     const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                     ggml_backend_tensor_get(simple_tensor, data, offset, size);
                     break;
+                    GGML_ASSERT(j_single == n_bufs && "split state: SPLIT_AXIS_NONE names more than one device");
                     j_single = j;
                 }
             }

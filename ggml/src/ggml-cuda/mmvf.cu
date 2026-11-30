@@ -2,6 +2,7 @@
 #include "common.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
+#include "hc-mix.cuh"
 #include "fusion-predicates.cuh"   // ggml_cuda_sigmoid_mul_add_fusable (F2, shared with unary.cu)
 
 #include "mmb.cuh"
@@ -15,6 +16,25 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
 #else
     return make_float2(ggml_cuda_cast<float>(x[2*col2]), ggml_cuda_cast<float>(x[2*col2 + 1]));
 #endif
+}
+
+// mul_mat_vec_f's block size for a row of ncols values: the fewest iterations of 2 values per thread, up to 256 threads
+// (128 on AMD before RDNA1).  Also replayed by hc-mix.cu's shared-expert gate fold, which must match this launch.
+int64_t ggml_cuda_mmvf_block_size(const int64_t ncols, const int cc, const int warp_size) {
+    int64_t block_size_best = warp_size;
+    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
+    int64_t max_block_size  = 256;
+    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
+        max_block_size = 128;
+    }
+    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
+        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
+        if (niter < niter_best) {
+            niter_best      = niter;
+            block_size_best = block_size;
+        }
+    }
+    return block_size_best;
 }
 
 // unary.cu's op_sigmoid, for the shared-expert gate epilogue
@@ -692,19 +712,8 @@ void launch_mul_mat_vec_f_cuda(
     const int device = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
 
-    int64_t block_size_best = warp_size;
-    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
-    int64_t max_block_size  = 256;
-    if(ggml_cuda_info().devices[device].cc > GGML_CUDA_CC_OFFSET_AMD && ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_RDNA1) {
-        max_block_size = 128;
-    }
-    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
-        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
-        if (niter < niter_best) {
-            niter_best      = niter;
-            block_size_best = block_size;
-        }
-    }
+    const int64_t block_size_best = ggml_cuda_mmvf_block_size(ncols, ggml_cuda_info().devices[device].cc, warp_size);
+    const int64_t niter_best      = (ncols + 2*block_size_best - 1) / (2*block_size_best);
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
@@ -1606,6 +1615,10 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
     };
     if (!disjoint(add, y) || !disjoint(add, w)) {
         return 0;
+    }
+    // qwen4exp: the ADD is the block_out of a fused combine+mix, which computes it instead (hc-mix.cu)
+    if (const int n_fold = ggml_cuda_hc_shexp_fold_try_fuse(ctx, cgraph, i)) {
+        return n_fold;
     }
     ggml_cuda_mm_fusion_args_device sa{};
     sa.sma_x      = (const float *) x->data;

@@ -68,6 +68,7 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
 // need_f16_V and the allocator's scratch sizing can keep asking ggml_cuda_fattn_tile_type: it is still
 // the one function that says which type BOTH operands are converted to, so the instance it names is
 // always a DIAGONAL pair <type, type>.  (The instance set carries the whole 9x9 product -- the generator
+// family: the tile kernel reads one K/V type.  optional/0101 does the same.)
 //
 // A pair with no compiled instance (a starved GGML_CUDA_FA_QUANTS) falls back to f16-f16 with the
 // launcher converting, exactly like the vec family.
@@ -102,6 +103,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
         static bool warned = false;
         if (!warned) {
             GGML_LOG_WARN("%s: no FlashAttention tile kernel compiled for K/V type %s, converting K and V to f16 instead (slow). "
+                "Add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
                 __func__, ggml_type_name(tile_type), ggml_type_name(tile_type), ggml_type_name(tile_type));
             warned = true;
         }

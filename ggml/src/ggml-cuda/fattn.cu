@@ -675,6 +675,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     if (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
         static bool warned = false;
         if (!warned) {
+            GGML_LOG_WARN("%s: no FlashAttention MMA kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
+                "Add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
+                __func__, ggml_type_name(type_K), ggml_type_name(type_V), ggml_type_name(type_K), ggml_type_name(type_V));
             warned = true;
         }
     }

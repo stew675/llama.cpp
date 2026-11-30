@@ -1403,6 +1403,9 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                 const __align__(16) nv_bfloat162 zero[cpy_ne] = {{0.0f, 0.0f}};
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+
+                    const int64_t i_KV = KV_indirection ? (indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i) : k_VKQ_0 + i;
                     ggml_cuda_memcpy_1<cpy_nb>(
                         tile_KV + i*stride_tile + k*cpy_ne,
                         !oob_check || i < i_sup ? KV + i_KV*stride_KV + k*cpy_ne : zero);
@@ -1442,6 +1445,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     const __align__(16) nv_bfloat162 zero[cpy_ne] = {{0.0f, 0.0f}};
                     __align__(16) nv_bfloat162 tmp[cpy_ne];
                     __align__(16) half2 tmp_h2[cpy_ne];
+                    const int64_t i_KV = KV_indirection ? (indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i) : k_VKQ_0 + i;
                     ggml_cuda_memcpy_1<cpy_nb>(tmp, !oob_check || i < i_sup ?
                         KV + i_KV*stride_KV + k*cpy_ne : zero);
 #pragma unroll

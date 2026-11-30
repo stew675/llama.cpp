@@ -29,9 +29,10 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
-#include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fattn-qsa.cuh"
+#include "ggml-cuda/indexer-topk.cuh"
 #include "ggml-cuda/kv-pool.cuh"
+#include "ggml-cuda/indexer-score.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/gdn-conv.cuh"
 #include "ggml-cuda/gdn-conv-store.cuh"
@@ -78,6 +79,8 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
+#include "ggml-cuda/hc-mix.cuh"
+#include "ggml-cuda/hyperconn.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -630,7 +633,6 @@ static ggml_cuda_device_info ggml_cuda_init() {
     int physical_share_count[GGML_CUDA_MAX_DEVICES] = {};
     GGML_ASSERT(info.device_count == 0 || info.physical_device_count > 0);
     for (int id = 0; id < info.device_count; ++id) {
-        info.devices[id].physical_device = id % info.physical_device_count;
         info.devices[id].physical_device = served_ids[id % info.physical_device_count];
         info.devices[id].virtual_index  = physical_share_count[info.devices[id].physical_device]++;
     }
@@ -652,7 +654,6 @@ static ggml_cuda_device_info ggml_cuda_init() {
     int64_t total_vram = 0;
     for (int id = 0; id < info.physical_device_count; ++id) {
         cudaDeviceProp prop;
-        CUDA_CHECK(cudaGetDeviceProperties(&prop, id));
         CUDA_CHECK(cudaGetDeviceProperties(&prop, served_ids[id]));
         total_vram += prop.totalGlobalMem;
     }
@@ -728,7 +729,6 @@ static ggml_cuda_device_info ggml_cuda_init() {
 
         int device_vmm = 0;
 
-#if defined(GGML_USE_VMM)
         // r42 (OPEN 2): detect VMM support whenever the platform exposes the entry points, not only when
         // the workspace pool opts into VMM (GGML_USE_VMM / GGML_HIP_NO_VMM=OFF).  The compute-buffer VMM
         // pool is independent of that switch and must be able to see the capability on a default HIP
@@ -746,7 +746,6 @@ static ggml_cuda_device_info ggml_cuda_init() {
             alloc_prop.location.id = physical_id;
             CU_CHECK(cuMemGetAllocationGranularity(&info.devices[id].vmm_granularity, &alloc_prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
         }
-#endif // defined(GGML_USE_VMM)
 #endif // defined(GGML_USE_VMM) || defined(GGML_USE_HIP)
         info.devices[id].vmm = !!device_vmm;
 
@@ -779,7 +778,9 @@ static ggml_cuda_device_info ggml_cuda_init() {
         info.devices[id].integrated = force_no_integrated ? false : prop.integrated;
 #else
         info.devices[id].integrated = false; // Temporarily disabled due to issues with corrupted output (e.g. #15034)
-        info.devices[id].type       = prop.integrated ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
+#endif
+        // the cached type follows the same forced value as `integrated` (see the fork divergence above):
+        // a `GGML_FORCE_NO_INTEGRATED` run must not still be classified as an IGPU
         info.devices[id].nsm        = prop.multiProcessorCount;
         info.devices[id].smpb       = prop.sharedMemPerBlock;
         info.devices[id].warp_size  = prop.warpSize;
@@ -876,13 +877,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
     // CUBLAS_CHECK(cublasLoggerConfigure(1, 1, 0, nullptr));
 
     if (ggml_cuda_p2p_enabled()) {
-        for (int id = 0; id < info.physical_device_count; ++id) {
+        for (int id = 0; id < GGML_CUDA_MAX_DEVICES; ++id) {
             if (info.physical_to_device[id] < 0) {
                 continue;
             }
             CUDA_CHECK(cudaSetDevice(id));
-            for (int id_other = 0; id_other < info.physical_device_count; ++id_other) {
-                if (id == id_other) {
+            for (int id_other = 0; id_other < GGML_CUDA_MAX_DEVICES; ++id_other) {
+                if (id == id_other || info.physical_to_device[id_other] < 0) {
                     continue;
                 }
                 int can_access_peer;
@@ -6258,9 +6259,15 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
             ggml_cuda_kv_pool(ctx, dst);
             break;
         case GGML_OP_INDEXER_TOPK:
+            ggml_cuda_indexer_top_k(ctx, dst);
+            break;
             break;
         case GGML_OP_INDEXER_SCORE:
+            ggml_cuda_indexer_score(ctx, dst);
+            break;
         case GGML_OP_INDEXER_FILL:
+            ggml_cuda_indexer_fill(ctx, dst);
+            break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
             ggml_cuda_cross_entropy_loss(ctx, dst);
             break;
@@ -6286,7 +6293,10 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
             break;
         case GGML_OP_HC_MIX:
+            ggml_cuda_op_hc_mix(ctx, dst);
+            break;
         case GGML_OP_HC_COMBINE:
+            ggml_cuda_op_hc_combine(ctx, dst);
             break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
@@ -6350,6 +6360,12 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     delete backend;
 }
 
+
+// wip/kv-residency (TODO #118) B-A: the ATTENDANCE POOL's mirror is pinned host memory in a device-carrying
+// buffer type, so the four async tensor copies below must not treat its pointer as device VRAM: a
+// `cudaMemcpyAsync` "H2D" into host memory is not a legal description of the copy, and the "D2H" reads are
+// really host-to-host.  Do them as a host copy, ordered behind the compute stream so a state save cannot read
+// the mirror while a graph is still writing it.  (The pool's own read path never goes through here.)
 static void ggml_cuda_kv_pool_mirror_sync(ggml_backend_cuda_context * cuda_ctx) {
     ggml_cuda_async_input_drain(cuda_ctx->device);
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
@@ -8648,11 +8664,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->type == GGML_TYPE_F32;
         case GGML_OP_HC_MIX:
             if (op->src[2]->type == GGML_TYPE_BF16) {
-                // the BF16 arm replays the K = 320 mmvf block (hc_lr == 320); other low-ranks
-                // take the unfused chain rather than aborting in the kernel
+                // the BF16 arm replays the mmvf block for K = hc_lr (320 or 256) at n_embd >= 1024 and
+                // hc_dim % 512 == 0 (the chain's rms and down blocks); other shapes take the unfused chain
                 return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                     op->src[3]->type == GGML_TYPE_BF16 && op->src[0]->ne[1] == 4 &&
-                    op->src[2]->ne[1] == 320 && op->src[3]->ne[0] == 320 &&
+                    (op->src[2]->ne[1] == 320 || op->src[2]->ne[1] == 256) && op->src[3]->ne[0] == op->src[2]->ne[1] &&
+                    op->src[0]->ne[0] >= 1024 && (op->src[0]->ne[0]*4) % 512 == 0 &&
                     (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_BF16) &&
                     op->type == GGML_TYPE_F32;
             }
@@ -8683,8 +8700,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->src[4] != nullptr && op->src[4]->type == op->src[6]->type &&
                 op->src[5] != nullptr && op->src[5]->type == op->src[7]->type;
         case GGML_OP_INDEXER_TOPK:
+            return ggml_cuda_indexer_top_k_supported(dev_ctx->device, op);
         case GGML_OP_INDEXER_SCORE:
+            return ggml_cuda_indexer_score_supported(dev_ctx->device, op);
         case GGML_OP_INDEXER_FILL:
+            return ggml_cuda_indexer_fill_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
         case GGML_OP_OPT_STEP_ADAMW:

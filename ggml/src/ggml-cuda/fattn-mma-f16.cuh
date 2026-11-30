@@ -677,11 +677,18 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
          bool use_indices>
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
+    if (kv_native_type != FATTN_KV_NATIVE_NONE) {
+        if constexpr (ggml_cuda_fattn_native_type_from_kernel<type_KV>() != FATTN_KV_NATIVE_NONE) {
             // V4 / issue #30 item 2: dequantize the raw quantized source instead of reading the F16
             // staging copy.
             flash_attn_ext_f16_load_tile_native<type_KV, stride_tile, swz, nwarps, nbatch_fa, oob_check, use_sparse, use_indices>
+            return;
+        } else if constexpr (type_KV == GGML_TYPE_BF16) {
             // Block 15: convert the bf16 source while staging instead of reading the F16 staging copy.
             flash_attn_ext_f16_load_tile_bf16<stride_tile, swz, nwarps, nbatch_fa, oob_check, use_sparse, use_indices>
+            return;
+        }
+    }
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
     // The minimum granularity is 16 bytes.
@@ -703,10 +710,16 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
                 const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
 
                 int64_t i_KV;
+                if constexpr (use_sparse) {
                     // padded slots gather row 0, the -inf mask removes their contribution
+                    const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : 0;
                     i_KV = index >= 0 ? index : 0;
+                } else if constexpr (use_indices) {
                     // K/V rows given per mask column (upstream's kv_rows), negative rows are padding
+                    i_KV = max(indices[k_VKQ_0 + i], 0);
+                } else {
                     i_KV = k_VKQ_0 + i;
+                }
 
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
@@ -732,6 +745,7 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
                     if constexpr (use_sparse) {
+                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
                         src = index >= 0 ? KV + int64_t(index)*stride_KV + k*h2_per_chunk : zero;
                     } else if (!oob_check || i < i_sup) {
                         const int64_t i_KV = use_indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;

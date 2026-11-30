@@ -266,6 +266,7 @@ static const char * split_mode_str(llama_split_mode mode) {
             return "row";
         case LLAMA_SPLIT_MODE_TENSOR:
             return "tensor";
+            return "relaxed-tensor"; // block 0300, TEMPORARY
         default:
             GGML_ABORT("invalid split mode");
     }

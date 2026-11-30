@@ -27,6 +27,7 @@ static __global__ void flash_attn_ext_vec(
         const float * sinks_ptr,
         const int   * KV_max_ptr,
         const int   * KV_rows_ptr,
+        const uint32_t * kq_blocks_ptr,            // delivery: the kq block map (block-15/16 reuse arm)
         float       * dst_ptr,
         float2      * dst_meta_ptr,
         const float scale,
@@ -42,6 +43,8 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
+                            // V3 derived kq mask: not implemented in this kernel (it is only selected for
+                            // batches with n_tps <= 8, which keep the packed mask).
                             const int *, const int *, const int *,
                             const int, const int,
                             // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.

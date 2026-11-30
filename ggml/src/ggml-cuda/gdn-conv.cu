@@ -291,17 +291,39 @@ static bool gdn_conv_noop(const ggml_tensor * t) {
 // every tensor of a Meta (tensor-split) buffer carries ONE shared sentinel pointer, so a pointer comparison there says
 // "every pair overlaps".  The pre-allocation pass must therefore not use any pointer-based rule.
 static bool gdn_conv_dst_is_state(const ggml_tensor * dst, const ggml_tensor * state) {
+    return dst != nullptr && state != nullptr && dst->data == state->data &&
+           ggml_nbytes(dst) == ggml_nbytes(state) && ggml_is_contiguous(dst) && ggml_is_contiguous(state);
 }
+
+// The fold moves the snapshot writes from the CPY nodes to the SSM_CONV node and reads state / x there.  It is taken only
+// when nothing in between can see the difference: no other node writes over state / x or touches a snapshot destination,
+// and the destinations do not overlap state / x or each other (the one exception is gdn_conv_dst_is_state).
+// GGML_CUDA_DISABLE_GDN_CONV_SNAP=1: off.
+//
+// `live` = the data pointers are the allocator's (compute time).  Without them the overlap rules below are not merely
+// inconclusive, they are WRONG (see gdn_conv_dst_is_state): under -sm tensor every tensor of the Meta buffer shares one
+// sentinel pointer, so `overlap(dst, x)` reads true and this returned false for every graph -- and the graph_optimize
+// pass then took the `!m.snap` rule at the end of gdn_conv_check and declined the whole match, which is why the fold had
+// no alloc deps and could overwrite the input it was still reading (issue #407).
+static bool gdn_conv_snap_safe(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m, bool live) {
     static const bool disabled = [] { const char * e = getenv("GGML_CUDA_DISABLE_GDN_CONV_SNAP"); return e != nullptr && atoi(e) != 0; }();
     if (disabled) return false;
+    for (int a = 0; a < m.n_snap; ++a) {
         // a skipped CPY also consumes the node after it (try_fuse returns the count of EXTRA nodes): that one must be a no-op
         const int nx = m.snap_idx[a] + 1;
         if (nx >= m.conv_idx || !gdn_conv_noop(cgraph->nodes[nx])) return false;
+        if (live) {
+            if ((!gdn_conv_dst_is_state(m.snap_dst[a], m.state) && gdn_conv_overlap(m.snap_dst[a], m.state)) ||
+                    gdn_conv_overlap(m.snap_dst[a], m.x)) return false;
+            for (int b = a + 1; b < m.n_snap; ++b) if (gdn_conv_overlap(m.snap_dst[a], m.snap_dst[b])) return false;
+        }
+    }
     for (int n = m.concat_idx + 1; n < m.conv_idx; ++n) {
         const ggml_tensor * t = cgraph->nodes[n];
         bool mine = false;
         for (int a = 0; a < m.n_snap; ++a) if (m.snap_idx[a] == n) mine = true;
         if (mine || gdn_conv_noop(t)) continue;
+        if (!live) continue;
         if (gdn_conv_overlap(t, m.state) || gdn_conv_overlap(t, m.x)) return false;
         for (int a = 0; a < m.n_snap; ++a) {
             if (gdn_conv_overlap(t, m.snap_dst[a])) return false;
@@ -309,11 +331,13 @@ static bool gdn_conv_dst_is_state(const ggml_tensor * dst, const ggml_tensor * s
         }
     }
     return true;
+}
 
 // `live` = the graph's data pointers are real (compute time), not the allocator's next job: only then may a pointer
 // comparison decide anything (gdn_conv_dst_is_state, gdn_conv_snap_safe).  The graph_optimize pass calls this with
 // live=false, and the matcher must then be a SUPERSET of the compute-time ones -- its alloc deps have to cover every case
 // they take, or a fusion runs on memory the allocator was free to reuse (issue #407).
+static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m, bool live) {
     if (!gdn_conv_enabled() || i < 0 || i + 2 >= cgraph->n_nodes) return false;
     const ggml_tensor * cc = cgraph->nodes[i];
     if (cc->op != GGML_OP_CONCAT || cc->type != GGML_TYPE_F32 || ggml_get_op_params_i32(cc, 0) != 0) return false;
@@ -396,13 +420,45 @@ static bool gdn_conv_dst_is_state(const ggml_tensor * dst, const ggml_tensor * s
         for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) if (t->src[s] == cv || t->src[s]->view_src == cv) return false; }
     m.C = C; m.T = T; m.tail_from = tail_from; m.silu = true;
     m.n_snap = n_snap;
+    m.snap = snap_ok && n_snap > 0 && gdn_conv_snap_safe(cgraph, m, live);
+    // The kernel tiles the tokens TT at a time and a tile reads the last three x columns of the tile before it, so its
+    // output must not share memory with x (or the state): the alloc deps keep them apart (ggml-cuda.cu registers x and
+    // state until this SILU node), and this is the compute-time check that they really did.  It is free when they did,
+    // and when they did not the fold declines and the plain CONCAT / CPY / SSM_CONV / SILU chain runs -- the same
+    // numbers, one launch more (issue #407).
+    if (live && (gdn_conv_overlap(m.conv_out, x) || gdn_conv_overlap(m.conv_out, st))) {
+        static const bool dbg = getenv("GGML_CUDA_CONV_DEBUG") != nullptr;
+        if (dbg) GGML_LOG_INFO("GDN_CONV_DECLINE %s overlaps its input (conv_out %p x %p state %p)\n", m.conv_out->name,
+                m.conv_out->data, x->data, st->data);
+        return false;
+    }
+    // the CONCAT fold reads state / x at the SSM_CONV node instead of materializing the state columns, so a state the
+    // store writes back to that row is only readable from inside the folded kernel: with the fold off (the diagnostic
+    // arm, or a destination the fold refuses) the store would run first and the conv would read the row it has already
+    // replaced.  Decline the whole match there -- the chain materializes the CONCAT before the store, which is the order
+    // upstream's build_rs contract asks for (`expand every reader of the returned tensor before the store into s`).
+    if (!m.snap && live) {
+        for (int a = 0; a < n_snap; ++a) {
+            if (gdn_conv_dst_is_state(m.snap_dst[a], m.state)) return false;
+        }
+    }
     return true;
+}
 
 static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
+
+bool ggml_cuda_gdn_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m) {
+    return gdn_conv_check(cgraph, i, m, true) && gdn_conv_decode_ok(cgraph, m);
+}
+
+// The structural match alone (graph_optimize, before allocation: no data pointers yet).  A superset of match_at_concat, so
+// its alloc deps cover every case the compute-time matchers take.
+bool ggml_cuda_gdn_conv_pattern_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m) { return gdn_conv_check(cgraph, i, m, false); }
 
 bool ggml_cuda_gdn_conv_match_at_conv(const ggml_cgraph * cgraph, int j, ggml_cuda_gdn_conv_match & m) {
     if (!gdn_conv_enabled() || j < 1 || cgraph->nodes[j]->op != GGML_OP_SSM_CONV) return false;
     const ggml_tensor * cc = cgraph->nodes[j]->src[0];
+    for (int i = j - 1; i >= 0 && i >= j - 64; --i) if (cgraph->nodes[i] == cc) return gdn_conv_check(cgraph, i, m, true) && m.conv_idx == j && gdn_conv_decode_ok(cgraph, m);
     return false;
 }
 
