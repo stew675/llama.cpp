@@ -50,11 +50,84 @@ static constexpr int64_t HC_BF16_MAX_TOKENS = 16;
 static constexpr int64_t QSA_DECODE_BAND = 8;
 
 // LLAMA_QSA_DENSE_* values: a token count, optionally K/M/G suffixed.  -1 when unset or invalid.
-static int qsa_arch_gfx() {
+static int64_t qsa_env_tokens(const char * name) {
+    const char * env = getenv(name);
+    if (env != nullptr && env[0] != '\0') {
+        char * end = nullptr;
+        const long long v = std::strtoll(env, &end, 10);
+        if (end != env && v >= 0) {
+            int64_t mult = 1;
+            switch (*end) {
+                case 'K': case 'k': mult = 1024;            break;
+                case 'M': case 'm': mult = 1024*1024;       break;
+                case 'G': case 'g': mult = 1024*1024*1024;  break;
+                default: break;
+            }
+            return (int64_t) v * mult;
+        }
+    }
+    return -1;
 }
+
+// The gfx id of the first non-CPU, non-Meta back-end device's description (the HIP/CUDA back-ends
+// carry "(gfxNNNN)" for AMD parts), or -1 if none was found.  The QSA arm policy is per-arch.
+static int qsa_arch_gfx() {
+    int gfx = -1;
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type ty = ggml_backend_dev_type(dev);
+        if (ty == GGML_BACKEND_DEVICE_TYPE_CPU || ty == GGML_BACKEND_DEVICE_TYPE_META) {
+            continue;   // GPU / IGPU / ACCEL all qualify (IGPU = integrated parts)
+        }
+        const char * desc = ggml_backend_dev_description(dev);
+        if (desc != nullptr) {
+            const char * p = strstr(desc, "gfx");
+            if (p != nullptr) {
+                gfx = (int) strtol(p + 3, nullptr, 16);
+            }
+        }
+        break;   // homogeneous GPU set in practice
+    return gfx;
+}
+
+// The qwen4exp MTP draft can attend sparsely (QSA) like the trunk.  The memory type
+// (create_memory) and the graph routing (graph_mtp) must agree, so both read this one switch.
+//
+// **ON by default**: the MTP draft uses the trunk's hybrid-idx memory and attends its prefill
+// sparsely (QSA) above the depth gate (LLAMA_MTP_SPARSE_MIN_KV, default 32768).  Measured on
+// gfx1151 (qwen4exp IQ4_NL, f16 KV, MTP n3, -b/-ub 2048 unless noted): pp150K 937.1 -> 1007.9 t/s
+// (+7.6 %), pp16K -0.3 %, 8K decode parity (56.5 -> 56.4 t/s), 40K text byte-identical with
+// -b/-ub 4096.  The old default-OFF reason -- the HC16 F32-elision making the sparse draft's
+// depth text diverge -- was fixed by the per-context HC16 state + whole-graph consumer scan
+// (patches/0023), so the feature is pure with HC16 on.  LLAMA_MTP_SPARSE=0 disables it (plain KV
+// cache + dense draft attention); the decode/verify arm stays opt-in (LLAMA_MTP_SPARSE_DECODE=1).
     static const bool enabled = [] {
         return env == nullptr || std::atoi(env) != 0;
     }();
+static bool qwen4exp_qsa_off() {
+    static const bool off = [] {
+        const char * env = getenv("LLAMA_QSA_OFF");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+    return off;
+}
+
+// The MTP hidden state's norm has two defensible forms; the delivery DEFAULTS to the grouped one (r461,
+// GitHub issue #454) and keeps upstream's whole-width form behind a kill switch.
+//
+//  - the GROUPED form (the DEFAULT): one RMS per hc stream, then the `[hc_dim]` gamma over the flattened row,
+//    exactly as `build_hc_mix` normalises a hyper-connection input;
+//  - the WHOLE-WIDTH form (`LLAMA_MTP_HNORM_GROUPED=0`): one RMS over the full `hc*n_embd` row, then the same
+//    gamma over the whole orientation.  This is upstream `0a069810e` / #33778, the form vLLM and SGLang use.
+//
+// Neither can move the TARGET's text (this norm is on the DRAFT's own hidden input, so a different form only
+// proposes different drafts and the target still verifies every token), so what the choice moves is draft
+// ACCEPTANCE, and which form wins is a property of the head FILE.  The r461 measurement on this box (four axes,
+// `-n 3000`, MTP n3, 3 devices `-sm tensor`, identical target text on every axis) reads the grouped form ahead
+// on both heads available here -- Flash-Next GSQ-RCO-IQ3_S with the shared Q8_0 head +2.4 % mean decode, and
+// Qwen4-35B-A3B Q8_0 +1.9 % -- which is why it is the default.  [@briansp2020](https://github.com/briansp2020)
+// measured the same direction on their Flash-Next head and the other direction on the OLDER Qwen4 head
+// (neutral with the current one), which is what keeps the switch: a head file that prefers upstream's form is
+// one `=0` away.
 static int qwen4exp_seqpar_rs_mask() {
     static const int mask = [] {
         const char * env = getenv("LLAMA_SEQPAR_RS");
@@ -82,8 +155,20 @@ static bool qwen4exp_seqpar_not_engaged(const llama_cparams & cparams, int reaso
 }
 
 static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cparams & cparams, int64_t n_tokens) {
+    static const bool on = [] {
         const char * env = getenv("LLAMA_SEQPAR");
+#ifdef _WIN32
+        // OFF by default on Windows: WDDM grants no direct GPU-to-GPU peer access, so every token-axis gather is a
+        // hipMemcpyPeerAsync that the display driver stages through host memory.  This graph issues 80 of them per
+        // 2048-token ubatch on Qwen4-35B-A3B (2 per layer), and the host-bounced copies cost far more than the
+        // halved token-local compute buys (contributor, 2x R9700 WDDM: pp2048 2543 -> 3566 t/s).  The default is
+        // therefore PER PLATFORM, and `LLAMA_SEQPAR=1` forces it on.  A Linux build keeps the split: the same A/B
+        // here reads +13.5 % pp2048 / +13.2 % pp8192 for it (r482, 2x gfx1201 `-sm tensor`, -ub 2048).
+        return env != nullptr && std::atoi(env) != 0;
+#else
         return env == nullptr || std::atoi(env) != 0;
+#endif
+    }();
     static const int64_t min_tokens_req = [] {
         const char * env = getenv("LLAMA_SEQPAR_MIN");
         return env != nullptr ? (int64_t) std::atoll(env) : (int64_t) 512;
@@ -105,6 +190,24 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
     }
     // LLAMA_SEQPAR_ODD=0: even token counts only (the step-1 rule); default: odd counts split ceil/floor
     static const bool odd_ok = [] { const char * e = getenv("LLAMA_SEQPAR_ODD"); return e == nullptr || atoi(e) != 0; }();
+    if (!on) {
+        return qwen4exp_seqpar_not_engaged(cparams, 0, [] {
+#ifdef _WIN32
+            // the census has to say WHICH arm ran: the platform default, or a value the user set (this line is
+            // the non-vacuity check for an arm that only ever runs on a platform no gate here can build)
+            const char * env = getenv("LLAMA_SEQPAR");
+            return env == nullptr
+                ? std::string("off by default on Windows WDDM (LLAMA_SEQPAR=1 forces it on)")
+                : "LLAMA_SEQPAR=" + std::string(env);
+#else
+            return std::string("LLAMA_SEQPAR=0");
+#endif
+        });
+    }
+    if (!llm_split_mode_is_tensor_like(model.split_mode())) {
+        return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not a tensor split (-sm tensor / relaxed-tensor)"); });
+    }
+    // checked before the per-layer walk below: decode and verify graphs stop here
     if (n_tokens < std::max<int64_t>(min_tokens, 2) || (!odd_ok && n_tokens % 2 != 0)) {
         return qwen4exp_seqpar_not_engaged(cparams, 4, [&] {
             return "ubatch of " + std::to_string(n_tokens) + " tokens (below LLAMA_SEQPAR_MIN = " + std::to_string(min_tokens) +
@@ -132,6 +235,7 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
 
 static bool qwen4exp_mtp_sparse_arm(int64_t n_tokens, int64_t n_kv,
         const llama_cparams & cparams, const llama_hparams & hparams) {
+        return env != nullptr && std::atoi(env) != 0;
         return false;
     return false;
 }
@@ -162,6 +266,7 @@ static bool qsa_op_supported(const llama_model & model, const llama_hparams & hp
     }
 
     const ggml_init_params params = {
+        /*.mem_size   =*/ 8*ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -171,6 +276,14 @@ static bool qsa_op_supported(const llama_model & model, const llama_hparams & hp
     }
 
     // minimal shapes: the back-end predicate reads the source types and the head size (D) only
+    const int64_t D = hparams.n_embd_head_k(il);
+    ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D,       1, 1, 1);
+    ggml_tensor * idx = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1,       1, 1, 1);
+    ggml_tensor * msk = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 1,       1, 1, 1);
+
+    // mask form (cell_vis/q_vis are the derived-visibility alternative, not needed for a probe)
+    const bool ok = ggml_backend_dev_supports_op(dev,
+            ggml_flash_attn_qsa(ctx, q, k, v, idx, msk, 1.0f, 0.0f, nullptr, nullptr));
     ggml_free(ctx);
     return ok;
 }
@@ -188,6 +301,7 @@ static bool qsa_derived_vis_supported(const llama_model & model, const llama_hpa
     }
 
     const ggml_init_params params = {
+        /*.mem_size   =*/ 8*ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -197,6 +311,14 @@ static bool qsa_derived_vis_supported(const llama_model & model, const llama_hpa
     }
 
     // minimal shapes: the back-end predicate reads the source types and the head size (D) only
+    const int64_t D = hparams.n_embd_head_k(il);
+    ggml_tensor * q        = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D,       1, 1, 1);
+    ggml_tensor * idx      = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1,       1, 1, 1);
+    ggml_tensor * cell_vis = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1,       1);
+    ggml_tensor * q_vis    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1,       1);
+
+    const bool ok = ggml_backend_dev_supports_op(dev,
+            ggml_flash_attn_qsa(ctx, q, k, v, idx, nullptr, 1.0f, 0.0f, cell_vis, q_vis));
     ggml_free(ctx);
     return ok;
 }
@@ -257,6 +379,7 @@ static bool lightning_indexer_op_supported(const llama_model & model, int il, in
     }
 
     const ggml_init_params params = {
+        /*.mem_size   =*/ 8*ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -265,6 +388,15 @@ static bool lightning_indexer_op_supported(const llama_model & model, int il, in
         return false;
     }
 
+    const int64_t D    = 128;
+    const int64_t H    = 4;
+    const int64_t n_kv = 512;
+    ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H,    n_tps, 1);
+    ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, 1,    n_kv,  1);
+    ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, H, n_tps, 1,    1);
+    ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_tps, 1, 1);
+
+    const bool ok = ggml_backend_dev_supports_op(dev, ggml_lightning_indexer(ctx, q, k, w, m));
     ggml_free(ctx);
     return ok;
 }
@@ -1499,7 +1631,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
         return env == nullptr || std::atoi(env) != 0;
         return env == nullptr || std::atoi(env) != 0;
+static bool qwen4exp_qsa_sparse(const llama_model & model, const llama_hparams & hparams, int il, const llama_cparams & cparams) {
     static const bool enabled = []() {
+        const char * env = getenv("LLAMA_QSA_SPARSE_FA");
         return env == nullptr || std::atoi(env) != 0;
     }();
     // The fused sparse kernel reads the K/V cache rows itself - F16/BF16 natively, and
@@ -1515,6 +1649,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     // the meta split as well.  Any cache type it rejects takes the dense masked path instead
     // (the same path as LLAMA_QSA_SPARSE_FA=0): that path reads the kq mask, so the
     // derived-visibility/mask-elision arm is off with it (qwen4exp_want_derived_vis below).
+    return enabled && cparams.flash_attn && kv_native;
+}
+
+// the mask may be dropped (never created, hence never allocated) only when nothing in the graph
+// reads it: the derived-visibility path plus the sparse FA that derives the cell visibility in
+// its kernel.  This is the -800 MiB win; the predicate is exactly the one blk_bias would have
+// checked against the mask's own shape (the mask is always [n_kv, n_tps, 1, n_stream] here).
+// The derived keys carry ONE cell column per DISTINCT SEQUENCE of the ubatch (issue #445): a unified
+// cache (`--kv-unified`) holds every sequence of the batch in one stream, so the cells a token may
+// read are a per-sequence property.  A token that names several sequences (a coupled token, e.g. one
+// `llama_memory_seq_cp`-shared) has no single column, so such a batch takes the uploaded mask, which
+// carries its per-token `seq_has` set itself.
         if (env != nullptr && atoll(env) <= 0) {
             return false;
         }
@@ -1533,7 +1679,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         return env == nullptr || std::atoi(env) != 0;
             n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
 static bool qwen4exp_qsa3_kv_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_IQ4_NL:
+            return true;
+        default:
             return false;
+    }
 }
 
 // qsa3 works on F16 packs.  F16, BF16 and Q8_0 are fused directly into the launcher's pack kernel
@@ -1588,6 +1746,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     }
 
     // Fused sparse FA (top-k cells only) vs dense masked FA: see qwen4exp_qsa_sparse().
+    const bool qsa_sparse = qwen4exp_qsa_sparse(model, hparams, il, cparams);
+
+    // the derived visibility keys live in this layer's QSA graph input set (null on the tensor
+    // path, where the kernel keeps gathering the mask); the mask src stays until the prunable form
     ggml_tensor * qsa_cell_vis = nullptr;
     ggml_tensor * qsa_q_vis    = nullptr;
             qsa_cell_vis = it_qsa->second->cell_vis;
@@ -1728,6 +1890,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no context, no cache, or no ratio means dense.
     // LLAMA_QSA_OFF=1 forces the dense no-indexer regime everywhere (a plain-dense reference:
     // no indexer store, scoring or sparse selection at any layer) - a gate knob, default OFF.
+    const bool qsa_off = qwen4exp_qsa_off();
     const bool qsa = !qsa_off && mctx_hyb != nullptr && mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     ggml_tensor * top_k = nullptr;
@@ -1777,12 +1940,53 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         // effect.  Default the shortcut ON on every arch not measured to prefer always-QSA;
         // gfx1151 keeps the WIP's measured always-QSA.  Revisit per arch once qsa3 (the
         // packed-WMMA prefill) is ported - it is what made always-QSA viable on gfx1151.
+        static const bool shortcut = [] {
             const char * env = getenv("LLAMA_QSA_DENSE_SHORTCUT");
             if (env != nullptr) return atoi(env) != 0;
+            return qsa_arch_gfx() != 0x1151;
+        }();
+        // ARCH POLICY (re-measured 2026-09-22, fork `gap-closing-r13`, qwen4exp IQ4_NL f16 KV):
+        // decode uses the plain dense attend while n_kv < the per-arch crossover depth and
+        // QSA (sparse) at/above it.  gfx1151 (Strix Halo, 1 GPU) - interleaved forced-dense vs
+        // forced-sparse, `-n 200 --ctx-checkpoints 0`: 16K dense 30.4 / sparse 29.4 (dense +3.4 %),
+        // 32K 28.7 / 28.6 (parity), 48K 27.4 / 27.9 (sparse +1.8 %), 64K 26.1 / 27.3 (sparse
+        // +4.6 %) -> the gfx1151 crossover is now **32K**, down from the 64K of the 2026-09-07
+        // tables.  The move is the derived indexer cache (patches/0021): with it ON the sparse
+        // decode stops re-pooling the raw indexer cache every step, which is what the old 64K
+        // threshold was sized around.  gfx1201 (3x R9700) - dense wins at every measured depth
+        // (8K-160K, flat ~8 %), so it never switches.  PREFILL has its own crossover
+        // (qsa_dense_prefill_until, below).  The indexer keys are stored as the width-shortcut
+        // does, so the sparse path takes over seamlessly above the depth.
+        // LLAMA_QSA_DENSE_DECODE_UNTIL overrides the threshold in tokens (0 disables the
+        // gate = QSA decode always, for A/B).
+        static const int64_t qsa_dense_decode_until = []() -> int64_t {
+            const int64_t env = qsa_env_tokens("LLAMA_QSA_DENSE_DECODE_UNTIL");
             if (env >= 0) {
                 return env;
             }
+            return qsa_arch_gfx() == 0x1151 ? 32768 : ((int64_t) 1 << 62);  // gfx1151 crossover ~32K; else dense always
+        }();
+        // the prefill counterpart: dense below `qsa_dense_prefill_until`, sparse above.  DEFAULT 0 =
+        // **QSA prefill always**, the documented ARCH POLICY (2026-09-07 crossover tables;
+        // beta/qwen4exp/README.md + wip/archive/qwen4exp/discovery/2026-09-07-qsa-dense-crossover-
+        // tables-soar-halo.md): "decode uses the dense attend below a per-arch depth and QSA above;
+        // **prefill is always QSA**" - on Soar (gfx1201, 3x R9700 tensor) QSA wins prefill from ~8K
+        // monotonically to +181 % @160K, on Halo from ~16K, so there is no dense-prefill regime to
+        // default to on either arch.  The knob exists because the crossover was not
+        // depth-configurable (TODO item 9); it is opt-in only (LLAMA_QSA_DENSE_PREFILL_UNTIL=<tokens>,
+        // K/M/G suffixes), 0 = the default = sparse prefill always.
+        //
+        // If it is ever turned on by default, measure it in the *comparable* shape: the 2026-09-07
+        // tables are pp2048 *at depth*, and that record explicitly rejects the whole-prompt banner
+        // shape ("the old \"dense wins prefill at 30K\" record is obsolete ... also a non-comparable
+        // whole-prompt llama-cli banner").  The 2026-09-12 dev-box A/B below is that non-comparable
+        // shape, so it documents what the knob does rather than setting a default: whole-prompt pp,
+        // arm at `=1000000000` vs `=0`, r2, interleaved, gfx1151 IQ4_XS f16, b=ub=2048 -
+        // pp4096 754.6/740.8 (dense +2.4 %), pp8192 747.3/737.8 (dense +1.6 %),
+        // pp16384 712.4/735.1 (sparse +3.0 %), pp32768 604.5/709.5 (sparse +17.4 %).
+        // Full data, gates and caveats: wip/strix-halo/qsa-item9/RECORD-2026-09-12-qsa-prefill-crossover.md
         static const int64_t qsa_dense_prefill_until = []() -> int64_t {
+            const int64_t env = qsa_env_tokens("LLAMA_QSA_DENSE_PREFILL_UNTIL");
             return env >= 0 ? env : 0;
         }();
         // the dense decode band and the verify width: a speculative verify batch must take the
