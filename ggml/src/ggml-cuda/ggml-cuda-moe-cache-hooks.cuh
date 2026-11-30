@@ -75,6 +75,7 @@ size_t ggml_backend_cuda_h2d_stage_bound(ggml_backend_t backend, size_t max_tabl
 // staging arena to reserve -- and 0 is also the native-pair answer).  Writers run before `main`; a reader takes
 // the (never-NULL) table once per call, so no lock is needed.
 struct ggml_cuda_moe_cache_ops {
+    bool    (* source_pageable)          (const void * p);
     bool    (* serves_in_place)          (const struct ggml_tensor * weight, int64_t n_tok, int device);
     int64_t (* resident_bytes)           (int device);
     bool    (* residency)                (int device, int64_t * covered, int64_t * host, int64_t * gather_read);

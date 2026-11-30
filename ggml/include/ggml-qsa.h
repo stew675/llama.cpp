@@ -24,8 +24,13 @@ extern "C" {
             struct ggml_tensor  * q_vis);
 
     GGML_API void ggml_flash_attn_qsa_set_packed(
+            struct ggml_tensor * a,
             struct ggml_tensor * packed_keys,
             struct ggml_tensor * packed_values);
+
+    GGML_API void ggml_flash_attn_qsa_set_prec(
+            struct ggml_tensor * a,
+            enum ggml_prec       prec);
 
     GGML_API enum ggml_prec ggml_flash_attn_qsa_get_prec(
             const struct ggml_tensor * a);
@@ -35,6 +40,7 @@ extern "C" {
     // the original cell number.  `kv_idx` has idx's shape and type; NULL = K/V at idx (the shipped
     // behaviour, byte-identical).
     GGML_API void ggml_flash_attn_qsa_set_kv_idx(
+            struct ggml_tensor * a,
             struct ggml_tensor * kv_idx);
 
     // issue #445: the per-token cell column of the derived visibility.  `cell_vis` is
@@ -68,6 +74,7 @@ extern "C" {
 
     // the page size in cells (one QSA indexer block); stored in the op params
     GGML_API void ggml_kv_pool_set_page(
+            struct ggml_tensor * a,
             int                   page_cells);
 
     // fused expand + mask + top-k for the indexer: value[c] = score[cell_blk[c]] + additive[c]

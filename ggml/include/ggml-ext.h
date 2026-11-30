@@ -30,6 +30,7 @@ extern "C" {
     // with cell_pos == INT32_MIN marking a cell that is always dropped (empty or foreign).
     // cell_pos is I32[n_kv], tok_lo/tok_hi are I32[n_tps] - the same row order the mask would use.
     GGML_API void ggml_flash_attn_ext_add_kq_derived(
+            struct ggml_tensor * a,
             struct ggml_tensor * cell_pos,
             struct ggml_tensor * tok_lo,
             struct ggml_tensor * tok_hi);

@@ -16,6 +16,7 @@ typedef float moe_nt_f4 __attribute__((ext_vector_type(4)));
 // The reduction's arithmetic, one knob (see moe-weighted-reduction.cuh).  Reading it also names the arm under
 // GGML_CUDA_MWR_DEBUG, so a census can never grade an arm the run did not take.
 bool ggml_cuda_mwr_exact() {
+    static const bool exact = [] {
         const char * e = getenv("GGML_CUDA_MWR_EXACT");
         const bool   on = e == nullptr || atoi(e) != 0;
         if (getenv("GGML_CUDA_MWR_DEBUG") != nullptr) {
@@ -279,14 +280,12 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         experts,
                                          const ggml_tensor *         expert_scale,
                                          const ggml_tensor *         weights,
-                                         ggml_tensor *               dst) {
-    GGML_ASSERT(experts->type == GGML_TYPE_F32 || experts->type == GGML_TYPE_BF16);
                                          ggml_tensor *               dst,
                                          const ggml_tensor *         merge) {
     GGML_ASSERT(experts->type == GGML_TYPE_F32);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == experts->type);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(merge == nullptr || merge->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(experts));
     GGML_ASSERT(ggml_is_contiguous(weights));
@@ -299,12 +298,6 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
     cudaStream_t  stream        = ctx.stream();
 
-    const float * expert_scale_d = expert_scale ? (const float *) expert_scale->data : nullptr;
-        launch_moe_weighted_reduction((const nv_bfloat16 *) experts->data, expert_scale_d, (const float *) weights->data,
-                                      (nv_bfloat16 *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
-    } else {
-        launch_moe_weighted_reduction((const float *) experts->data, expert_scale_d, (const float *) weights->data,
-                                      (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
     // BF16 routed-down output for the BF16 HC block_out stream (LLAMA_HC_BLK16, default OFF): the
     // producer stored BF16 in place over the F32 buffer and the graph marked the tensor bf16-only,
     // and the fused HC combine reads it as BF16.  A shared-expert ADD after the reduction is folded
@@ -412,6 +405,7 @@ int ggml_cuda_moe_weighted_reduction_try_fuse(ggml_backend_cuda_context & ctx, c
 void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_MWR_FOLD"); return e == nullptr || atoi(e) != 0; }();
     static const bool disable_mwr = [] { const char * e = getenv("GGML_CUDA_DISABLE_MWR"); return e != nullptr && std::atoi(e); }();
+    (void) ggml_cuda_mwr_exact();   // names the arm under GGML_CUDA_MWR_DEBUG even when both paths are switched off
     ctx.mwr_fold_experts = nullptr;
     const ggml_tensor * node = cgraph->nodes[i];
     if (!on || disable_mwr || node->op != GGML_OP_MUL_MAT_ID || node->type != GGML_TYPE_F32 || node->ne[2] != 1 ||
