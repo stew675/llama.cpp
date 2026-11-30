@@ -201,7 +201,9 @@ struct table_t {
     // issue #274: the once-per-table report of a FAILED fill (a failure used to be silent apart from a
     // per-occurrence warn, and the slot stayed resident).
     bool        fill_fail_warned = false;
+    // A table whose fills have FAILED is not servable: the eager take-over and the consumer must decline it
     // wholesale from then on (the same policy `alloc_failed`/`!moe_cache_has_arena()` already use), because a
+    // take-over that still emitted a remap would skip the scheduler's `input_cpy` copy AND the arena holds
     // nothing -- measured as corrupt greedy text on the issue-#274 forced-failure arm.  One failed fill is
     // enough: a source that failed once (no pool, no bounce, no mapping) does not come back.
     bool        fill_failed  = false;
@@ -212,6 +214,7 @@ struct table_t {
     // in at sizing time, and the consumer reads the arena with the raw routing ids (no remap, no
     // per-token host routing readback).
     bool        identity    = false;
+    // TODO #335/#336: the scheduler-backed buffer this table's last take-over PROMISED to serve (the
     // scheduler skips filling it when a hook returns true), or nullptr.  Cleared when the redirect serves the
     // table; a table still holding a promise when the redirect declines has had its copy skipped, which is the
     // state the consumer must repair rather than read.
@@ -265,6 +268,7 @@ struct table_t {
     // it is a per-shape constant for a graph capture, and (see `pool_rerank_from_heat_locked`) a covering
     // pool's layout is write-once, so a cold id stays valid for the life of the run.
     bool        dr_pool_ok  = false;
+    const void * dr_last_ids    = nullptr;   // routing buffer and stream of the last take-over: a sibling joins a launch
     void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
 
     // Prefill residency snapshot (PRS): a small device copy of
@@ -507,6 +511,7 @@ bool    g_pool_prewarm     = true;   // MOE_HOST_POOL_PREWARM: fill every pool s
 bool    g_pool_fill_src_file   = false;  // MOE_HOST_POOL_FILL_SRC=file:   the pool FILL reads the file
 bool    g_pool_demand_src_file = false;  // MOE_HOST_POOL_DEMAND_SRC=file: the bounce/demand read does
 // wip/host-read-transport DESIGN.md: the ADAPTIVE host-read transport.  `MOE_HOST_POOL_TRANSPORT` (or the
+// loader's `--load-mode`, see `moe_cache_set_host_fill_mode`) owns the decision when set; UNSET leaves the
 // delivered `pool_decide_dio_locked` heuristic untouched.
 //
 // The three arms read the SAME page-cache pages into the same buffer, so a transport change can only change
@@ -564,6 +569,7 @@ static bool    g_pool_tr_bounce_seen    = false;
 // reproducible); the decision and its inputs are logged.
 bool    g_pool_dio         = false;  // the EFFECTIVE mode (forced, or decided by `pool_decide_dio_locked`)
 bool    g_pool_dio_decided = false;
+// r212: the loader's resolved `--load-mode` as a fill mode: 1 = O_DIRECT, 0 = mapped/page-cache,
 // -1 = nobody told us (a consumer that is not the CLI loader -> the historical heuristic).
 int     g_pool_load_mode    = -1;
 bool    g_pool_stage_batch = true;   // MOE_HOST_POOL_STAGE_BATCH=0: one cudaMemcpyAsync per expert for the
@@ -577,6 +583,7 @@ bool    g_pool_stage_batch = true;   // MOE_HOST_POOL_STAGE_BATCH=0: one cudaMem
 bool    g_pool_stage_span  = true;   // MOE_HOST_POOL_STAGE_SPAN=0: kill switch for the coalesced read
 int     g_pool_stage_span_n = 16;    // MOE_HOST_POOL_STAGE_SPAN_EXPERTS: experts per coalesced read
 // The shortest run worth a span read is a CODE CONSTANT, not a knob: it is a property of the read-latency /
+// copy-ordering geometry, it is load-bearing (measured at -lme 36: 1 -> 362 t/s, 2 -> 379, 4 -> 331), and a
 // deployment that got it wrong would be silently 12 % slower with no symptom to point at.  2 experts is where a
 // span stops reading about as many bytes as the single expert it replaces and starts amortising the ring
 // bookkeeping; below it the per-expert path is the same shape and pays nothing.
@@ -605,8 +612,10 @@ int64_t g_pool_cov_bytes = 0;
 // device checks cannot see -- ANOTHER ROLE OF THE SAME LAYER (`TODO` #336).
 // Only trust an alias whose table is on the calling device, belongs to the op's layer and holds the op's ROLE.
 //
+// The ROLE check is load-bearing, not belt-and-braces.  A layer's gate/up/down tables share a device and a layer
 // number, and a whole layer's routed ops are issued back to back, so the scheduler's copy buffer for
 // `blk.43.ffn_down_exps` is routinely reused for `blk.43.ffn_up_exps` (the allocator recycles the split input).
+// Without the role the alias resolves the neighbouring role's table, and every consumer acts on it: the take-over
 // hook (keyed on the HOST master, so it resolves the RIGHT table) declines `up` because that table is not identity,
 // the scheduler fills the copy -- and then the consumer's redirect serves `down`'s ARENA in place, so `up` is read
 // out of `down`'s bytes.  Measured (Flash-Next GSQ-IQ3_XXS + MTP, 2 devices `-sm layer`, `-c 32768`): a NaN at
@@ -620,6 +629,7 @@ static const bool g_alias_role_check = [] {
     const char * e = getenv("MOE_EXPERT_ALIAS_ROLE_CHECK");
     return e == nullptr || atoi(e) != 0;
 }();
+// Diagnostic fault injection for the take-over repair (`TODO` #335): make the identity take-over break its own
 // promise, so `moe_cache_repair_copy` is exercised (see `moe_cache_take_over`).  Never on by default.
 static const bool g_takeover_fault = [] {
     const char * e = getenv("MOE_EXPERT_TAKEOVER_FAULT");
@@ -711,6 +721,7 @@ struct moe_report_snapshot {
     int64_t arena_bytes = 0;
     int64_t n_pools = 0, p_slots = 0, p_hits = 0, p_misses = 0, p_fills = 0, p_evict = 0, p_bytes = 0;
     // wip/apu-expert-gtt P3c: the MTP/nextn head's own accounting.  `head_evictions` MUST be 0 -- the head is read
+    // on every draft step and is pinned at full residency, so nothing may ever take a head slot away.  The pair
     // (head_slots, head_experts) proves the residency: equal means every expert of every head table is resident.
     int64_t head_evictions = 0;
     int64_t head_slots     = 0;
@@ -739,6 +750,7 @@ int                                 g_slots_hint = 0;    // 0 => derive from bud
 int64_t                             g_arena_bytes= 0;
 // wip/flash-next-prefill: a lock-free mirror of `g_arena_bytes`, i.e. the RESIDENT expert bytes, PER DEVICE.
 // The slab's stats line is per device and the cache calls into the slab with `g_mutex` held, so the slab must not
+// take `g_mutex` back (`moe_cache_resident_bytes`).  Every mutation of `g_arena_bytes` syncs the mirror for its own
 // device; the total is the sum, which on a tensor split is NOT the device's residency (each device holds a shard)
 // -- the single `g_arena_bytes` cannot answer that, which is why the mirror is an array and why the census'
 // `resident=` is process-wide while the slab's is per device.
@@ -793,6 +805,7 @@ int64_t                             g_steady_skipped  = 0;   // drops where the 
 // Decide from the PERSISTED decode-band prior at sizing: the mass gain of going to full residency.  A
 // growth below `g_steady_min_gain_pp` (1.0 pp) is not attempted; a growth above it is settled to whatever
 // the drop actually returns.  Measured static gains: 17.32 pp on 1 R9700, 0.44 pp on the 2-device tensor
+// split (which costs 44 % pp to take), 0.00 pp on the 2-device layer split.  `MOE_EXPERT_CACHE_STEADY_REARM=0` still restores the pre-change behaviour exactly.
 double                              g_steady_gain_pp  = 0.0; // prior mass the ACTUAL growth buys (pp)
 double                              g_steady_full_gain_pp = 0.0; // what full residency would buy (pp, info)
 double                              g_steady_min_gain_pp = 1.0;  // threshold (tuning)
@@ -825,6 +838,8 @@ bool                                g_sized           = false;  // the deferred 
 int64_t                             g_preflight_device_bytes[GGML_CUDA_MAX_DEVICES] = {0};
 bool                                g_preflight_device_seen [GGML_CUDA_MAX_DEVICES] = {false};
 // The aux (draft/MTP) estimate the early auto floor last used.  The preflight now runs once at model
+// load (aux 0, before the speculative params are known) and again from `common` with the real estimate;
+// a LARGER estimate re-runs the floor instead of latching the load-time answer.
 static size_t                       g_preflight_aux = 0;
 
 // WIP moe-upload-overlap: a host table the cache can NEVER hold (an unaddressable split slice) must not
@@ -1051,6 +1066,7 @@ static bool moe_diag_tables() {
 }
 int64_t                             g_get_ok          = 0;
 int64_t                             g_total_one_expert_bytes = 0;  // sum of one expert per table (the zero-slot reserve)
+// TODO #335/#336: how many times a take-over's promise was BROKEN (the table could no longer be served when
 // the op that took it over reached its launch, because the slab evicted it in between) and how many of those
 // the repair re-filled the skipped `input_cpy` for.  A nonzero `broken` on a run means the scheduler's copy
 // would otherwise have been read stale; `repaired` must then equal it (a repair only skips for a table with
@@ -1070,6 +1086,7 @@ int64_t                             g_takeover_stale = 0;
 int64_t                             g_pf_fuse[4][2]   = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
 int64_t                             g_pf_fuse_mixed   = 0;  // a fused consumer's lanes disagreed on residency (stood down)
 // issue #294: the same census for the DECODE/verify-band MoE fusions (mmvf/mmvq).  They used to launch on the
+// scheduler's staged copy without asking the cache, and a take-over promise means that copy may never have
 // been filled -- so a nonzero IN-PLACE column is also the proof that the fused read really went through the
 // arena.  Kinds: 4 = mmvf gate+up+GLU, 5 = mmvq gate+up+GLU (any of the subgraph / bias / shared-expert
 // shapes, and the single routed projection folds, which have no gate lane).
@@ -1080,6 +1097,7 @@ int64_t                             g_dec_fuse_mixed  = 0;
 // have taken theirs) minus `g_reserve_mib`, so it cannot over-commit and `--fit` does not need to know
 int64_t                             g_reserve_mib     = 1024;
 // WIP r42 (TODO #42): extra reserve (bytes) for the post-prefill compute layout.  Set at the prefill ->
+// decode transition (llama_context), so the arena does not take the VRAM a later compute growth needs.
 // Device-global: the compute reserve is the same projection for every device, and the model's device
 // list is a single Meta wrapper under -sm tensor, so a per-device set could miss a device entirely.
 int64_t                             g_extra_reserve   = 0;
@@ -1101,6 +1119,7 @@ bool                                g_heat_on         = false; // MOE_EXPERT_HEA
 //
 //   * a PLACEMENT is a tier whose slots cover its whole tensor (`slots == n_experts`): its content is not a
 //     choice -- every expert has a slot -- so the fill is the placement itself, and deferring it would only
+//     move a read that must happen.  On the discrete tier it is also load-bearing: the covering-pool cold
 //     source of the device remap (`GGML_MOE_DEVREMAP`) needs every expert live in the pool at sizing, and a
 //     pool with holes makes the remap stand down (`devremap_prep_locked` declines).
 //   * a SEED is a tier that holds a SUBSET (`slots < n_experts`): the fill decides WHICH experts are hot,
@@ -1168,6 +1187,7 @@ std::string                         g_heat_path;
 std::string                         g_heat_path_fallback;   // used when the model dir is read-only
 bool                                g_heat_path_set   = false;
 bool                                g_heat_write_ok   = false; // the chosen sidecar was probed writable
+bool                                g_heat_frozen     = false; // load-only: the map is read-only, never overwritten
 bool                                g_heat_dead       = false; // too many soft-fails: off for this session
 int                                 g_heat_fails      = 0;
 int                                 g_heat_max_fails  = 3;
@@ -1187,6 +1207,7 @@ bool                                g_pool_rank_done  = false;
 std::atomic<int64_t>                g_heat_prefill_ops{0};
 // Decode-band `MUL_MAT_ID` census.  A routed expert table is touched once per (layer, role, device) per
 // token, so `g_band_ops / n_tables` is the token count the traffic report divides by.  The previous
+// estimate used `g_takeover / n_tables`, which reads 0 whenever the hook did not take the input over -
 // i.e. on the fully-resident identity fast path and on any band the cache serves without a remap - and
 // printed the unusable `over ~0 tokens = 0.00 MiB/token` the campaign needed (2026-10-26).
 std::atomic<int64_t>                g_band_ops{0};
@@ -1491,6 +1512,7 @@ static int pool_cold_slot_locked(table_t & t, int32_t expert) {
 }
 
 // wip/host-expert-eager-push (r210): can this table express EVERY expert as a remap id, i.e. is a
+// miss always representable?  The eager take-over's completeness guard (`moe_cache_update_host`) needs
 // that answer to be STATIC per shape, because a decision that flips per token cannot be baked into one
 // captured graph.
 //
@@ -1821,6 +1843,7 @@ void parse_env() {
         g_reserve_mib = 0;
     }
     // Auto floor (opt-in): below this total arena the fixed per-op cost outweighs the CPU bytes it
+    // saves, so disable the cache and take the CPU expert path.  Default 0 (always arm) because a
     // small arena is worse than the CPU path but the disable also has an MTP regression -- see the
     // warning below and `wip/moe-cache-autosize/README.md`.  Only meaningful in auto mode; an explicit
     // MIB is used verbatim.
@@ -1867,6 +1890,7 @@ void parse_env() {
     // 48-token turn, +10.3 % over 256, fills down 2.8-4x).  It is a placement prior only - the expert
     // bytes are unchanged, so the output is bit-identical and `MOE_EXPERT_HEATMAP=0` restores the exact
     // pre-change behaviour.
+    // `MOE_EXPERT_HEATMAP=load` (alias `ro`, `read-only`) keeps the load+seed but never writes, so a
     // curated map can be frozen explicitly; a read-only map file (or a read-only model directory) is
     // also honoured as frozen at open time.
     {
@@ -1885,6 +1909,7 @@ void parse_env() {
     if (g_heat_debounce_s < 0) { g_heat_debounce_s = 0; }
     // Provisional pre-fill/seed slots: a pre-filled expert the policy has never hit is treated as an
     // empty slot for admission (the touch doorkeeper is bypassed for it) while still serving hits.  This
+    // is what makes arbitrary load-time pre-fill behave like the empty arena PLUS its bonus hits, and it
     // is what lets the prompt seed's not-yet-hit entries be reclaimed (measured 2026-09-29 session 14:
     // seed `MIB=16384` 79.8 -> 80.6 t/s, `MIB=8192` 57.2 -> 57.8).  Default ON (kill switch
     // `MOE_EXPERT_CACHE_PROVISIONAL=0`); inert until something is pre-filled/seeded, so the default is
@@ -2254,6 +2279,7 @@ static bool pool_bulk_fill_dio();
 static int pool_run_reads(pool_fd_t fd, bool dio, size_t align, pool_read_job * jobs, int n);
 
 // Fill up to `n` wanted experts into FREE slots concurrently, then publish them.  PLACEMENT ONLY: the caller
+// owns every destination (load-time prewarm, the one-shot band re-layout, a covering mirror), nothing is
 // evicted, and a slot is published only after its read succeeded -- so a failed job leaves the pool exactly
 // as it was and the caller's serial loop retries it with the existing fallbacks.  Returns the number filled.
 static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n);
@@ -2469,6 +2495,7 @@ static void pool_fit_cov_locked() {
     std::vector<int> slots;
     int64_t used = alloc(lo, &slots);
     // Hand the rounding leftovers to the tables that want the most slots (largest k first) while they fit, then
+    // (if a floor overshot) take slots back from the smallest-k tables until the budget is respected.
     std::vector<size_t> order(plan.size());
     for (size_t i = 0; i < order.size(); i++) {
         order[i] = i;
@@ -2546,6 +2573,8 @@ static void pool_decide_dio_locked(int64_t host_total, int64_t planned_pool) {
         return;
     }
     g_pool_dio_decided = true;
+    // r212: mirror the operator's `--load-mode` when the loader told us what it was.  A pool filling from
+    // a MAPPED master reads through the page cache, so `--load-mode mmap` is a request for the page cache;
     // bypassing it (the old heuristic: "the set does not fit beside the pool") is both a surprise and
     // slower on the only read that cannot be avoided (the population), measured on a 113 GB model at
     // `-ncmoe 48 -lme 60`: 95.20 GiB of storage reads at 2 785 MiB/s where the mapping was 4x faster and
@@ -2555,6 +2584,7 @@ static void pool_decide_dio_locked(int64_t host_total, int64_t planned_pool) {
         // The mirror is the POLICY, but the trade-off is worth stating at the moment it is taken: when the
         // set does not fit beside the pinned pool, a buffered fill's page cache competes with the pool for
         // the same RAM (r112 measured O_DIRECT as the right arm there: 18-19 vs 3.2-3.3 t/s on a box whose
+        // set overflowed).  An operator who asked for `--load-mode mmap` asked for the page cache, so this
         // is their call, not ours -- say what it costs and leave the override one env var away.
         const int64_t avail_m   = pool_available_ram_bytes();
         const int64_t planned_m = planned_pool;
@@ -2566,6 +2596,7 @@ static void pool_decide_dio_locked(int64_t host_total, int64_t planned_pool) {
         // while the GPU computed ~2 % of a 4k-token prefill, and the whole expert set re-read per pass)
         // rather than the kernel's readahead.  The direct tier reads the same bytes as large unbuffered
         // `ReadFile`s and does not push the page cache around, so it is the memory-tight arm HERE even when
+        // the operator asked for `--load-mode mmap`.  `MOE_HOST_POOL_DIO=0` is the escape hatch.
         if (!g_pool_dio && tight) {
             g_pool_dio = pool_dio_effective(true);
             GGML_LOG_INFO("%s: host pool fill mode: O_DIRECT -- Windows takes the direct tier in the "
@@ -2640,6 +2671,7 @@ static void pool_transport_apply_locked(int next, const char * why) {
         return;
     }
     if (next == POOL_TR_FILE && !g_pool_stage_span) {
+        // the coupling above, for an explicit request (`--load-mode buffered`, MOE_HOST_POOL_TRANSPORT=file)
         GGML_LOG_WARN("%s: a buffered per-expert transport needs the coalesced prefill read "
                       "(MOE_HOST_POOL_STAGE_SPAN is 0, and the pair is the measured -41 %% arm): keeping the "
                       "MAPPING transport instead.  Unset MOE_HOST_POOL_STAGE_SPAN to use buffered reads.\n",
@@ -2648,6 +2680,7 @@ static void pool_transport_apply_locked(int next, const char * why) {
         why  = "the coalesced span is off, so the buffered arm is refused";
     }
     if (next == POOL_TR_DIO && !pool_dio_effective(true)) {
+        // r293: `--load-mode dio` PINNS the transport (there is no separate override any more), so this is the one
         // place the "can this platform read the file at all?" question is asked on the pinned path -- it used to be
         // asked only by `pool_decide_dio_locked`, which a pin skips.  `pool_dio_effective` has already WARNed; land
         // on the mapping, which every pool has (its master IS the mapping), rather than half-applying the disk tier.
@@ -2693,6 +2726,7 @@ static void pool_transport_init_locked(const table_t & t, int64_t planned_pool) 
     // TODO #332: the first pool build cannot be inside the `--fit` probe's quiet log scope, so it is one of the
     // three points that report what `parse_env()` buffered (a no-op after the first).
     env_log_flush();
+    // `MOE_HOST_POOL_DIO=0|1` and `MOE_HOST_POOL_TRANSPORT=map|file|dio` were REMOVED: `--load-mode` IS the
     // demand-transport decision (it reports itself through `moe_cache_set_host_fill_mode`), so a separate
     // override was a second spelling of the same choice.  Say so rather than ignoring them, because a stale
     // `runme` would otherwise silently run an arm it did not ask for.  Reported HERE because it belongs to the
@@ -2717,6 +2751,7 @@ static void pool_transport_init_locked(const table_t & t, int64_t planned_pool) 
         }
     }
     // The PLACEMENT transport is its own decision (`MOE_HOST_POOL_PLACEMENT_MODE`) and is reported here, once per
+    // load, because it does NOT follow what the demand line below names: a placement read is a copy into the
     // pool's own storage, so the page cache cannot keep the second copy (r273: +33.7 GiB high-water buffered
     // against +3.9 GiB O_DIRECT for the same bytes).
     {
@@ -2724,6 +2759,7 @@ static void pool_transport_init_locked(const table_t & t, int64_t planned_pool) 
         if (!place_reported) {
             place_reported = true;
             // wip/apu-expert-gtt (issue #347): the ARENA tier has no placement at all -- its reads are demand
+            // fills and prefill spans, sized from the load mode below.  Reporting a PLACEMENT transport there
             // named a decision with no consumer (and the tier's preflight says the pool does not apply).
             const bool pdio = pool_bulk_fill_dio() && pool_file_io_available();
             if (!g_gtt_arena) {
@@ -2745,6 +2781,7 @@ static void pool_transport_init_locked(const table_t & t, int64_t planned_pool) 
         g_pool_transport = -1;
         pool_transport_apply_locked(g_pool_tr_mode, "pinned by --load-mode");
         // r273: `pool_decide_dio_locked()` NEVER RUNS when the transport is pinned, so the one test that asks
+        // "can this box afford a buffered fill at all?" was silently skipped for every `--load-mode
         // mmap|buffered|dio` run -- which is how a mirror plan reached a 2x page-cache footprint on a box that
         // the test would have flagged.  The pin still WINS (an operator who named the transport gets it), but
         // the log states the trade it is taking, and names the arm that would avoid it.  The one-shot
@@ -2768,6 +2805,7 @@ static void pool_transport_init_locked(const table_t & t, int64_t planned_pool) 
         // memory-tight warning above never fires -- yet a pinned `map` transport is exactly the arm that
         // turns every arena miss into a `memcpy` out of the pageable model mapping, i.e. GGUF pages that
         // become MAPPED page cache and are evicted/re-faulted under a memory cap (the cgroup `memory.max`
+        // case in issue #347).  The arena's read transport is `--load-mode`'s decision like any other, so
         // name the arm and the one that reads straight into a slot.  The arena records its set in the
         // per-device preflight bytes (its host-pool accumulator is deliberately not built on this tier).
         const int64_t arena_set = t.device >= 0 && t.device < GGML_CUDA_MAX_DEVICES
@@ -3142,6 +3180,7 @@ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t
 // r215: the pinned host pool's BACKING.  `cudaHostAlloc(Portable|Mapped)` pins page by page, so the
 // 48 GiB mirror of a `-ncmoe all` model costs ~5.4 s of pure pinning -- and it pins a zero page for every
 // 4 KiB page that the mirror fill then overwrites.  Two changes, both measured (gfx1201,
+// Qwen3.8-Flash-Next IQ3_S, `-ncmoe 48 --load-mode mmap`, cold page cache):
 //
 //   * back the pool with an anonymous `mmap` + `MADV_HUGEPAGE` (2 MiB pages) and pin it with
 //     `cudaHostRegister` AFTER the mirror has been filled, so the pin walks pages that already exist
@@ -3224,6 +3263,7 @@ static void pool_mmap_thp_release(host_pool_t & p) {
 // because WHEN the tier goes is what the report is about:
 //   =1      refuse every pinned allocation from the start: no pool is ever built and no ring ever grows (the
 //           "the tier never came up" shape)
+//   =late   let the load build its pools and let the arena size, then refuse the FIRST bounce-ring grow
 //           after that -- the field's sequence: the pool works, a later fill needs one new ring entry, the
 //           driver says no, the tier latches off, and every pool that already exists must keep serving from
 //           the memory it already owns
@@ -3272,6 +3312,7 @@ static host_pool_t * table_pool_locked(table_t & t) {
     // `g_pinned_off` check); this lookup did not, so ONE late refusal made every pool that had already been
     // built unreachable -- and every fill from then on went through the pageable model mapping, i.e. a
     // driver-staged copy, which is the exact thing the pool exists to avoid, on the exact box where the
+    // pinned budget is the scarce resource.  Field shape (issue #278): the pools are built at load, the
     // ceiling is reached during the prefill, and from the latch on every expert copy is pageable.  A pool
     // slot that exists is already pinned, so serving out of it asks the driver for nothing.
     const void * key = t.host;
@@ -3452,6 +3493,7 @@ static host_pool_t * table_pool_locked(table_t & t) {
             g_pinned_tier_bytes += (int64_t) pool_bytes;
             void * dev    = nullptr;
             if (p.mmap_bytes == 0) {
+                // the CUDA arms are pinned already: take their alias from the ALLOCATION and shift it
                 if (cudaHostGetDevicePointer(&dev, mem, 0) != cudaSuccess) {
                     (void) cudaGetLastError();
                     dev = mem;
@@ -3696,6 +3738,8 @@ static bool pool_fill_slot_locked_impl(host_pool_t & p, int expert, char * dst) 
 // EMPTY slot; a full pool means both tiers already cover what they can, and the miss is served from the
 // model mapping / the disk (or, on the decode band, swapped with the arena victim).  That is what stops the
 // old behaviour -- every miss evicting some other resident -- from turning one cold token into a storm of
+// re-reads.  Nothing evicts any more, on either band: the load-time prewarm and the one-shot prompt-tally
+// re-rank are PLACEMENT fills, so they take a free slot and stop when the pool is full (`pool_fill_batch_locked`
 // reserves destinations up front, `pool_fill_empty_locked` is its serial fallback), which is why the pool's
 // census reads `0 evictions` by construction rather than by policy.
 
@@ -3761,6 +3805,7 @@ static void pool_free_locked(host_pool_t & p) {
 }
 
 // The first slot that holds no expert and is not being retired/reserved (-1 when the pool is full).
+// `keep_free` is the number of slots the caller must leave untouched.  W2's exchange passes 0 (it may take
 // the last one) while every fill path passes the reserve, so the headroom exists for the demote instead of
 // being immediately consumed by the next incoming expert.  Measured why this matters: reserving headroom by
 // shrinking `slots` instead does nothing at all, because `slots` is the capacity everywhere and the fill
@@ -3798,6 +3843,7 @@ static bool pool_sink_active(const host_pool_t * p) {
 // 12-expert gap, so the reserve held free the very slots the complement needed, every prefill fill was refused,
 // and each prefill ubatch re-read the missing experts through the bounce ring -- first-pass 50k prefill
 // 1837 t/s with `MOE_HOST_POOL_SINK=0` against 867 with it, decode flat (76.6 vs 76.1).  Two rules follow and
+// both are load-bearing:
 //   * a PREFILL fill passes `prefill=true` and ignores the headroom entirely (`pool_fill_empty_locked`,
 //     `stage_span_fill`): it is the coverage path, and leaving slots free for a demote is meaningless while a
 //     ubatch is staging the whole host table, and
@@ -3917,23 +3963,31 @@ static char * pool_fill_empty_locked(host_pool_t & p, int expert, int * out_slot
 // r215: a FULL-MIRROR pool (every expert of the tensor) is one contiguous allocation of
 // `n_experts * host_bytes`, and the GGUF expert layout is expert-major at exactly that stride -- the slot
 // for expert `e` is `base + e*host_bytes` at file offset `file_offs + e*host_bytes`.  So the whole mirror is
+// ONE sequential pass over the tensor, the same read the `--load-mode none` host-master path issues,
 // instead of one `host_bytes` memcpy per ranked slot out of the page-cache-backed model mapping.
 //
 // Measured (Qwen3.8-Flash-Next IQ3_S, `-ncmoe 48 -lm mmap`, cold page cache): the 48 GiB mirror went from
+// ~10.8 s to ~7.4 s -- 4.5 -> 6.5 GB/s, the rate the direct load gets -- and it stops faulting a second
 // 48 GiB into the page cache that cannot be kept beside the pinned mirror.  The fill ORDER is content-free
 // here (`slots == n_experts`, so every expert is resident either way); the prior still decides the layout
 // whenever the budget is smaller than the tensor, via the ranked path below.  `MOE_HOST_POOL_BULK=0`
 // restores the per-slot fill (the A/B arm).
 //
+// THE PLACEMENT READ IS O_DIRECT, WHATEVER `--load-mode` SAYS.  A covering fill is a PLACEMENT, not a cache
 // miss, and a buffered one is a 2x over-commit: the pinned pool is not the read buffer, so `pread` still
 // materialises the whole expert set in the PAGE CACHE first (the file pages the block layer DMAs into) and
+// only then copies it into the pool.  Measured on the 2x R9700 box with `--load-mode buffered` + `-lme 70`
 // against a 54 750 MiB set: the fill adds up to 54 750 MiB of page cache on top of 54 750 MiB of pinned pool
 // (~110 GiB on a 91 GiB box), and because the expert tensors stay MAPPED as the pool-backed master,
 // `posix_fadvise(DONTNEED)` cannot drop those pages afterwards (it skips mapped pages -- see the transport
 // declarations).  The box then reclaims anonymous pages to make room, i.e. zram/swap, and the fill runs at
 // 6.5 GB/s while the UI freezes.  r215 built this path for O_DIRECT for exactly this reason; r262 made the
+// fill mode follow `--load-mode` and silently re-enabled the amplification for every `buffered`/`mmap` load.
+// `--load-mode` stays the DEMAND-read transport (a per-expert miss is a few hundred KiB, where buffering
 // through the page cache is the measured win); the one-shot placement read never wants the page cache.
 // `MOE_HOST_POOL_PLACEMENT_MODE` (renamed from `MOE_HOST_POOL_BULK_DIO`) is the ONE switch that deliberately
+// does NOT follow `--load-mode`, and the reason is above: a placement read is a copy into the pool's own
+// storage, so the load mode's caching choice is the wrong question to ask.  `dio` (default) = O_DIRECT;
 // `buffered` = a buffered `pread`, which also lands the set in the page cache (the A/B arm).
 // There is deliberately no third `map` value: the placement loader reads the FILE (that is what makes it one
 // sequential/threaded read per tensor), and `buffered` is already the arm that goes through the page cache.
@@ -4073,6 +4127,7 @@ static bool pool_mirror_bulk_fill_locked(host_pool_t & p, const table_t & t) {
                   (double) total / (1024.0 * 1024.0) / std::max((double) us / 1e6, 1e-6),
                   dio ? "O_DIRECT placement read, no page-cache copy"
                       : "buffered placement read (page cache as well as the pool)");
+    // The placement is done: drop the fd so every later DEMAND fill opens in the transport `--load-mode` asks
     // for.  Leaving an O_DIRECT fd here would make an unaligned demand `pread` fail with EINVAL.
     pool_close_file(p.fd);
     p.fd = -1;
@@ -4166,6 +4221,7 @@ static void pool_rank_experts_locked(const table_t & t, std::vector<int32_t> & o
 // `rank` = the pre-r231 order (the prior's), i.e. a random walk over the file.  The SET is identical either way
 // (only where an expert lands changes, and the slot an expert lands in is arbitrary by construction), so this
 // is pure ordering.  r231 gave the rule to the band-transition re-layout; r270 (`TODO` #318) extends it to the
+// load-time prewarm, which was still walking the file at random -- see the measured note in
 // `pool_prepopulate_locked`.
 static bool pool_fill_in_file_order() {
     static const bool offset = [] {
@@ -4177,6 +4233,7 @@ static bool pool_fill_in_file_order() {
 
 static void pool_prepopulate_locked(host_pool_t & p, const table_t & t) {
     // TODO #318 (`MOE_EXPERT_SEED`): a pool that holds a SUBSET of its tensor is SEEDED -- the layout is a
+    // choice (which experts to front-load) and the demand path makes the same choice for free, in the order
     // the run actually wants them.  A pool that COVERS its tensor is a PLACEMENT: every expert has a slot, so
     // the fill is the placement, and the device remap's covering-pool cold source needs it complete.
     if (seed_defer_pool(p)) {
@@ -4233,6 +4290,7 @@ static void pool_prepopulate_locked(host_pool_t & p, const table_t & t) {
     pool_rank_experts_locked(t, rank);
     const int k = p.slots < p.n_experts ? p.slots : p.n_experts;
     // TODO #318: the SET is the prior's top `k` (unchanged), the ISSUE ORDER is the file's -- the same rule
+    // r231 gave the band-transition re-layout, now for the load-time prewarm.  Measured on `soar` (Flash-Next
     // GSQ-IQ3_XXS, `-lme 32`, cold page cache, 80 % coverage): the prewarm is 43 GiB of ~0.55 MiB reads, and
     // walking the file at random under a full page cache costs ~30 % more than walking it forwards.
     std::vector<int32_t> want(rank.begin(), rank.begin() + std::min<size_t>((size_t) k, rank.size()));
@@ -4369,6 +4427,7 @@ static void pool_rerank_from_heat_locked(table_t & t) {
         std::sort(todo.begin(), todo.end());
     }
     int filled = 0;
+    // rNNN: the same placement queue the load-time prewarm uses (see `pool_fill_batch_locked`): this loop is a
     // one-shot bulk re-layout, not demand churn, so its reads may run at depth.  The serial loop below keeps the
     // existing fallback semantics for whatever the batch could not place.
     filled = pool_fill_batch_locked(*pool, todo.data(), (int) todo.size());
@@ -4441,6 +4500,7 @@ static int bounce_acquire(table_t & t) {
             // "drained" and hand this entry back while its `cudaMemcpyAsync` may still be reading it, which
             // tears the next expert's bytes into an arena slot.  Say so once; a persistently unqueryable
             // entry is still reused (skipping it forever would grow the ring without bound), so this line is
+            // the tripwire that says the ring is no longer load-bearing.
 #if defined(GGML_USE_HIP)
             const hipError_t qe = hipEventQuery((hipEvent_t) t.bounce[(size_t) i].ev);
             const bool ready = qe != hipErrorNotReady;
@@ -4618,6 +4678,7 @@ static bool table_slice_readable(const table_t & t) {
            t.src_off + t.expert_bytes <= t.host_bytes;
 }
 
+// TODO #87: `allow_empty_fill` lets the demand path take an EMPTY pool slot for a miss (and then keep it --
 // the pool is the other tier, not a bounce buffer).  It never evicts: a full pool misses through the bounce.
 // Caller holds `g_mutex`.
 static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, bool allow_empty_fill,
@@ -4895,6 +4956,7 @@ static bool direct_fill_wanted() {
 // Read ONE expert straight into its arena slot.  Fills, or returns false so the caller falls back to the
 // bounce path (never a partial write: the read is one `pread` of the exact bytes, or nothing).
 //
+// ORDERING, and why this drains: the fused MoE kernels take the arena address as a launch parameter, so the slot
 // this fill is about to overwrite may still be read by work the previous ubatch queued on `stream`.  The bounce
 // path is safe without a sync because its copy is stream-ordered; a host `pread` is not.  So drain the stream
 // first -- and count the drain separately, because that cost is the whole question this optimisation has to
@@ -5046,10 +5108,12 @@ static cudaError_t fill_slot_from_host(table_t & t, void * dst, size_t expert, c
     // expert for the whole run, so every fill is a direct H2D from pinned memory.
     // wip/host-expert-pool-surplus: keep the pool's copy whenever its capacity exceeds the COMPLEMENT (the
     // experts the arena does NOT hold).  The surplus is spent mirroring the arena-resident weights, so a budget
+    // that is merely "big enough for the complement" already stops the un-load/re-read cycle, and a budget that
     // covers the whole tensor mirrors it completely (measured: retiring those copies cost 20 116 synchronous
     // page-cache memcpys in the first 300 decode tokens at full coverage).  A pool too small for the complement
     // retires it, so the space can hold a complement expert -- the historical bounded layout.
     const int  n_arena  = (int) t.expert_slot.size();
+    // TODO #269: a pool whose capacity COVERS the tensor mirrors it, so it must never un-load an expert just
     // because the arena also holds it.  That is the same argument the surplus case below makes, taken to its
     // conclusion -- and it is also what makes the decode remap's cold map stable: a retirement is the ONLY way
     // an expert that is resident can lose its slot (the demand path never evicts a resident and a covering
@@ -5214,6 +5278,7 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
         // `cudaErrorInvalidDeviceFunction` here, which printed `invalid device function` and sent the
         // reporter looking at the device -- the actual cause was a refused `cudaHostAlloc`.  Keep the two
         // cases apart and report each one's real reason.
+        // The incoming expert MAY take an empty pool slot, even with the exchange on: `pool_free_slot_locked`
         // already refuses to hand out one that the reserve is holding for the demote, which is what bounds the
         // competition.  Refusing empty fills outright was wrong and measurably harmful -- it turned the pool
         // into a demote-only cache that never read from disk, so at -lme 12 the hit rate collapsed to 4.4 %
@@ -5436,6 +5501,7 @@ static bool heat_seed_above_floor(const table_t & t) {
 // those residents while it wants them -- measured, the seeded arena's hit rate is unchanged), and they are only
 // DESIGNATED as landing.  The seed's rank order puts the coldest experts last, so the reserve is exactly the
 // K experts decode cares least about, the same ones the LFRU would have evicted first anyway.  A decode miss may
+// still take one (it is a legitimate resident right up to that point) -- that is decode's own eviction, and the
 // price is that this table's reserve is one slot smaller.  Nothing here ever evicts a slot that is not part of
 // the reserve, which is the policy the maintainer chose.
 static int  pf_landing_reserve(const table_t & t);
@@ -5565,6 +5631,7 @@ void apply_prefill_seed_locked(table_t & t) {
 }
 
 // wip/moe-heatmap-persistence: seed the arena at sizing from the PERSISTED heat map (loaded at model
+// load), so a cold start begins with the previous run's hot set.  Same provisional bulk admission as
 // the prefill seed, but the ranking is the cross-run prior and it is not gated on
 // MOE_EXPERT_CACHE_PREFILL_SEED.  Call it BEFORE `apply_prefill_seed_locked` so the persisted prior
 // wins the (empty-arena) race for slots 0...
@@ -5940,6 +6007,7 @@ static void heat_map_load_locked(const std::string & path) {
 
 // V2.0 block 09: the shard-independent sidecar stem.  A sharded GGUF is handed to the loader as
 // whichever shard owns the first host-expert tensor, so keying the sidecar on the raw path wrote one
+// map per shard and which one existed depended on the load order (the observed mess: 00001/00003/
 // 00004/00008 in one directory).  Normalise to the model base name: strip a trailing ".gguf", then the
 // llama.cpp split marker "-NNNNN-of-NNNNN" (see `llama_split_path`, `src/llama.cpp`), so every shard of
 // one model maps to exactly one name.  The ".moe-heatmap" extension is added by the caller.
@@ -6009,6 +6077,7 @@ static void heat_map_warn_retired_locked(const std::string & dir, const std::str
 #endif
 }
 
+// Resolve the sidecar path (model dir, else a writable cache dir) and load it.  Called once, from the
 // loader's first host-source registration (which carries the GGUF path).  Caller holds `g_mutex`.
 static void heat_map_open_locked(const char * model_path) {
     if (!g_heat_on || g_heat_path_set || model_path == nullptr || model_path[0] == '\0') {
@@ -6040,8 +6109,10 @@ static void heat_map_open_locked(const char * model_path) {
         g_heat_path     = std::string(env_dir) + "/" + base_name + ".moe-heatmap";
         g_heat_write_ok = access(env_dir, W_OK) == 0;
     } else if (g_heat_frozen) {
+        g_heat_path     = primary;   // MOE_EXPERT_HEATMAP=load: load + seed, never write
         g_heat_write_ok = false;
     } else if (primary_readable && access(primary.c_str(), W_OK) != 0) {
+        // A read-only heat map IS the freeze signal: load and seed from it, never overwrite it, and do
         // NOT fall back to a cache directory (that would ignore the curated map and keep learning).
         g_heat_path     = primary;
         g_heat_write_ok = false;
@@ -6772,6 +6843,7 @@ static bool moe_cache_tables_complete_locked() {
 }
 
 // wip/apu-expert-gtt P3c: is this table one of the MTP/nextn HEAD's?  The head is read on every draft step, so it
+// is pinned at its FULL slot count and nothing may take a slot from it -- not the policy (it has no free-slot
 // shortage to evict for), not the pressure paths below (a compute allocation or a shrink must pick another
 // table), and not the re-arm (it never stands down).  The maintainer's rule, 2026-11-11: "the draft weights
 // (whether embedded or a separate file) are not subject to being evicted".
@@ -6818,6 +6890,7 @@ void alloc_all_locked() {
     g_sized = true;
     // wip/apu-expert-gtt P4: the GTT arena tier has NO host pool (pinning is refused on an integrated device),
     // and r262 initialises the adaptive host-read transport at the first POOL build -- so on this tier the
+    // ladder kept its compile-time default and `--load-mode buffered|dio` / `MOE_HOST_POOL_TRANSPORT` never
     // owned the read (measured: `MOE_HOST_POOL_TRANSPORT=file`/`=dio` both reported `map`).  Apply it here
     // instead.  A PIN is applied as itself (an A/B arm must be the arm it names); `auto` starts optimistically
     // on the mapping, which is what the bounce path already did, so the first apply changes no behaviour -- it
@@ -7005,6 +7078,7 @@ void alloc_all_locked() {
     }
 
     // Auto floor: below this total arena the fixed per-op cost outweighs the CPU bytes it saves, so
+    // disable the cache entirely and take the CPU expert path.  This must be a full disable, NOT a
     // zero-slot arena: a registered table with no arena stands the cache-band MoE fusions down (the
     // per-op path), which is ~8x slower than the cache-less run's fused path (measured: MIB=64 ->
     // 4.3 t/s vs MIB=0 32.0).  Disabling here (before the first decode graph is built) leaves the run
@@ -7229,6 +7303,7 @@ void alloc_all_locked() {
     // actually allocates, so under fragmentation one table can fall short; instead of a per-table
     // shrink (which breaks the invariant and, before the `t.slots = got_slots` fix, over-read the
     // arena), free the layer, allocate the largest slices first, and if any table still falls short
+    // take the achieved minimum and retry.  The count only decreases, so it converges.
     {
         std::map<int, std::vector<int>> by_layer;
         for (int i = 0; i < (int) g_tables.size(); ++i) {
@@ -7460,6 +7535,7 @@ void alloc_all_locked() {
     // false, so `devremap_ok_locked` never has to ask a question whose answer could change later (a graph
     // capture needs a per-shape constant).  A host pool that covers the tensor gives every expert a
     // resident slot, so the remap can encode a cold read as `slots + pool slot` even though the master is
+    // pageable and has no device mapping -- which is the default `-lme auto` layout on a mapped load
     // ("a pinned per-EXPERT pool of the whole host expert set (a MIRROR)").
     for (table_t & t : g_tables) {
         t.dr_pool_ok = t.slots > 0 && !table_cold_ok(t) && pool_covers_table_peek_locked(t);
@@ -7573,6 +7649,7 @@ bool moe_cache_ready() {
         return false;
     }
     // No registered routed-expert table (a fully-resident model: `-ncmoe 0`, or a `-ncmoe` that did not
+    // offload): the cache can never take an input over, so there is nothing to wait for and CUDA graph
     // capture must not be held off.  Tables register during the scheduler split of the first compute,
     // before any capture is attempted, so a host-expert model still holds capture until it is sized.
     if (!moe_cache_has_tables()) {
@@ -7588,6 +7665,7 @@ bool moe_cache_ready() {
 // shared GTT window -- this box reports "Total VRAM: 124000 MiB" on a 128 GiB machine -- so the arena's
 // AUTO sizing ("free VRAM") reads the whole host pool, and the weights, the pinned host-expert master
 // and the arena all compete for one budget.  Measured (2026-10-19, 35B-A3B Q4_K_M, `-ncmoe 40`, no
+// explicit MIB): a 123 GiB box went to 121 GiB resident + 13 GiB of swap before the load finished.
 //
 // There is also nothing to win: an expert in the host master is already device-reachable through the
 // same physical memory, so a slot in the arena would hold a copy of bytes the device can read anyway.
@@ -7615,6 +7693,7 @@ static bool moe_cache_shared_pool_device(int device) {
 
 bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserve_bytes) {
     // Issue #136: `parse_env()` must not depend on `ggml_backend_cuda_init()` having run first.  With
+    // `--fit off` the fit probe load is skipped, so this preflight runs before any backend init and
     // `g_enabled`/`g_auto` are still false; the old early return below then left `g_slab_armed` unset and
     // the expert cache ran on a raw cudaMalloc arena (the pre-slab crash mode).  Parse (once) now.
     {
@@ -7660,6 +7739,7 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
         }
     }
     // wip/umem-arena-guard: refuse the arena on a shared host/device memory pool (see the helper above).
+    // This runs at model load, before any table registers, so the whole cache stack (arena, pool, heat
     // map, cache-band fusions) stays inert and the run behaves like `MOE_EXPERT_CACHE_MIB=0`; the
     // backend wrapper then also disarms the movable-boundary slab.  Latches via `g_enabled`, so a second
     // preflight (the `common` draft/MTP aux call) does not repeat the message.
@@ -7731,8 +7811,10 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
         return true;   // an explicit MOE_EXPERT_CACHE_MIB is used verbatim; no early floor
     }
     // The floor is a one-time early decision, but the aux estimate is only known from `common` (after the
+    // model load).  Re-run it when a larger aux arrives so the load-time aux-0 answer cannot silently
     // keep a cache that the with-draft projection would have declined -- and re-run it while the cache is
     // DECLINED even for a smaller aux: a windowed MTP draft (--spec-draft-kv-window) derives a much
+    // smaller reserve than the flat constant the load-time call can only use, so that call is the
     // pessimistic one, and a decline it reached must not survive the real number.
     if (g_preflight_done && aux_reserve_bytes <= g_preflight_aux && g_enabled) {
         return g_enabled;   // latch while the cache is on: the call with the largest aux so far decides
@@ -7852,6 +7934,7 @@ bool moe_cache_gtt_arena() {
 
 void moe_cache_set_extra_reserve(int device, size_t bytes) {
     // WIP r42 (TODO #42): hold this many bytes of the free VRAM for the post-prefill compute layout, so
+    // the arena does not take the space a later compute growth (or the grow-in-place realloc) needs.
     // Called at the prefill -> decode transition, before the arena is sized.
     // device-global; the `device` argument is accepted so the per-device call site is unchanged
     (void) device;
@@ -7886,6 +7969,8 @@ static bool residency_audit_locked(int device) {
         }
         all += (int64_t) t.n_experts * (int64_t) t.expert_bytes;
     }
+    const int64_t cov_m = g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+    const int64_t all_m = g_res_host_mirror[device].load(std::memory_order_relaxed);
     if (cov != cov_m || all != all_m) {
         GGML_LOG_WARN("%s: dev=%d: the residency mirrors drifted from the table set (covered %.1f vs %.1f MiB, "
                       "host %.1f vs %.1f MiB) -- a `t.slots`/registration change is missing its accounting\n",
@@ -7972,6 +8057,7 @@ int64_t moe_cache_resident_bytes(int device) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return 0;
     }
+    return g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
 }
 
 bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t * gather_read) {
@@ -7987,6 +8073,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t 
     // how many bytes come over the link in the steady state.  That capacity IS the device's resident expert bytes
     // (`g_arena_dev_bytes`, kept O(1) by `arena_bytes_delta`), so no second mirror is needed.  Lock-free -- see the
     // mirrors' comment.
+    const int64_t cov = g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+    const int64_t all = g_res_host_mirror[device].load(std::memory_order_relaxed);
     if (covered != nullptr) { *covered = cov; }
     if (host != nullptr)    { *host    = all; }
     return all > 0;
@@ -8072,6 +8160,7 @@ static void stand_down_table_locked(table_t & t, int idx) {
     // TODO #70: the arena's backing is RETURNED, so the table must not keep the pointer.  A slab-backed
     // table used to keep `t.arena` here (on the theory that a VMM arena keeps its reserved VA across a
     // stand-down), but `ggml_cuda_slab_arena_free` puts the range back on the slab's free list -- the work
+    // pool or another table can take it -- while `alloc_table_locked` reads a non-null `t.arena` as
     // "already allocated" and reuses it at the requested slot count.  A re-arm of a table that an
     // allocation-OOM stand-down had dropped therefore claimed slots in a range it no longer owned
     // (measured as `[validate device-malloc-yield] ... layer=46 slots=0..512` right before an eviction +
@@ -8098,6 +8187,7 @@ static void stand_down_table_locked(table_t & t, int idx) {
         ggml_cuda_graph_mem_freed(old_device);
         if (old_arena != nullptr) {
             // The slab OWNS the arena's VA, so this only returns the range to the slab's free list (the
+            // work pool can then take it, or the arena can hand it to another table); the plain path's
             // arena is a cudaMalloc the table owns outright.
             free_arena_backing(old_device, old_arena, old_reserved, old_slots, t);
         }
@@ -8138,6 +8228,7 @@ bool moe_cache_shrink_step(int device) {
             continue;
         }
         // P3c: never the MTP/nextn head.  It is pinned at full residency and read on every draft step, so a
+        // compute allocation must take its bytes from the trunk instead (the head's tables are a whole layer, so
         // standing one down would also break the layer's slot-uniformity invariant).
         if (table_pinned_head(t)) {
             continue;
@@ -8481,6 +8572,7 @@ void moe_cache_forget_all(int device) {
     g_heads_zeroed.clear();
     // Per-model preflight accounting (see `moe_cache_tables_complete_locked`): the expectations were the
     // dead model's host bytes and the unregisterable set is keyed by ITS tensor data pointers, which the
+    // allocator will reuse.  The next model's load preflights again and re-derives them.
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
         if (device < 0 || d == device) {
             g_preflight_device_bytes[d] = 0;
@@ -8530,6 +8622,7 @@ void moe_cache_disable_streaming(const char * why) {
 //
 // Returns true when at least one table was re-armed.  The caller must run it at a point where no graph
 // is in flight and the compute buffer has already been dropped (the drop site re-reserves the narrow
+// layout first), so the CPU-side take-over decisions of the next graph all see the same residency.
 //
 // TODO #70: a re-arm is LAYER-UNIFORM OR THE LAYER IS STOOD DOWN, never partial.  The arena a re-arm sizes
 // against can be smaller than the one the sizing pass saw (that is the whole reason a table was evicted),
@@ -9069,6 +9162,7 @@ size_t moe_cache_evict_slab_range(int device, void * lo, void * hi) {
         // TODO #70: a captured graph bakes a table's arena address into the MoE kernels' launch parameters
         // (the arena is a raw device pointer, not a tensor source, so `ggml_cuda_graph_update_required`
         // cannot see it).  The bytes just went back to the slab's free list -- where the work pool or
+        // another table can take them -- so no capture that baked them in may be replayed.  This is the
         // same invalidation `free_arena_backing` performs for the paths that go through it; this hook hands
         // the range back to the slab directly and so must bump for itself (belt and braces: a wide -> narrow
         // drop also shrinks the boundary and bumps through `work_alloc`, but a NARROW boundary move -- a
@@ -9327,6 +9421,7 @@ void moe_cache_validate(const char * where) {
 
 // True only when the cache has at least one registered routed expert table.  An empty cache (the model
 // is fully device-resident -- `-ncmoe 0`, or a `-ncmoe` that did not offload, e.g. on unified memory --
+// can never take an input over, so the cache-band fusion guard must not stand anything down: a cache-on
 // run has to stay byte-identical to the cache-less one.  Returns false before sizing.
 bool moe_cache_table_is_pool(const struct ggml_tensor * weight, int device) {
     // wip/host-pool-speed (#131): a routed expert table whose master is the read-only model MAPPING
@@ -9419,6 +9514,7 @@ bool moe_cache_host_pool_requested() {
 // wip/host-expert-tier: the persisted heat prior, opened by the model loader before it decides any
 // host-expert placement.  `moe_cache_set_host_source` opens it too, but only when the first tensor's DATA
 // is copied -- long after every buffer-type decision has been made, which would leave the pinned tier
+// with no ranking at load time.
 void moe_cache_set_host_pool_budget(size_t bytes, bool explicit_abs) {
     ensure_env();
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -9426,6 +9522,8 @@ void moe_cache_set_host_pool_budget(size_t bytes, bool explicit_abs) {
     g_pool_budget_explicit = explicit_abs;
 }
 
+// The loader's `--load-mode` as a READ TRANSPORT (rdna-boosts): 0 = the mapping, 1 = a buffered `pread` per
+// expert (`--load-mode buffered`), 2 = O_DIRECT (`--load-mode dio`), 3 = ADAPTIVE (`--load-mode auto`).
 // The three explicit arms LOCK the transport (no monitoring); `auto` is the only adaptive one.  An explicit
 // `MOE_HOST_POOL_TRANSPORT`/`MOE_HOST_POOL_DIO` wins over the loader (an A/B or a bisect must be the arm it
 // names), and a consumer that never calls this keeps the historical heuristic.
@@ -9615,6 +9713,7 @@ int moe_cache_table(const void * src0, int layer, const char * role, int n_exper
     g_sem_to_id.emplace(std::make_tuple(layer, sem_role((const ggml_tensor *) src0), device), id);
     bind_host_dev_locked(g_tables[id]);
     // The host set only grows with registration, so this is where its mirror is refreshed -- O(tables) once per
+    // table at load, never on the per-drop path.
     residency_host_refresh_locked(g_tables[id].device);
 
     // An explicit `MOE_EXPERT_CACHE_SLOTS` is uniform and immediate (also what the self-test uses);
@@ -10461,6 +10560,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
             }
         }
     }
+    // Finite-head guard (MMQ over-read): the quantized `MUL_MAT_ID` load speculatively reads past the
     // end of a routed expert into the NEXT expert slot's head.  The host path copies the whole table, so
     // those bytes are always finite; the pruned gather leaves them as the reused `input_cpy`'s stale
     // bytes (often NaN, and NaN * 0 = NaN poisons the tile).  Padding every routed expert on every gather
@@ -10608,9 +10708,11 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
         //
         // A run is served from the FILE in BOTH fill modes (issue #281): O_DIRECT when the disk tier is on,
         // a plain buffered `pread` otherwise.  This predicate used to require `g_pool_dio`, so a buffered
+        // --load-mode mmap run -- the field default since r212 -- could not coalesce at all and read every
         // missing expert out of the model MAPPING one at a time: ~0.65 MiB demand faults at 715 MiB/s on
         // the reporter's Windows box, a 13.9 GiB bounce ring, 185 k experts through the per-expert path and
         // 22 t/s prefill where the same box measured 70 t/s with O_DIRECT.  A buffered `pread` is the same
+        // page cache `--load-mode mmap` asked for (the mapping and the file share its pages), so this is
         // not a fill-source change on Linux -- it only stops the read granularity from depending on it,
         // and it gives Windows the Cache Manager's readahead instead of a fault per 4 KiB page.
         std::vector<uint8_t> span_done;
@@ -11047,6 +11149,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
                             t.prs_n = ne;
                         }
                         t.prs_host.assign(prs_new.begin(), prs_new.end());
+                        t.prs_gen   = g_write_seq.load();
                         t.prs_arena = (void *) t.arena;
                         t.prs_slots = t.slots;
                         if (cudaMemcpyAsync(t.prs_dev, prs_new.data(), (size_t) ne * sizeof(int32_t),
@@ -11128,6 +11231,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
                 (void) cudaGetLastError();
                 return false;
             }
+            t.prs_gen   = g_write_seq.load();
             t.prs_arena = (void *) t.arena;
             t.prs_slots = t.slots;
             g_prs_rebuilds++;
@@ -11210,6 +11314,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
         }
 
         // Refresh the immutable snapshot when the cache wrote since we built it, or the arena moved.
+        const uint64_t seq = g_write_seq.load();
         if (t.prs_dev == nullptr || t.prs_n != t.n_experts) {
             if (t.prs_dev != nullptr) {
                 (void) cudaFree(t.prs_dev);
@@ -11444,6 +11549,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
 // Wait until `pending` reaches 0, working on the queue meanwhile (the caller is one of the readers).
 static void pf_read_wait(std::atomic<int> & pending) {
     pf_pool_t * P = pf_pool();
+    while (pending.load(std::memory_order_relaxed) != 0) {
         pf_job_t * job = nullptr;
         {
             std::lock_guard<std::mutex> lk(P->m);
@@ -11457,6 +11563,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
             continue;
         }
         std::unique_lock<std::mutex> lk(P->m);
+        if (pending.load(std::memory_order_relaxed) != 0) {
             P->done.wait_for(lk, std::chrono::milliseconds(1));
         }
     }
@@ -11507,6 +11614,7 @@ static int pool_run_reads(pool_fd_t fd, bool dio, size_t align, pool_read_job * 
             pj[(size_t) i].dio       = dio;
             pj[(size_t) i].align     = align;
             // `pf_read_submit` does NOT link the job to the batch -- the job's builder does, and a job whose
+            // `left` is null never decrements the counter, i.e. the drain waits forever (measured: a load that
             // sat on the progress spinner).  Same contract as the prefill engine's jobs.
             pj[(size_t) i].left      = &pending;
         }
@@ -11531,8 +11639,11 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n) 
     if (n <= 0 || p.failed || p.base == nullptr || p.host_bytes == 0 || p.n_experts <= 0) {
         return 0;
     }
+    // THE PLACEMENT TRANSPORT IS O_DIRECT, whatever `--load-mode` says -- r273's rule for the covering mirror,
+    // extended to every placement fill (the load-time prewarm and the one-shot band re-layout).  The reason is
     // r273's: the pinned pool is NOT the read buffer, so a buffered placement read materialises the whole set in
     // the page cache first and copies it in afterwards (~2x the footprint, and on a memory-tight box that is what
+    // thrashes).  What `--load-mode` / `MOE_HOST_POOL_DIO` still decides is the DEMAND transport -- the per-miss
     // reads during prefill/decode, where a warm page-cache hit for an evicted expert is a legitimate win and
     // r212's measurement stands.  `MOE_HOST_POOL_BULK_DIO=0` is the buffered placement A/B, and a filesystem or
     // platform that refuses O_DIRECT falls back to it mid-batch with one WARN rather than failing the fill.
@@ -11559,6 +11670,7 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n) 
     }
     size_t place_align = POOL_PLACE_ALIGN;
     pool_fd_align(pfd, &place_align);
+    // Reserve the destinations FIRST, in the same order the serial loop would take them (`pool_free_slot_locked`
     // with the same reserve), so a batch and a serial fill place the same experts in the same slots.  Marking the
     // slot's expert now is what keeps the next pick from handing it out again; `slot_state` stays 0 (not
     // resident) until the read has succeeded, and nothing else can observe it while `g_mutex` is held.
@@ -11645,6 +11757,7 @@ struct pf_win_t {
 // O_DIRECT needs an aligned offset, length AND buffer, so a direct window is read padded (`blen`) and its bytes
 // start part-way into the ring buffer (`skip`).  A GGUF offset is only `general.alignment` (32 B) aligned, so
 // without that round-out EVERY direct span is short and silently falls back to the per-expert source -- measured
+// on the 122B (`--load-mode dio`, 24 576-token prefill, wip/prefill-in-place-arena P2a): `read 0.0 MiB in
 // 23 985 coalesced span(s)`, `fallback 24 486.7 MiB`, hook 10 253 ms against 3 146 ms on the buffered arm.  The
 // shape is `stage_span_fill`'s (the discrete pool path), which already had it right.  It is a no-op for the
 // buffered arm, which reads exactly `len` at `off` and so also cannot pad past EOF.
@@ -11799,6 +11912,7 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
         used_bits == nullptr || weight_cpy->data == nullptr || n_expert <= 0 || n_tok <= 0) {
         return false;
     }
+    // Prefill band only: at or below the cache's band the arena take-over owns the op, and staging a
     // <=band-token routing is the case the delivery already serves correctly.
     if (n_tok <= (int64_t) moe_cache_max_tok_dev(device)) {
         return false;
@@ -12540,6 +12654,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
     t.dr_lag_n = 0;   // this path runs the policy on the current routing; a pending device-remap lag is stale
     if (t.fill_failed) {
         // issue #274: this table's fills have failed, so it has no arena it can serve from.  Decline BEFORE
+        // anything is remapped: a take-over here would skip the scheduler's `input_cpy` copy and the consumer
         // would read an arena that was never filled.
         g_decline_all++;
         return false;
@@ -12595,6 +12710,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
     // `g_heat_prefill_ops` so a pre-prompt warmup pass does not consume the one-shot decision, and on the
     // pool so a run without `--host-experts pool` pays nothing.
     if (g_heat_on && g_pool_enabled && !g_pool_rank_done &&
+        g_heat_prefill_ops.load(std::memory_order_relaxed) > 0) {
         g_pool_rank_done = true;
         pool_rank_from_prefill_locked();
     }
@@ -12690,8 +12806,10 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
     }
 
     // OPEN 2: the wholesale-fallback invariant (see `moe_cache_take_over`) must hold for EVERY consumer,
+    // not just the fusion guard and the take-over hook.  While any table is stood down (a compute-buffer
     // OPEN 2 slab: the gate is per TABLE, not global.  The movable-boundary slab evicts the tables in the
     // chunks it hands to the work pool, so a PARTIAL cache is the normal state and the survivors must keep
+    // serving.  This hook, the take-over hook and `moe_cache_get_table` all require THIS table to have a
     // usable arena (`t.arena`/`t.slots` below), so they still agree per table; the only global decision is
     // the fusion guard (`moe_cache_has_arena()`), which stands the cache-aware fusions down.
 
@@ -12974,6 +13092,7 @@ static bool devremap_cold_ok_locked(const table_t & t) {
     return table_cold_ok(t) || t.dr_pool_ok;
 }
 
+// Constant for a table and shape once the cache is sized (a graph replay needs a constant take-over decision).
 static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok, int device) {
     return g_sized && !t.dr_failed && !t.fill_failed && devremap_cold_ok_locked(t) && t.n_slices == 0 && !t.identity &&
            t.arena != nullptr && t.slots > 0 && t.device == device && t.n_experts > 0 &&
@@ -13345,6 +13464,7 @@ bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy,
     return true;
 }
 
+// TODO #335/#336: a take-over hook tells the scheduler "do not fill `input_cpy`, I serve this table from the
 // arena", and the scheduler skips the copy for the whole split.  The slab can still take that arena BETWEEN
 // the hook and the consumer's launch -- `moe_cache_evict_slab_range` runs from inside a graph's execution,
 // because an op's workspace allocation can move the work boundary -- and then `moe_cache_get_table` declines
@@ -13439,6 +13559,7 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
     const bool up_ok   = lane_serves(src0);
     const bool gate_ok = gate == nullptr ? up_ok : lane_serves(gate);
     if (!up_ok && !gate_ok) {
+        // STAGED: the fused launch reads the scheduler's copies.  A take-over promise can still be outstanding
         // for a lane whose arena the slab took between the hook and this query (TODO #335/#336), and a fused
         // launch never passes the per-op dispatch that repairs it -- so re-fill each staged lane HERE, once, and
         // no call site has to remember (the gate+up pair, the MMB/MMQ triples and the down/swiglu folds all get
@@ -13479,6 +13600,7 @@ moe_cache_serve_status moe_cache_fusion_launched(moe_cache_serve_status status, 
 
 // Per-table fusion-guard query (wip/moe-verify-fusions OPEN 2).  Mirrors `moe_cache_take_over`'s
 // `identity` decision for THIS table, with no side effects, so the fusion guard and the scheduler
+// take-over agree per table instead of on the whole-graph `moe_cache_has_arena()`.
 bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight, int device) {
     if (!g_enabled || weight == nullptr) {
         return false;
@@ -13501,6 +13623,8 @@ bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight, 
 
 // Caller holds `g_mutex`.  The single identity decision shared by `moe_cache_take_over` (which acts on it)
 // and `moe_cache_serves_in_place` (which only reports it), so the scheduler's pre-staging query and its
+// take-over can never disagree -- a disagreement would either stage a slot nothing reads or read an arena
+// nobody filled.  Keyed on `(host master, device)` exactly like the take-over.
 bool moe_cache_identity_locked(const ggml_tensor * weight, int device, int * out_id) {
     const auto it = g_key_to_id.find({ (const void *) weight, device });
     if (it == g_key_to_id.end()) {
@@ -13987,6 +14111,7 @@ static void report_locked() {
     GGML_LOG_INFO("%s: takeover=%lld decline_all=%lld get_ok=%lld cold=%s cold_reaches=%lld\n",
                   __func__, (long long) g_takeover, (long long) g_decline_all, (long long) g_get_ok,
                   g_cold_uva ? "uva" : "off", (long long) g_cold_reaches);
+    // TODO #335/#336: a nonzero `broken` means a take-over's promise was broken by an arena eviction landing
     // between the hook and the consumer; `repaired` is how many of those had their skipped copy re-filled
     // (they must match, or a repair was skipped -- which logs).
     GGML_LOG_INFO("%s: take-over promises broken=%lld repaired=%lld stale=%lld\n",
@@ -14004,6 +14129,7 @@ static void report_locked() {
                   (long long) g_pf_fuse[3][1], (long long) g_pf_fuse[3][0],
                   (long long) g_pf_fuse_mixed);
     // issue #294: the decode/verify band's counterpart.  A nonzero IN-PLACE column says the fused launch read
+    // the arena (the take-over's promise is honoured); a nonzero mixed_lanes says a pair was stood down because
     // only one of its lanes was served, which is the state the per-op chain must resolve on its own.
     GGML_LOG_INFO("%s: decode MoE fusions: mmvf_glu=%lld/%lld mmvq_glu=%lld/%lld (in_place/staged) "
                   "mixed_lanes=%lld\n",
@@ -14330,6 +14456,8 @@ static void report_locked() {
         // One census op per (layer, role, device) table per token; integer division loses at most
         // (n_band_tables - 1) ops.  The denominator comes from the sizing snapshot, not from the live
         // table set (which the model teardown has already freed by the time this report runs).
+        const int64_t n_band_tables = g_band_n_tables.load(std::memory_order_relaxed);
+        const int64_t tokens = n_band_tables > 0 ? g_band_ops.load(std::memory_order_relaxed) / n_band_tables : 0;
         GGML_LOG_INFO("%s: expert access: hits=%lld fills=%lld colds=%lld (hit=%.2f%% fill=%.2f%% cold=%.2f%%)\n",
                       __func__, (long long) g_acc_hits, (long long) g_acc_fills, (long long) g_acc_colds,
                       100.0 * (double) g_acc_hits / (double) acc, 100.0 * (double) g_acc_fills / (double) acc,

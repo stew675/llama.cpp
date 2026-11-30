@@ -1075,6 +1075,8 @@ struct llama_model {
 
     // total number of parameters in the model
     uint64_t n_elements() const;
+
+    // TODO #135: a load-time guard against a degenerate `-sm tensor` device count.  It refuses (throws) a
     // split whose granularity-rounded per-device share of a HOST-RESIDENT expert table leaves a device with
     // zero columns of that table, which measures a silent ~5x decode cliff.  Geometry-derived (the loader's
     // own share rule + the quant's block size), so it carries no model list.  Called once at the end of

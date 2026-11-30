@@ -948,12 +948,16 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
                 if (threadIdx.y > 0) {
+                    // one write per warp (upstream ec3dac264's rule, as in mmvf.cu): with a lane-0-only
                     // reduction the other lanes' values are not the sum, and an unguarded write would
                     // race a different value into the same slot
                     if (threadIdx.x % warp_size == 0) {
+                        tmp_shared[threadIdx.y-1][j][i] = tmp[j][i];
                         if constexpr (has_fusion) {
                             if (use_gate) {
                                 tmp_shared_gate[threadIdx.y-1][j][i] = tmp_gate[j][i];
+                            }
+                        }
                     }
                 }
             }
@@ -1158,6 +1162,7 @@ static __global__ void mul_mat_vec_q_ksplit(
 
 // Mixed-type dense row concat (1 token, RDNA4; ggml_cuda_mmvq_cat2_ok): the row blocks of segment fusion.cat2_k run the body
 // of its own type (type_b, row stride fusion.cat2_stride_row), every other block the launch type's.  The type is chosen once
+// per block, so the RDNA4 decode grid loop (a block walking several row groups) is off for these launches.  Both types take the
 // same nwarps and the launch's rows per block, and each row keeps its own one-warp dot product, so every row computes
 // exactly what its standalone launch does.
 template <ggml_type type, ggml_type type_b, int rows_per_block, bool long_k, bool small_m>
@@ -1519,6 +1524,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             // narrow (1-warp) block for the small-M dense layers of a MoE
             // (GGML_CUDA_MMVQ_RDNA3_SMALL_M).  M is a weight dimension, so this scopes
             // to a tensor: every width of it -- and every launch of it, fused or not
+            // -- must take the same branch, or decode and the verify batch take
             // different K-split orders.
             const bool long_k = ncols_x >= 4096;
             const bool small_m = table_id == MMVQ_PARAMETERS_RDNA3_0 && mmvq_rdna3_0_small_m_weight(type, nrows_x);
@@ -1532,6 +1538,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     dims.first.x = nrows_x / c_rpb;
                 }
                 // RDNA4 single-token dense decode, one row and one warp per block: the time of this launch
+                // depends chaotically on the grid size (gfx1201: 2048 rows of Q5_K K=2560 take 11.9 us,
                 // 2032 rows 7.3 us, identical with the weights cache-hot, and moving the grid by one empty
                 // block moves the slowdown). A balanced grid of at most GGML_MMVQ_RDNA4_DECODE_GRID blocks
                 // walking the rows (or row pairs, see launch_ksplit) avoids it: up to -27 % at the bad sizes, and
@@ -1586,6 +1593,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
 #if defined(GGML_USE_HIP)
                 constexpr int c_rpb_weight = calc_rows_per_block_weight(type, c_ncols_dst, MMVQ_PARAMETERS_RDNA4, false, 1);
                 if constexpr (c_rpb_weight > 1) {
+                    // the rows the launch will actually use (Q8_0 short-K: 8-warp blocks take fewer rows;
                     // RDNA3_0 Q4_K: GGML_MMVQ_RDNA3_Q4K_WEIGHT_RPB, Q6_K: 2)
                     const int rpb_w = calc_rows_per_block_weight(type, c_ncols_dst, table_id, false,
                         calc_nwarps_weight(type, c_ncols_dst, table_id, long_k, small_m));
@@ -1601,6 +1609,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 }
                 // Single-token decode, two rows per block where a gfx1201 row sweep measured a steady win at every
                 // row count (not a grid-size effect, see GGML_MMVQ_RDNA4_DECODE_GRID; above that many blocks the pairs
+                // take the row loop): Q4_K / Q5_K (-1..-3 % against the one-row loop, more loads in flight per block;
                 // not long-K weights above 16384 rows, e.g. 17408-row FFN up/gate, where one row is ~1 % faster),
                 // IQ4_XS short-K from 6144 rows (below that the one-row loop is faster), Q8_0 short-K (8-warp blocks,
                 // K 640 / 2560: -19..-37 % / -4..-6 %), Q6_K long-K at 2176..3584 rows (-6..-8 %; fewer rows lose up
@@ -1700,6 +1709,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             launch_ksplit(std::integral_constant<int, 8>{});
         } break;
         // Dense rows at ncols_dst 9..16 keep the same ksplit kernel as the 2..8 band.  The RDNA4
+        // dense dispatch only reaches these when the MMQ path would take its slow non-128-row
         // "fallback" config (see ggml_cuda_mul_mat), so the reduction-order band 2..16 matches.
         case 9:  launch_ksplit(std::integral_constant<int, 9>{});  break;
         case 10: launch_ksplit(std::integral_constant<int, 10>{}); break;
@@ -2081,6 +2091,7 @@ void ggml_cuda_mul_mat_vec_q(
     // Quantize src1 to Q8_1 once per graph; matmuls sharing the same src1 data
     // (views of the same tensor included) reuse the buffer.  The cache identity is the
     // root's data pointer, but the buffer is filled from this tensor's pointer, so only
+    // offset-free views may take the root's entry.
     const ggml_tensor * src1_key = src1;
     while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
         src1_key = src1_key->view_src;
@@ -2234,6 +2245,7 @@ void ggml_cuda_op_ssm_gate_beta(
 
     // Quantize src1 to Q8_1 once per graph; reuse the same buffer as the other
     // matmuls over this input.  The cache identity is the root's data pointer, but the
+    // buffer is filled from this tensor's pointer, so only offset-free views may take
     // the root's entry.
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
     const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
@@ -2417,6 +2429,7 @@ static __global__ void ssm_conv_l2_gatebeta_fused(
     for (int r = 0; r < 4; ++r) {
         const int col = lane + 32*r;
         const int c   = base + bidx*head_k_dim + col;
+        // same arithmetic as ssm_conv_f32: load into registers, then
         // accumulate the weighted sum (identical rounding)
         float sumf = 0.0f;
         float x4[15] = { 0.0f };
@@ -2463,6 +2476,7 @@ void ggml_cuda_op_ssm_conv_l2_gatebeta(
 
     // Quantize src1 to Q8_1 once per graph; reuse the same buffer as the other
     // matmuls over this input.  The cache identity is the root's data pointer, but the
+    // buffer is filled from this tensor's pointer, so only offset-free views may take
     // the root's entry.
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
     const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
@@ -2492,6 +2506,7 @@ void ggml_cuda_op_ssm_conv_l2_gatebeta(
     const int device = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[device].cc;
     // wip/nwarps: the alpha/beta dot products here replace the dense mmvq weight launches the
+    // verify band runs, so they take the same row-scoped nwarps (M = the weight's row count).
     const int nwarps = get_device_table_id(cc) == MMVQ_PARAMETERS_RDNA3_0
                      ? calc_nwarps_weight(GGML_TYPE_Q8_0, 1, get_device_table_id(cc), false,
                                           mmvq_rdna3_0_small_m_weight(GGML_TYPE_Q8_0, src0_alpha->ne[1]))
@@ -2649,6 +2664,7 @@ void ggml_cuda_op_shexp_down_gate(
 
     // Quantize the swiglu to Q8_1 once per graph.  The cache identity is the root's data
     // pointer, but the buffer is filled from this tensor's pointer, so only offset-free
+    // views may take the root's entry.
     const int64_t ne10_padded = GGML_PAD(swiglu->ne[0], MATRIX_ROW_PADDING);
     const size_t q8_1_size = swiglu->ne[3]*swiglu->ne[2] * swiglu->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const ggml_tensor * src1_key = swiglu;
@@ -3127,6 +3143,7 @@ void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols)
 // V, K and Q projections of an attention layer) run as one ksplit launch, the rows of the others appended after the
 // largest weight.  Every row keeps its own unchanged dot product.  RDNA3_0: the launch config depends on the row count
 // only through small_m and the rows per block, which must agree for each weight and the total.  RDNA4: a row's dot
+// product does not depend on the row count at all (one warp, no small_m); the total may take two rows per block, so
 // every segment must have an even row count (Qwen3-30B-A3B -1 launch per layer).
 // Returns the index offset of the last fused matmul.  GGML_CUDA_MMVQ_ROW_CONCAT=0: off; GGML_CUDA_MMVQ_ROW_CONCAT_RDNA4=0:
 // off on RDNA4 only.
@@ -3341,6 +3358,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
             // the down table may be cache-managed; resolve the weight table and the routing onto the
             // compact arena/remap exactly as the gate+up+GLU site does (a single lane, so there is no
             // MIXED state to stand down for, and the STAGED answer has already re-filled a copy a broken
+            // take-over promise left empty -- `moe_cache_fusion_serve` owns that repair for every fusion).
             ggml_tensor src0_c, ids_c, gate_c;
             const ggml_tensor * mm_ids = mm_node->op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;
             const moe_cache_serve_status serve = moe_cache_fusion_serve(mm_node, mm_node->src[0], nullptr,
@@ -3628,6 +3646,7 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
         fusion.gate = &gate_c;
         ggml_cuda_mul_mat_vec_q(ctx, &src0_c, up->src[1], &ids_c, routed, &fusion);
     } else {
+        // STAGED: the lanes the scheduler copied (the serve query re-filled any a broken take-over promise
         // left empty).  src[2] is ids only for MUL_MAT_ID; on a dense MUL_MAT it is the weight scale
         // (upstream a38695013), so never hand it over as ids.
         const ggml_tensor * ids = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;

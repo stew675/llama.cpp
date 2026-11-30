@@ -100,6 +100,7 @@ extern "C" {
     // VA, which is what lets one pointer be both the fill destination and the kernel's source).  The budget is
     // the model loader's: it resolves `-lme` into bytes, so the same flag sizes the discrete box's pinned tier
     // and this one, and `source` says which arm produced the number for the census.  `report` prints the
+    // once-per-load census with the bytes the loader read from the GGUF into the GTT store.  No-op for a backend
     // without a GTT store.
     GGML_API ggml_backend_buffer_type_t ggml_backend_dev_gtt_store_open(ggml_backend_dev_t dev, size_t extent_bytes, const char * source);
     GGML_API void                  ggml_backend_dev_gtt_store_report(ggml_backend_dev_t dev, size_t filled_bytes, int n_tables, int64_t n_slots);
@@ -116,6 +117,7 @@ extern "C" {
 
     // wip/apu-expert-gtt P3c: SIZE_MAX when no GTT store is open on `dev` (the caller sizes its own), otherwise
     // the largest run the LIVE store can still hand out.  A second model in one process must place within it and
+    // must not size, grow or take the arena tier (the extent is the first model's budget).
     GGML_API size_t                ggml_backend_dev_gtt_store_free_bytes(ggml_backend_dev_t dev);
 
     // TODO #319: the smallest store `ggml_backend_dev_gtt_store_arena` accepts on `dev`, in bytes; 0 when this
@@ -134,6 +136,7 @@ extern "C" {
     GGML_API void                  ggml_backend_dev_slab_narrow_floor(ggml_backend_dev_t dev, size_t bytes);
 
     // wip/first-prefill-latency: reserve the wide (prefill) work region above the narrow floor + ring,
+    // so the MoE cache's load-time arena is placed above the region the first wide prefill will use.
     // No-op for a backend without a slab.
     GGML_API void                  ggml_backend_dev_slab_reserve_wide(ggml_backend_dev_t dev, size_t bytes);
 

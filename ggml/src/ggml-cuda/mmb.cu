@@ -206,6 +206,7 @@ __device__ __forceinline__ void mmb_dq_row_iq3xxs(const uint8_t * base, const in
 
 // dequantize one weight row's two consecutive IQ4_NL blocks (36 bytes) into 64 bf16 in LDS.
 // LUT held in registers as (kv + 128) bytes and applied with v_perm_b32 (4 nibbles per op pair) instead of a per-lane
+// indexed constant array (which lowers to one scalar-byte memory load per element). The value kv*d is produced as
 // fma(kv+128, d, -128*d): -128*d is exact, so the single rounding equals RN(kv*d) -> bitwise the same BF16 as before.
 __device__ __forceinline__ void mmb_dq_row36(const uint4 w0, const uint4 w1, const uint32_t w2, uint32_t * arow) {
     const uint32_t ws[9] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2};
@@ -319,6 +320,7 @@ __device__ __forceinline__ void mmb_dq_row_q5_1(const uint4 w0, const uint4 w1, 
 }
 
 // dequantize one weight row's two consecutive Q4_0 blocks (36 B: per 32 values, half d + qs[16])
+// into 64 bf16. value = d * (nibble - 8).  Same 18-byte footprint as IQ4_NL, so the load shape and
 // output ordering match mmb_dq_row36; only the value map differs.
 __device__ __forceinline__ void mmb_dq_row_q4_0(const uint8_t * base, uint32_t * arow) {
 #pragma unroll
@@ -416,6 +418,7 @@ __device__ __forceinline__ void mmb_dq_row_mxfp4(const uint8_t * base, uint32_t 
 // + qs[32]) into 64 bf16.  value = ue4m3(d[sub]) * kvalues_mxfp4[nibble] (the UE4M3 scale is halved
 // and the E2M1 table doubled, so the product is exact).  One 64-value block per K-step.
 // The E2M1 values (kvalues_fp4: 0 1 2 3 4 6 8 12, then the negatives) of the 4 nibble indices in the bytes of `idx` (each
+// 0..15), as 4 int8 bytes: byte selects from the table held in registers, not one table load per value (GGML_CUDA_MMB_FP4_PERM=0:
 // the table loads).  Same values, so the same products and bf16 roundings.
 __device__ __forceinline__ uint32_t mmb_fp4_lut4(const uint32_t idx) {
     const uint32_t lo  = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, idx & 0x07070707u);  // table[0..7]
@@ -1139,6 +1142,7 @@ __device__ __forceinline__ void mmb_tile_gemm_glu(const uint8_t * __restrict__ W
             // IQ3_S, split A: preload this thread's block fields for step `ks` into registers, where
             // the loads overlap the previous K-step's WMMA, so store_lds_a becomes pure ALU.  NOTE the
             // row is `tid % BM` (every thread is active) and NOT the A_ITEMS loop's `tid + i*MMB_NT`
+            // -- hoisting this out of that loop's `row < BM` guard is load-bearing (put it inside and
             // only threads 0..BM-1 run it, all taking part 0, and the output is garbage).
             const int prow = tid % BM;
             const size_t off = (size_t)prow * wrow_bytes + (size_t)(ks >> 2) * 110;
@@ -1331,6 +1335,7 @@ mmb_routed_glu_kernel(const uint8_t * __restrict__ Wg, const uint8_t * __restric
         [&](int i) { return (i < cnt) ? ids_src[r0 + i] : -1; }, D, Dh, store_f32, M, [&](int i) { return (i < cnt) ? ids_dst[r0 + i] : -1; }, m0, cnt, Ag, Au, Bs);
 }
 
+// F32 x F32 -> F32 GEMM with F32-equivalent precision on WMMA: each operand is split into F16 hi + F16 lo at tile load and
 // the product is accumulated as hi*hi + hi*lo + lo*hi in F32 (lo*lo ~2^-22 relative, dropped). Used for the F32 MoE router.
 __device__ __forceinline__ void mmb_split2(float x, uint16_t & hi, uint16_t & lo) {
     hi = __builtin_bit_cast(uint16_t, (_Float16) x); lo = __builtin_bit_cast(uint16_t, (_Float16) (x - (float) __builtin_bit_cast(_Float16, hi)));
@@ -1359,6 +1364,7 @@ __device__ __forceinline__ void mmb_split2(float x, uint16_t & hi, uint16_t & lo
 // measured *worse* (pp8192 954.8 / 952.3 vs 957.4 at TT=1), so L2 serves the W panels well enough
 // that the extra live registers and reduced block count cost more than the traffic saved.  Kept as
 // a knob because the balance is a property of this cache, not of the algorithm.
+// WBF16: W is a BF16 [M][K] weight -- four values per 8-byte load, widened to F32, the same F32
 // accumulation and reduction as the F32 weight (the shared-expert gate M=1 and the BF16 hc inject M=4 of a GSQ
 // IQ3_S Flash-Next otherwise pad the 256-row dense tile).
 template<int MMAX, int TT, bool XBF16 = false, bool WBF16 = false>
@@ -1603,6 +1609,8 @@ enum mmb_geom_id { MMB_GEOM_GFX11_SPLIT = 0, MMB_GEOM_R4_256x128 = 1 };
 
 struct mmb_arch_cfg {
     int  min_t          = 512;   // prefill-only: n_tokens >= this may use mmb
+    int  glu_thresh     = 32;    // expert rows >= this take the BN=128 routed-GLU tile
+    int  routed_thresh  = 32;    // expert rows >= this take the BN=128 routed tile
     int  tall_mode      = 2;     // 0 off, 1 narrow tall-M tile, 2 wide (iq4_nl HC down/inject)
     int  tiny_m         = 1;     // warp-per-token F32 kernel for M <= 8 (the hc *_inject pair)
     int  tiny_tt        = 1;     // tokens per warp in that kernel
@@ -1616,11 +1624,14 @@ struct mmb_arch_cfg {
     int  hc16           = 1, down16 = 0, gatemix = 1, blk16 = 0, res16 = 0;   // hc16 + gatemix default ON (policy 2026-09-21; gatemix is RDNA3_5-only at its call site)
     int  glu            = 1;     // fused routed gate+up+GLU
     int  bf16w          = 1;     // BF16 dense weights
+    int  bf16_dense     = 0;     // BF16 dense weights take MMB even where mmb_dense_flag() is off (see mmb_bf16_dense)
+    int  bf16_min_t     = 512;   // n_tokens >= this may take the BF16 dense tile (see mmb_bf16_min_t)
     int  tiny_m_bf16    = 0;     // the tiny-M warp-per-token kernel for BF16 weights with M <= 8 (see mmb_tiny_m_bf16_ok)
     int  small_tile     = 0;     // BF16 dense on the R4 path: smaller tiles when the 256x128 grid is small (see mmb_small_tile_grid)
     int  small_grid     = 64;    // ... the workgroup count a tile must reach to be taken
     int  routed         = 1;     // the routed MoE (MUL_MAT_ID) path + its fused GLU
     int  dense_geom     = MMB_GEOM_GFX11_SPLIT;  // see mmb_geom_id
+    int  big_q4k_only   = 0;     // 128x256 dense tile only for Q4_K weights (others take 128x128)
 };
 
 static mmb_arch_cfg mmb_arch_defaults(const int cc) {
@@ -1825,7 +1836,8 @@ static void mmb_cfg_dump_once() {
             c.glu, c.bf16w, c.iq3xxs_glu, c.routed, c.big_q4k_only);
 }
 
-// (WTYPE 19, the same values): bit-identical.  gfx1100 Inkling-2-Mini NVFP4 routed MoE GEMMs: GGML_CUDA_MMB_FP4_PERM=0: off.
+// NVFP4 and MXFP4 weights dequantized with the E2M1 table held in registers (mmb_fp4_lut4, WTYPE 15 / 14) instead of a table
+// load per value (WTYPE 19 / 20, the same values): bit-identical.  gfx1100 Inkling-2-Mini NVFP4 routed MoE GEMMs: GGML_CUDA_MMB_FP4_PERM=0: off.
 static bool mmb_fp4_perm() { static const bool on = [] { const char * e = getenv("GGML_CUDA_MMB_FP4_PERM"); return e == nullptr || atoi(e) != 0; }(); return on; }
 static size_t mmb_cache_max() { return (size_t) mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_CACHE"); return e ? atoi(e) : mmb_cfg_for_device(d).cache_max; }); }
 static const ggml_tensor * mmb_root(const ggml_tensor * t) { return t->view_src ? t->view_src : t; }
@@ -2015,6 +2027,7 @@ bool mmb_tiny_m_f32_ok(const int64_t K, const int64_t M) {
     return v != 0 && M >= 1 && M <= 8 && K % 4 == 0;
 }
 int mmb_tiny_m_f32_tt() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_TINY_TT"); return e ? atoi(e) : mmb_cfg_for_device(d).tiny_tt; }); }
+// tiny-M BF16 weights: M <= 8 BF16 dense weights that reach MMB take the warp-per-token kernel
 // instead of the dense tile.  GGML_CUDA_MMB_TINY_M_BF16=0: the dense tile (kill switch).
 // Small-T BF16 dense GEMMs (hc inject [10240 -> 320], router [2560 -> 512] at T ~360 per GPU) launched
 // 2x3 = 6 workgroups of the 256x128 tile on 64 CUs.  Smaller tiles accumulate every output over K in the same order
@@ -2066,6 +2079,7 @@ bool mmb_dense_flag() {
     if (v >= 0) return v != 0;
     return !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
 }
+// Tile-class threshold: experts with >= this many rows take the BN=128 tile, the rest the BN=32 one.
 // The small tile re-dequantizes the same A panel once per jt tile (4x the weight dequant per output
 // for a 128-row expert), so this is the knob that trades B-column padding against dequant volume.
 // The routed MoE path (MUL_MAT_ID + its fused gate+up+GLU), the counterpart of mmb_dense_flag().
@@ -2372,6 +2386,7 @@ bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * sr
     const bool bf16w   = src0->type == GGML_TYPE_BF16 && mmb_bf16w() && (mmb_dense_flag() || mmb_bf16_dense());
     const bool f32cand = src0->type == GGML_TYPE_F32;
     if (!quant && !bf16w && !f32cand) return false;
+    // shape-aware F32 (mode 1, default): take only the shapes where MMB beat rocBLAS (see the
     // F32SPLIT comment above).  Mode 2 forces every F32 GEMM here; mode 0 never gets this far.
     // S13: the two F32 paths are INDEPENDENT policies.  `mmb_f32split_mode()` governs only the split
     // *tile* and `mmb_tiny_m_f32_ok()` only the tiny-M warp-per-token kernel -- they used to share
@@ -2504,6 +2519,7 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const uint16_t * shadow = shadow_pre;
     // S10 per-arch dense geometry.  On RDNA4 the gfx1151-tuned 128x256/128x128 split is replaced by
     // a single 256x128 tile (WTM=64, WTN=64, TM=TN=4, LDS 55296): the 256-row A panel lets all 256
+    // threads take part in the weight dequant instead of 128, which is what makes the IQ3_S tile
     // beat the delivery's MMQ (1.856 s vs 1.944 s, pp4096/1 GPU) where the 128-row panel did not
     // (3.985 s vs 3.887 s, pp8192).  The geometry is numerics-neutral -- every valid geometry
     // reproduces the same same-seed text hash -- so this needs no purity re-validation.

@@ -49,7 +49,9 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
     // Today's state and today's message, so `MOE_EXPERT_GTT=0` reproduces the log byte for byte.
     host_experts_policy = "shared host/device memory pool (integrated GPU): no host expert tensors";
 
+    // A `--fit` / `--no-alloc` PROBE load places no weights at all (dummy buffers), so it must not reserve and
     // register the GTT store either: that would make the fit pass commit the very memory it is trying to measure,
+    // and on a fitting model it would be the whole expert set.  The real load plans and reserves it.
     if (no_alloc) {
         return;
     }
@@ -63,6 +65,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
     //   * but the ARENA never engages, and therefore nothing may be streamed: a model whose weights do not fit in
     //     RAM is REFUSED with the fix (pass `-lme`) instead of being made to run by a tier the operator did not
     //     ask for.  That is the `gtt_store_can_stream` flag below, and it is what keeps the arena an explicit
+    //     contract rather than something a load silently falls into.
     const bool lme_given = host_experts_limit_gib >= 0;
 
     // --- 1. the candidate set: every resident expert bank ------------------------------------------
@@ -106,6 +109,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
         // 2026-11-11): the head is metadata overhead read on every draft step, so `-lme N` does not get to trade
         // it away, and its bytes sit on top of that budget rather than inside it.
         if (n_layer_trunk > 0 && c.layer >= n_layer_trunk) {
+            // `load_mtp` false = the nextn/MTP layers are NOT created for this load, so their tables are not
             // part of the expert set at all -- counting them would spend store (and a GGUF read) on tensors no
             // graph will ever touch.  This is also what makes the "whole set" carve the trunk's own set.
             if (load_mtp) {
@@ -226,6 +230,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
     // (one slot per expert table) is the hardware minimum, not the tier's minimum: the cache declines a store
     // below its own floor (`moe_cache_gtt_arena_floor`, 2 GiB), and below it the arena can serve no table at
     // all.  Testing `arena_min` alone let a clamp land in [arena_min, floor): the loader took it as a
+    // streaming tier, the cache declined it as too small, placement could not fit a >RAM model, and the load
     // was refused with "the arena is unavailable on this device" plus the advice to pass `-lme` -- which the
     // operator had already done.  One number for both tests, so the refusal can only fire when the tier truly
     // cannot engage.
@@ -267,6 +272,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
         const std::string lim  = lockable == SIZE_MAX ? "unlimited" : format("%.1f MiB", (double) lockable / mib);
         // Whether a store that fits can make a >RAM model RUNNABLE.  Today it cannot: the GTT store is a static
         // placement with no eviction (P3) and no streaming fill (P4/P5), so the experts that do not fit still
+        // need their layer's device buffer and the load over-commits -- measured precedent: 121 GiB resident +
         // 13 GiB swap on a 123 GiB box (2026-10-19).  So a model that cannot fit is refused rather than left to
         // thrash.  P3/P4 flip this to true, and the clamp branch below becomes reachable.
         // P3/P4/P5 have landed, so a LOCKED store CAN stream -- and that is what makes a set larger than RAM
@@ -295,6 +301,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
             return;
         }
         if (shortfall == 0) {
+            // (a') same model, but the limit still buys a real (smaller) store: take the clamp, loudly.
             LLAMA_LOG_WARN("%s: %s resolves to %.1f MiB but RLIMIT_MEMLOCK is %s; clamping the GTT store to %.1f "
                            "MiB (this model fits in RAM anyway, so this is an optimisation).  %s\n", __func__,
                            source.c_str(), (double) extent / mib, lim.c_str(), (double) honour / mib, advice);
@@ -312,6 +319,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
             source += format(", clamped to RLIMIT_MEMLOCK (%.1f MiB)", (double) lockable / mib);
         } else {
             // (c) it cannot be honoured and the model cannot run without it: REFUSE, before a byte is read.
+            // 2026-10-19 is why: an unchecked APU load went to 121 GiB resident + 13 GiB swap.
             throw std::runtime_error(format(
                 "GTT expert store: this model cannot run with an unlocked store, and the store cannot be "
                 "locked.\n"
@@ -370,11 +378,14 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
     //
     // A second model is a normal shape, not an edge case: the MTP head can be a SEPARATE model file (Flash-Next's
     // `mtp-...-shared-*.gguf`: one qwen4exp nextn block, 3 expert tables, 2.6 GiB), and llama-bench reloads the
+    // same model between reps.  The GTT store is ONE region per device for the whole process, so a second load
     // must not:
     //   * SIZE it or grow it -- the extent is the FIRST model's budget, and it was clamped to RLIMIT_MEMLOCK and
     //     to 90 % of MemAvailable for that model;
+    //   * take the ARENA tier -- the cache's slots are reserved out of the same free list, so a head carved from
     //     it would silently shrink the trunk's arena (measured: 2 550 MiB of a 8 192 MiB arena);
     //   * ask for a carve it cannot get -- `ggml_backend_cuda_gtt_store_buffer_type_alloc_buffer` returning null
+    //     FAILS the model load (measured: `unable to allocate ROCmGTTStore0 buffer`, exit 1), it is not the
     //     fail-soft decline the code used to claim.
     // So: place within what is actually FREE, and decline cleanly (the weights keep their layer's device buffer,
     // which on UMA is the same host RAM and is already fully resident) when that is not a whole table.
@@ -391,6 +402,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
     }
     const bool store_live = live_free != SIZE_MAX;
     if (store_live) {
+        // A store from an earlier load is live: it is not ours to size, and its free space is the whole budget.
         size_t smallest_table = padded_total;
         for (const auto & c : cands) {
             smallest_table = std::min(smallest_table, GGML_PAD(c.nbytes + 4096, 4096));
@@ -458,6 +470,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
                 // COPied into RAM, and the whole design is "the mapping is the source of truth, the arena is
                 // the resident subset".  A `--load-mode` that would copy the expert tensors instead (the AUTO
                 // default on an iGPU -- `caps.mmap_support` is false for an IGPU device, so AUTO resolves to
+                // `none`) is therefore forced to a mapped load here.  Only the ARENA arm does this: whole-tensor
                 // placement fills the store from the GGUF and never reads a master.  Mapping the file is NOT by
                 // itself enough (issue #347): `use_mmap` only decides how bytes are READ, so the tensors still
                 // took the allocating branch below until the hole set recorded them (measured +18 662 MiB of
@@ -512,6 +525,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
     }
 
     // Placement keeps every expert the store does not hold as its layer's DEVICE allocation, so it cannot serve a
+    // model whose weights do not fit in RAM at all -- the load would over-commit and the box would swap (measured
     // precedent, 2026-10-19: 121 GiB resident + 13 GiB swap on a 123 GiB box, then a thrashing run).  Reaching this
     // point with such a model means streaming is not available, for one of exactly four reasons, and the fix differs
     // per reason -- so say which and refuse, before a byte is read.
@@ -618,6 +632,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
         });
     }
 
+    // --- 5. take the hottest whole tables that fit --------------------------------------------------
     size_t  planned = 0;
     int     n_tables = 0;
     int64_t n_slots  = 0;

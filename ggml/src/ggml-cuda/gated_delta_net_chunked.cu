@@ -60,6 +60,7 @@
 #define GDN_CHUNKED_VT 16   // state v-rows per scan block (S_v/16 blocks per head)
 
 // State-phase K prefetch depth (float4s in flight per thread). The state phase's chunk K
+// re-read is the scan's bottleneck (one un-overlapped HBM load per token); batching the
 // independent per-token loads into a rotating window lets the scheduler overlap their
 // latency with the 64-FMA accumulator chains. CS=64 divides evenly by 2/4/8; each step adds
 // 4 floats of registers per thread (4 = 16, 8 = 32).
@@ -378,6 +379,7 @@ gdn_chunked_scan_cuda(
         }
         __syncthreads();
 
+        // ---- load A into s.AK (the v_corr / predicted-v operand): contiguous packed copy ----
         {
             const float4 * src = (const float4 *) (A_sc + A_off);
             float4 * dst = (float4 *) &s.AK[0];
@@ -480,6 +482,7 @@ gdn_chunked_scan_cuda(
             s.UV[j][v0 + 12] = vc[3];
         }
         __syncthreads();
+        // ---- load KQ_gram into s.AK (contiguous packed copy), then apply this v-head's ------
         // ---- decay in place: the gram is shared per k-head (GQA), the decay is per v-head ----
         {
             const float4 * src = (const float4 *) (KQ_sc + KQ_off);

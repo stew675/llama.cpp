@@ -4476,57 +4476,13 @@ void llm_graph_context::build_conv_state_store(
         return;
     }
 
-    // [TAG_RECURRENT_ROLLBACK_SPLITS]
-    // this logic assumes that the last (n_rs_seq + 1) tokens of a sequence in a batch are inside
-    //   the same ubatch, which `split_equal()` guarantees via its n_keep_tail argument
-    // a rollback of k tokens reads slot k, and the memory allows k < n only (see rs_max), so slots from n on are left unwritten
-    const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
-    const int64_t Kw = std::min(n, K);
-
-    // the slot order {K-1, ..., 0} is identical for EVERY conv layer of a graph and never depends on
-    // the ubatch, so it is built ONCE per (graph, device) and each layer takes its own tail
-    // {Kw-1, ..., 0} as a view of it (a view is not a graph node).  Built per layer instead -- as
-    // upstream does -- it is arange + scale_bias + cast per conv layer, i.e. 3 nodes and 3 launches
-    // per layer per graph: 144 nodes of 1268 in the dense-27B MTP verify graph, ~11 % of the graph,
-    // spent rebuilding a 4-element constant.  Measured on gfx1201 (issue #291): the verify graph's
-    // dispatch entry count and GPU time both rise with it, and the loss is per LAUNCH, so it is worst
-    // where a launch is expensive (GGML_CUDA_DISABLE_GRAPHS=1, and Windows).
-    // The device is the one the conv state itself lives on: sharing across devices would turn every
-    // consumer on another device into a cross-device copy of the index.
-    ggml_backend_buffer_type_t slot_rev_buft = s->buffer != nullptr ? ggml_backend_buffer_get_type(s->buffer) : nullptr;
-    ggml_tensor * s_slot_rev = nullptr;
-    if (share_slot_rev) {
-        auto it = s_slot_rev_cache.find(slot_rev_buft);
-        if (it != s_slot_rev_cache.end()) {
-            s_slot_rev = it->second;
-        }
-    }
-    if (s_slot_rev == nullptr) {
-        s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
-        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
-        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
-        cb(s_slot_rev, "s_slot_rev", -1);
-        if (share_slot_rev) {
-            s_slot_rev_cache[slot_rev_buft] = s_slot_rev;
-        }
-    }
-
-    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
-
-    // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
-    // consecutive windows start one element apart, so they overlap
-    ggml_tensor * windows = ggml_view_4d(ctx0, conv_x,
-            n_cols, Kw, channels, n_seqs,
-            ggml_element_size(conv_x), conv_x->nb[1], conv_x->nb[2],
-            ggml_row_size(conv_x->type, n - (Kw - 1)));
-
-    // [n_cols, slot, channel, seq] view of the cells of this ubatch
-    ggml_tensor * slots = ggml_view_4d(ctx0, s,
-            n_cols, K, channels, n_seqs,
-            (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
-            cell_offs);
-
-    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
+    // The delta-net GDN family no longer reaches this function with a rollback depth: a non-zero
+    // `n_rs_seq` there means the replay engine (build_conv_state_replay), whose conv history row holds the
+    // window plus the pending columns and needs no per-slot windows.  The deleted snapshot form wrote
+    // K = n_rs_seq + 1 rollback windows of the conv input into index-addressed slots here, with the
+    // per-graph `s_slot_rev` constant and a SET_ROWS (TODO #401).  A depth-0 context returns above.
+    GGML_UNUSED(n_cols);
+    GGML_UNUSED(offs);
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

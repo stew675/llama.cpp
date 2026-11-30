@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 
+// SEAM TABLE (T3 shape, T4 fill; LAYER-MAP.md §5.1, FOUNDATIONS.md R3).  Zero-initialised at load, i.e. every
 // entry reads "that producer is not present" before any layer fills it, and this trivially-initialisable object's
 // static initialisation completes before any other TU's dynamic initialiser runs -- so a setter called from
 // another TU's file-scope initialiser is ordering-safe.  The table lives here (F1) because every consumer of it
@@ -237,8 +238,10 @@ static float cuda_h2d_gbps(int dev) {
     const size_t sz = 512u << 20;
     void * h = malloc(sz);
     void * d = nullptr;
+    // wip/slab-transient-absorption: a ONE-OFF 512 MiB probe run at load, AFTER the slab exists.  Serving
     // it from the slab's arena (allocated before the cache sizes itself, then freed) removes a 512 MiB
     // spike from the outside reserve -- the single largest reason a low GGML_CUDA_SLAB_HEADROOM_MIB is
+    // unsafe today.  The arena is the right home here (the ring/wide band is not armed at load); the block
     // is released immediately, so it cannot be evicted mid-flight.
     bool d_slab = false;
     if (ggml_cuda_slab_active(dev)) {
@@ -306,6 +309,7 @@ float ggml_cuda_device_h2d_gbps(int device) {
 // loses to the gather even at a fill/gather volume ratio of 1.1).
 //
 // The probe is small (a 2 MiB pinned source, `GGML_SCHED_STAGE_FILL_MIB`) and FORCED, because its consumer -- the
+// transport region's carve decision -- runs at the model-load preflight, before the slab exists and long before
 // the scheduler's lazy 512 MiB calibration.  The buffers are allocated and released inside the call: 4 MiB of
 // transient VRAM, no slab interaction (there is no slab yet), no retained allocation.
 static float g_h2d_fill_bw[GGML_CUDA_MAX_DEVICES];
@@ -384,6 +388,7 @@ bool ggml_backend_cuda_moe_cache_take_over(ggml_backend_t backend, const ggml_te
 }
 
 // TODO #133: the side-effect-free pre-staging query (see the iface comment).  Answers for the host master
+// `weight`, keyed exactly like the take-over that will follow it.
 // wip/apu-expert-gtt P5: the tier's prefill-band fill path (see `moe_cache_prefill_stream`).  Runs on the
 // backend's COMPUTE stream: that is the stream that read `input_cpy` for the previous ubatch, so the write needs
 // no cross-stream event (exactly like the device gather below), and the fills then overlap the split's compute.

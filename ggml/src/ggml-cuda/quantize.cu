@@ -926,6 +926,7 @@ static void quantize_mmq_few_id_q8_1_cuda(
 // upstream 8d19519d4 (A239): the typed entry point that picks src_t for the id variant.  The merge kept the
 // static template above but lost this wrapper, so mmq-few.cu's call had no definition and the shared library
 // carried an undefined symbol -- invisible to the build (lld allows it in a .so) and caught only by
+// scripts/check-shlib-symbols.sh (issue #353's class, TRAPS.md T-47's postscript, T-2).
 void quantize_mmq_few_id_q8_1_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max, cudaStream_t stream) {

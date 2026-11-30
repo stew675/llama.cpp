@@ -1346,6 +1346,7 @@ static common_draft_reserve common_draft_reserve_derive(const common_params & pa
     // the arena for a draft that is not windowed at all.
     // The window predicate is the CACHE's own geometry function, not the bare policy: with `--kv-unified` a
     // window can be declined for the sequence count (issue #264), and a reserve derived from a window the
+    // cache did not take would under-charge the draft's KV.
     //
     // The ubatch passed in has to be the DRAFT context's, not the target's `-ub`: `MTP_DRAFT_N_UBATCH` caps it
     // at 512 (TODO #42), and the window keeps `win + one batch` cells -- so reading the target's `-ub` sized the
@@ -1562,6 +1563,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 // measured there from the free VRAM.  They must NOT be charged to the slab's reserve a
                 // second time.  What still arrives AFTER the slab is the draft CONTEXT: its KV cache
                 // (which follows the layer placement, so it can sit entirely on one device), the 512 MiB
+                // narrow-2 compute region (mapped from the slab's VA spare) and the load/steady slack.
                 // Charging the whole KV to each device is the safe, bounded direction: the field draft's
                 // KV is 431 MiB total, so at most (n-1)/n of it is unused on a device.  (The old equal
                 // `1/n` split assumed the weights and KV were shared evenly; a 1-layer draft is placed as
@@ -1647,7 +1649,9 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     //
     // **The clamp is applied AFTER the context, on the arena's real state (TODO #96).**
     // `llama_model_moe_cache_band()` answers from `moe_cache_enabled()`, and the arena is only ARMED at
+    // model load: the movable-boundary slab is created (or it declines) at the first compute-buffer
     // allocation, which is inside `llama_init_from_model` (its widest reserve), and a decline there calls
+    // `moe_cache_disable_streaming()`.  Clamping on the model-load answer therefore clamped configs that
     // run the stock streaming path with NO arena -- exactly the class in the issue #214 report
     // (`the movable-boundary slab does NOT fit` + `moe_cache_disable_streaming`) -- and that cost the
     // copy-heavy win the wide draft gives off the arena (2x R9700 control: 67.6 wide vs 52.2 capped t/s).
@@ -1658,11 +1662,11 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // `-sm layer` run answers 0 however `moe_cache_enabled()` happens to be set.)
     //
     // The deferral is free: nothing between here and the speculator's construction reads the draft length.
-    // What must NOT be deferred is `cparams.n_rs_batch`, which stays the UNCLAMPED safety bound from
-    // `common_context_params_to_llama` -- it is the correctness bound (the widest per-seq batch a partial
-    // rollback can land in) and it floors the chunked-GDN threshold.  The slab's narrow (decode/verify)
-    // reserve takes the band-limited width instead (`llama_context::verify_batch_width()`), so a live arena
-    // still reserves for the clamped draft rather than for the wide one.
+    // What must NOT be deferred is `cparams.n_rs_seq` (the rollback depth, from
+    // `common_speculative::need_n_rs_seq()`): it is the correctness bound (the pending columns a partial
+    // rollback can land in, n_rs_seq + 1 per-seq tokens).  The slab's narrow (decode/verify) reserve takes
+    // the band-limited width instead (`llama_context::verify_batch_width()`), so a live arena still
+    // reserves for the clamped draft rather than for the wide one.
 
     llama_context * lctx = llama_init_from_model(model, cparams);
     llama_model_set_embeddings_layer_inp_preset(model, nullptr, 0); // only this context: not an MTP draft context made later
@@ -1747,15 +1751,11 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     //
     // 1. correctness - recurrent rollback coverage.  A verify batch decodes n_max + 1 query rows
     //    and a partial accept rolls the recurrent (chunked-GDN) state back into that same batch.
-    //    The sequential GDN kernel writes n_rs_seq + 1 = n_max + 1 rollback snapshots, and the
-    //    whole-batch chunked kernel threshold is floored at max(K, 16, n_rs_batch) with
-    //    n_rs_batch = n_max + 1, so every verify batch runs the sequential kernel and restores
-    //    snapshots it wrote.  The "16" in that floor is the constant the K-independent chunked
-    //    path was built around (K <= 16, i.e. n_max <= 15); a deeper draft makes K the active
-    //    floor and re-introduces the K-dependent prefill/verify boundary.  This bound is hard,
-    //    which is why the clamp stays at 15.  (test-rs-depth, the deterministic snapshot sweep,
-    //    is green for n_rs_seq 1..15 on qwen35 / dsv4 / kimi-k3 / qwen4exp, including deep
-    //    drafts n_tokens = n_rs_batch > K.)
+    //    Since the replay port (TODO #401) the op keeps ONE state plus the pending columns of the
+    //    last ubatch, so a rollback is bounded by n_rs_seq + 1 = n_max + 1 per-seq tokens and a
+    //    batch outside 2..n_rs_seq + 1 is simply not a rollback target.  This bound is hard, which
+    //    is why the clamp stays at 15.  (test-recurrent-state-depth, the deterministic rollback
+    //    sweep, is green for n_rs_seq 1..15 on qwen35 / dsv4 / kimi-k3 / qwen4exp.)
     //
     // 2. greedy purity - kernel-family switches at 8 rows.  A verify wider than 8 rows changes
     //    kernel family in more than one place: the HIP FA chooser switches from the tile kernel
@@ -2136,6 +2136,7 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 // Why here: `common_model_params_to_llama()` is the one funnel every tool (llama-cli, llama-server,
 // llama-bench, llama-batched-bench, llama-perplexity, ...) passes through AFTER `llama_backend_init()` has
 // registered the backends and BEFORE any model or context exists.  `common_init_from_params()` would not do:
+// the bench tools load the model themselves and never call it.
 static void common_apply_backend_options(const common_params & params) {
     if (params.wmma_verify == 0) {
         return;
@@ -2199,6 +2200,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
+    // upstream's explicit --load-mtp (post-base, #14891) OR our adaptive/MTP type detection
     mparams.load_mtp                    = params.load_mtp || params.speculative.has_mtp();
 
     return mparams;
@@ -2223,9 +2225,6 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
-    // the longest draft any enabled speculator can produce plus the sampled token; a speculative
-    // verify batch with more tokens than this cannot be rolled back into
-    cparams.n_rs_batch        = std::max(1, common_speculative_n_max(&params.speculative) + 1);
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;

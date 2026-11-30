@@ -27,6 +27,7 @@ float  ggml_cuda_device_h2d_gbps(int device);
 // "how fast is one 512 MiB copy" and that is the wrong number for a fill that issues one ~2 MiB DMA per host run
 // of experts: two boxes whose 512 MiB rates differ by 20 % can differ 2x here because of per-copy latency, and
 // that is exactly the pair GitHub issues #388/#389 are about.  This one FORCES its own (small) probe -- the
+// transport's carve decision is taken at the model-load preflight, long before the scheduler's calibration runs
 // -- so a caller does not need the 512 MiB one.  0.0 = unknown (probe refused); callers treat that as "no
 // verdict" and keep the pre-existing behaviour.
 float  ggml_cuda_device_h2d_fill_gbps(int device, size_t piece);

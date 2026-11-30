@@ -269,6 +269,7 @@ LLAMA_API uint32_t llama_kv_region_resident_cells_requested(void);
 // exists; the fit's own DECISION still goes through `llama_kv_region_set_resident_cells`.
 LLAMA_API void llama_kv_region_set_window_request(int32_t req);
 
+// For `--fit`'s measurement context only: take a region buffer even with no window, so the fit can identify
 // the KV's bytes.  No batch ever runs on such a context.
 LLAMA_API void llama_kv_region_set_probe(bool on);
 

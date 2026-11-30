@@ -12988,6 +12988,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
     // the 128-dim GQA dispatch: ratios 5, 6, 7 and 12 on 8 and 4 K/V heads with query widths 1..16 (9..16 are the
     // n-gram verify rows), q8_0 and f16 K/V, and at kv 4096 a 256-cell group masked for every row (the packed
+    // hole).  These short caches take the TILE kernel under the band's auto work gate, so this loop is the
     // dispatcher/width coverage and `GGML_HIP_FA_BAND_WMMA_H128=1` runs the same cases through the band.
     for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
         for (int64_t nh : { 8, 4 }) {
@@ -15640,6 +15641,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // RDNA4 decode/verify band (fattn-common.cuh: ggml_cuda_fattn_band_wmma_applies): the band
     // folds the GQA group into ncols2 = 8.  A ratio above 8 (the qwen4exp head-256 gqa 12, issue
+    // #133) takes a partial final group whose unused columns the kernel masks on the Q load and
     // the dst write; the CPU reference is the oracle for that masking.  nb <= 8 is the band's
     // decode/verify width range and kv % FATTN_KQ_STRIDE (256) == 0 is its alignment condition.
     for (int nb : {1, 3, 5, 8}) {
@@ -15913,6 +15915,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, 4096, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16, {0, 2, 1, 3}, true, false, 0, false, false, false, 0, 1, true));
 
     // upstream 786da8594's consistency case: GQA 3 does not divide 2, so the fold width and the
+    // threshold quantity disagree -- the shape that names the difference the delivery keeps (T-31)
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 3, 1},  512,  32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
     // dense-allocated (non-view) quant K/V at batch >= 64, in cache and native layouts
@@ -15947,6 +15950,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // The one derived shape that reaches the TILE launcher's GQA choice (r268): head 512 is above
     // RDNA3_5's WMMA cap (320) and above RDNA3_0's, and a fallback/WMMA-off layout sends every head
     // above the cap to the tile kernel.  K/V is FATTN_KQ_STRIDE-aligned and the GQA ratio is even, so
+    // the op must take the ncols2 > 1 tile variants exactly like the same op with a packed mask does;
     // on gfx1201 (cap 576) the MMA kernel answers it instead, which is the other arm of the same
     // predicate.  Without this case the tile dispatch is reached only by an aligned derived op that
     // never occurs in the suite, so the change would ship with no oracle.
@@ -16389,6 +16393,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 #endif
 
     // FLASH_ATTN_QSA (qwen4exp): the fused sparse attention reads only the indexer-selected
+    // cells.  Every supported K/V type (i.e. every load path, the quantized ones dequantizing
     // while a tile is staged), the decode width and the speculative verify width, the three
     // head sizes, the grouped-query mapping, and the sliced+combined top-k walk.
     for (ggml_type type_kv : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0,

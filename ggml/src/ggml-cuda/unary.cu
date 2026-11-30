@@ -551,6 +551,7 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
 
     const ggml_tensor * src1_key = src1;
     // The cache identity is the root's data pointer, but the buffer is filled from this
+    // tensor's pointer, so only offset-free views may take the root's entry.
     while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
         src1_key = src1_key->view_src;
     }
@@ -696,6 +697,7 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             const ggml_tensor * a = mm->src[1];
             const ggml_tensor * a_key = a;
             // The cache identity is the root's data pointer, but the buffer is filled from this
+            // tensor's pointer, so only offset-free views may take the root's entry.
             while (a_key->view_src != nullptr && a->data == a_key->data) {
                 a_key = a_key->view_src;
             }

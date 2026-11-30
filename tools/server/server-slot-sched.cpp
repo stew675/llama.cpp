@@ -6,6 +6,10 @@
 
 #include <algorithm>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 //
 // server_prompt
 //
@@ -81,9 +85,79 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
+static bool prompt_cache_reuse() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_SERVER_CACHE_REUSE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return v;
+}
+
+// a new state buffer of a long context (GiBs) is faulted in by its zero fill, and in 4 KiB pages that fault in is most of
+// a prompt cache save: a 3.5 GiB slot state took 1.6-1.7 s to zero-fill on a 3900X, against ~0.4 s in 2 MiB pages
+// (transparent huge pages, madvise mode) and ~0.3 s for the state copy itself.  Measured on the 9950X3D, 3.47 GiB
+// alloc+zero: 470 -> 125 ms, and the server's prompt-cache update for a 100K-token slot's new buffer 828 -> 497 ms.
+// LLAMA_SERVER_CACHE_HUGEPAGE=0: 4 KiB pages
+#if defined(__linux__)
+static bool prompt_cache_hugepage() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_SERVER_CACHE_HUGEPAGE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return v;
+}
+#endif
+
 common_state_data server_prompt_cache::take(size_t n) {
+    // the smallest spare that holds n bytes; resizing it down keeps the memory, resizing it up zero-fills only the tail
+    size_t best = spare.size();
+    for (size_t i = 0; i < spare.size(); ++i) {
+        if (spare[i].capacity() >= n && (best == spare.size() || spare[i].capacity() < spare[best].capacity())) {
+            best = i;
+        }
+    }
+    common_state_data buf;
+    if (best < spare.size()) {
+        buf = std::move(spare[best]);
+        spare.erase(spare.begin() + best);
+    }
+#if defined(__linux__)
+    // the guard is the OS, never `defined(MADV_HUGEPAGE)`: with a guard on the macro a missing <sys/mman.h> silently
+    // compiles the whole branch out of every Linux build.  It did exactly that from r328 to r339 -- the include stayed in
+    // server-task.cpp when `take()` moved here, and LLAMA_SERVER_CACHE_HUGEPAGE did nothing (issue #348)
+    else if (prompt_cache_hugepage() && n >= (64u << 20)) {
+        // reserve() only maps the buffer, so the advice is in place before the zero fill below touches a page; the huge
+        // pages cover the 2 MiB-aligned part of it (a failed madvise leaves 4 KiB pages, as before)
+        buf.reserve(n);
+        const uintptr_t huge = 2u << 20;
+        const uintptr_t beg  = ((uintptr_t) buf.data() + huge - 1) & ~(huge - 1);
+        const uintptr_t end  = ((uintptr_t) buf.data() + n) & ~(huge - 1);
+        if (end > beg) {
+            madvise((void *) beg, end - beg, MADV_HUGEPAGE);
+        }
+    }
+#endif
+    buf.resize(n);
+    return buf;
+}
 
 void server_prompt_cache::recycle(common_state_data && buf) {
+    if (!prompt_cache_reuse() || buf.capacity() == 0) {
+        return;
+    }
+    spare.push_back(std::move(buf));
+    // the cached states and the spare buffers stay within the cache size limit together; the smallest spares go first
+    size_t total = size();
+    for (const auto & b : spare) {
+        total += b.capacity();
+    }
+    while (!spare.empty() && limit_size > 0 && total > limit_size) {
+        auto it = std::min_element(spare.begin(), spare.end(), [](const auto & a, const auto & b) { return a.capacity() < b.capacity(); });
+        total -= it->capacity();
+        spare.erase(it);
+    }
+}
+
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -117,6 +191,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
+            recycle(std::move(it->data.main));
+            recycle(std::move(it->data.drft));
             it = states.erase(it);
         } else {
             ++it;
@@ -129,6 +205,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
+            recycle(std::move(states.front().data.main));
+            recycle(std::move(states.front().data.drft));
             states.pop_front();
         }
     }
@@ -138,6 +216,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // check if we can allocate enough memory for the new state
     try {
+        state_data_tgt = take(state_size_tgt);
+        state_data_dft = take(state_size_dft);
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
@@ -185,6 +265,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
+        if (it->data.main.empty()) {
+            // already consumed: a restore that failed after the main buffer was transferred leaves the entry behind
+            // with no state to restore.  Matching it again would compare against zero bytes and report success.
+            continue;
+        }
+
         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
@@ -210,13 +296,21 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
     }
 
+    return it_best;
+}
 
 // The delivery's entry point (block 16): the same lookup as a MUTABLE iterator, because the residency/parking
 // policy holds the chosen entry out of the eviction its own save may cause (`server-context.cpp`).  Upstream's
+// `find_better` above is the const form and carries the `lcp` out-parameter, so this is a thin wrapper and the
 // two cannot drift.  `states.erase(it, it)` on an EMPTY range is the standard way to turn a const_iterator into a
+// mutable one -- it is upstream's own idiom in `load()` below -- and it erases nothing.
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::find(const server_prompt & prompt, const server_tokens & tokens_new,
         const std::vector<common_adapter_lora_info> & lora_new) {
     int lcp = 0;
 
+    const auto it_best = find_better(prompt, tokens_new, lora_new, lcp);
+
+    return states.erase(it_best, it_best);
 }
 
 bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
@@ -273,6 +367,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         prompt = std::move(it_best->prompt);
 
+        // the entry is only released once the WHOLE restore has succeeded (upstream #32828): a failure above
+        // leaves it in `states`, so its buffers must still be there for the next attempt.  The delivery's spare
+        // pool gets them here, at the same point the entry itself goes -- every other erase site does this.
+        recycle(std::move(it_best->data.main));
+        recycle(std::move(it_best->data.drft));
         states.erase(it_best);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
@@ -352,6 +451,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     bool update_cache = false;
 
+    // the KV admission verdict comes FIRST, before any candidate is considered: it is a whole-request decision
+    // (see `admit`), so it cannot depend on which slot would have been picked, and asking it here means a request
+    // that cannot fit is deferred exactly like one that finds no slot -- the caller needs no second defer site
+    if (admit && !admit(task)) {
+        return { -1, false, server_slot_refusal::no_capacity };
+    }
+
     // if a specific slot is requested, use it (still goes through cache update logic below)
     if (task.id_slot != -1 && !slots.empty()) {
         // note: allow id_slot to be out of bounds (wrap around)
@@ -367,7 +473,16 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         if (ret) {
             // a busy slot is returned untouched, the caller defers the task
             if (ret->is_processing) {
+                return { ret->id, false, server_slot_refusal::no_slot };
             }
+
+            // an EMPTY pinned slot has no cells of its own to reuse, so the prompt cache is the only way to avoid
+            // reprocessing its whole prompt -- and it is emptied for want of room in a unified cache (the lazy idle
+            // slots' try_clear_idle_slots saves it to the cache and clears it; with them off, the pass after every
+            // launch does).  An empty save is a no-op, so this costs nothing.  A pinned slot that HOLDS a prompt keeps
+            // update_cache = false on purpose: its cells are reused by the common-prefix path, and update_prompt_cache's
+            // save would be a multi-gigabyte host copy per request (r380).
+            update_cache = ret->prompt->tokens.empty();
 
             SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
         }
@@ -447,6 +562,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     }
 
     if (ret == nullptr) {
+        return { -1, false, server_slot_refusal::no_slot };
     }
 
     // cache prompts only for the tasks that reuse them
@@ -459,4 +575,5 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // the cache can still hold a better start for this task, so ask it
     update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
 
+    return { ret->id, update_cache, server_slot_refusal::none };
 }

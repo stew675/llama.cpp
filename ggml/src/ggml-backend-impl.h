@@ -323,6 +323,7 @@ extern "C" {
         // `split_axis` are the per-device slice geometry (0/-1 for an unsplit table).  The Meta backend
         // forwards to each simple backend and returns true only if every device took it.
         // MoE expert cache: the widest routed `MUL_MAT_ID` batch (in tokens) this backend's cache takes over
+        // (its decode/verify band).  The scheduler keys its band decisions (the take-over before the ids
         // readback, the per-layer split grouping and rebalance) off it.  NULL = the historical 8.
         int64_t (*moe_cache_band)(ggml_backend_t backend);
         bool (*moe_cache_gather)(ggml_backend_t backend, const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids, size_t slice_off, int split_axis);
@@ -375,12 +376,14 @@ extern "C" {
                                    const struct ggml_tensor * weight_cpy, size_t slice_off, int split_axis,
                                    const struct ggml_backend_moe_slice * slices, int n_slices);
 
+        // MoE expert cache: will the scheduler's take-over serve THIS routed host-expert input IN PLACE at
         // the width now being copied (TODO #133)?  An identity (fully resident) table's arena holds every
         // expert at its own index, so above the decode band the op can read it directly instead of the
         // scheduler staging the whole table into a ring slot and D2D-ing it into `input_cpy` -- measured on
         // three RDNA4 GPUs, 35B-A3B Q8_0 `-ncmoe 48 -ub 2048`, `-sm tensor`: 1489.6 -> 3.8 k t/s prefill.
         // Side-effect free (unlike `moe_cache_take_over`, which publishes the alias and bumps the cache's
         // write sequence, and which `moe_cache_stage_table` reads to decide whether its snapshot is stale),
+        // so staging can consult it before it plans a split.  True implies the take-over in the input loop
         // below will succeed.  NULL = never in place.  APPENDED at the very end.
         bool (*moe_cache_in_place)(ggml_backend_t backend, const struct ggml_tensor * weight,
                                    const struct ggml_tensor * weight_cpy, int64_t n_tok);
@@ -494,6 +497,7 @@ extern "C" {
         bool (*moe_cache_preflight)(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes);
 
         // (optional) MoE expert cache: hold `bytes` of the free VRAM for the post-prefill compute
+        // layout, so the auto-sized arena does not take the space a later compute growth needs.
         // WIP r42 (TODO #42).
         void (*moe_cache_set_reserve)(ggml_backend_dev_t dev, size_t bytes);
 
@@ -534,6 +538,7 @@ extern "C" {
         void (*slab_narrow_floor)(ggml_backend_dev_t dev, size_t bytes);
 
         // (optional) wip/first-prefill-latency: reserve the wide (prefill) work region before the MoE
+        // cache sizes its arena, so the load-time arena is placed above the first wide prefill's region.
         // Appended like the fields above, so backends that do not set it are zero-initialized.
         void (*slab_reserve_wide)(ggml_backend_dev_t dev, size_t bytes);
 
@@ -616,9 +621,13 @@ extern "C" {
         void    (*moe_heat_open)(ggml_backend_dev_t dev, const char * model_path);
         int64_t (*moe_heat_score)(ggml_backend_dev_t dev, int layer, const char * name, int n_experts, size_t host_bytes);
 
+        // (optional) r212: the HOST POOL's fill mode, as the loader resolved `--load-mode`.  `direct` = 1
         // means the model was loaded with O_DIRECT, so the pool must fill the same way; 0 means a mapped
+        // (page-cache backed) load, so the pool fills through the page cache.  The pool's fill mode MIRRORS
+        // the operator's load mode -- `--load-mode` IS the caching decision, and a pool that silently
         // bypassed the page cache contradicted it (measured on a 113 GB model at `-ncmoe 48 -lme 60`:
         // O_DIRECT chosen from a MemAvailable heuristic read 95.20 GiB off the drive at 2 785 MiB/s during
+        // load/first-prefill, where the mmap the operator asked for would have read it at page-cache speed).
         // `MOE_HOST_POOL_DIO=0|1` still forces either arm.  APPENDED at the very end for the
         // positional-initializer reason above; zero-initialized for backends that do not set it (a backend
         // that never answers leaves the pool on its own default).
@@ -631,6 +640,7 @@ extern "C" {
         // `-lme` into that number, so the same flag sizes the discrete box's pinned tier and this one -- and
         // answers the DEVICE buffer type the loader should place the resident expert tables in, or NULL when
         // this device offers no GTT store (a discrete device, `MOE_EXPERT_GTT=0`, or a platform where the region
+        // cannot have one address for host and device).  `report` prints the once-per-load census with the bytes
         // the loader read from the GGUF into the GTT store.  APPENDED at the very end for the positional-initializer
         // reason above; zero-initialized for backends that do not set them, so a backend without a GTT store simply
         // never answers and the loader keeps today's placement.
@@ -663,6 +673,7 @@ extern "C" {
         // (optional) wip/apu-expert-gtt P3c follow-up: SIZE_MAX when no GTT store is open on this device (the
         // caller sizes its own), otherwise the largest run the LIVE store can still hand out.  A second model in
         // one process (a separate MTP drafter's head, or a reload) must place within that and must never size,
+        // grow or take the arena tier: the region's extent is the FIRST model's budget.  APPENDED at the very
         // end for the positional-initializer reason above; zero-initialized = "no store", which is what a
         // backend without one must answer.
         size_t (*gtt_store_free_bytes)(ggml_backend_dev_t dev);

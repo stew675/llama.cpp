@@ -40,6 +40,7 @@
 //   and the map/unmap/set-access traffic always happen in the probed device's own context.  This is not
 //   defensive: the module used to inherit whatever context the calling thread was on, which was right for
 //   `alloc_buffer` (it binds) and wrong for the capability PROBE, reached from `llama_kv_cache` init through
+//   a Meta (tensor-split) device while the current context was still the last device model load touched.  On
 //   Windows/HCC that cross-context VMM traffic is what killed the first kernel launch (access violation in
 //   `hipHccModuleLaunchKernel`, both device orders, 2 GPUs, no window requested).  And only the probe may run
 //   at BUFFER-TYPE CONSTRUCTION time: a constructor asks `_capable` (latched flags, no driver traffic), which

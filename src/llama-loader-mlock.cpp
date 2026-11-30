@@ -1,5 +1,8 @@
+// `llama_model_loader::lazy_read::mlock_ranges` -- which of the pinned ranges a `--load-mode mlock` /
+// `mmap+mlock` load actually pins, and the hole an `-lme` host-expert budget leaves in them.
 //
 // (patch-restructure T5 moved it out of `src/llama-model-loader.cpp`; T7 split it out of
+// `src/llama-expert-tier.cpp` because the pin is block 00's `--load-mode` surface while the tier next door is
 // blocks 09/15 -- a block's patch may carry only its own code, and floor-level code cannot live in a file a
 // later block creates.)  Moved VERBATIM -- no behaviour changed.
 //
@@ -15,6 +18,8 @@
 #include <cstdlib>
 #include <memory>
 
+// `llama_model_loader::lazy_read::mlock_ranges` -- which of the pinned ranges a `--load-mode mlock` / `mmap+mlock`
+// load actually pins, and the hole an `-lme` host-expert budget leaves in them.  (patch-restructure T5: moved out
 // of `src/llama-model-loader.cpp`; gate `gate-host-read-transport.sh`'s mlock arms.)
 
 void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
@@ -35,6 +40,7 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
     }
 
     // r273: DO NOT POPULATE (AND PIN) A TABLE THE BOX CANNOT HOLD.  `mlock`/`mlockr` pull the WHOLE marked
+    // table into the page cache first, and this runs at the very END of the load, when the model mapping, the
     // host expert pool and the arena reserve are already committed.  A table larger than what is left turns
     // that populate into a reclaim storm and, for `mlock`, into unevictable memory the run can never give back
     // (measured shape: `MemAvailable` bottoming at 1.0 GiB with VmRSS 76.1 GiB, and a 13 t/s rep in one run).
@@ -117,6 +123,7 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
     // and squeeze everything else exactly as `mlock` does, and then the pin is dropped: `munlock` only clears
     // VM_LOCKED, so the pages stay hot in the page cache and become reclaimable again.  Motivation: on a box
     // where the expert arena auto-sizes into every free byte, a 26.8 GiB unevictable lazy table leaves the
+    // model mapping as the only memory the kernel can take back, so the host-expert misses intermittently come
     // from disk.  Measured (Qwen3.8-Flash-Next GSQ-RCO-IQ3_S, 2 devices `-sm tensor -ncmoe 48`, `-p 512`):
     // `mlock` 1070-1282 t/s with a 13 t/s rep in one run and `MemAvailable` bottoming at 1.0 GiB (VmRSS
     // 76.1 GiB); `mlockr` 1250-1286 t/s flat, every rep.  `-lzm off` is the other stable arm (1263-1296).

@@ -113,7 +113,10 @@ struct llama_model_loader {
     bool  host_experts_plan_done = false;
     // The host-expert holes are backed by the READ-ONLY MODEL MAPPING, so the tier costs no RAM and the
     // bounded pinned pool is the only non-swappable part.  This is a STORAGE property of the tier that
+    // `-lme` decides (there is a hole set), NOT a transport one: EVERY `--load-mode` gets it, `dio` and
+    // `none` included, because a load mode that dropped it would turn the budget into "pin the whole set"
     // (measured 2026-11-15: `-lme 30` under `dio` pinned 48 284.6 MiB with no pool at all, against
+    // 31 388.0 MiB on the mapped arm).  `--load-mode` only picks the pool's FILL transport, which it already
     // reports through `moe_cache_set_host_fill_mode`: `dio` -> O_DIRECT, `none` -> the buffered `pread` arm
     // (upstream's "no special loading mode" IS a plain buffered read), `mmap` -> the page cache.
     //
@@ -137,6 +140,7 @@ struct llama_model_loader {
     size_t host_experts_holes_bytes  = 0;           // actual pageable bytes, accumulated at load
     bool   host_experts_pool_holes   = false;        // the holes are served by the bounded pinned pool
     // wip/apu-expert-gtt P2: the GTT expert store's placement and its census.  `host_experts_store_buft` is
+    // non-null only while a GTT store is open on this load, so `host_expert_is_store()` is false everywhere else
     // (a discrete box, `MOE_EXPERT_GTT=0`, a platform the GTT store declined).
     std::set<std::string>       host_experts_store;
     // wip/apu-expert-gtt P3c: the subset of `host_experts_store` that is the MTP/nextn HEAD's tables.  They are
@@ -165,10 +169,12 @@ struct llama_model_loader {
 
     // The buffer type a host-resident expert weight (`-ncmoe`/`-cmoe`, a `MUL_MAT_ID` table) should use on
     // `dev`: the pinned host buffer by default, or the backend's pool-backed master buffer in POOL mode
+    // when the load is file-mapped (a non-mmap load has no mapping to place the tensors in).
     //
     // wip/host-expert-tier: `name` is the tensor's GGUF name.  With a placement plan (`plan_host_expert_
     // placement`) the decision is per TENSOR: the tensors inside `-lme`'s budget get the pinned master, the
     // rest keep the read-only model mapping and are served through the bounded pinned pool.  Without a plan
+    // (a caller that never ran one, or a load with no mmap) this is the historical mode-keyed decision.
     ggml_backend_buffer_type_t host_expert_buft(ggml_backend_dev_t dev, const std::string & name) const;
     ggml_backend_buffer_type_t host_expert_buft(ggml_backend_dev_t dev) const {
         return host_expert_buft(dev, std::string());
@@ -223,6 +229,7 @@ struct llama_model_loader {
                host_experts_holes.count(name) > 0;
     }
 
+    // TODO #333: bytes of the hole set a `--load-mode mlock`/`mmap+mlock` pin did NOT take, because the tier's
     // budget decides host-expert residency and the hole set stays pageable (reported by the mlock census).
     size_t host_expert_mlock_skipped_bytes() const { return host_experts_mlock_skipped; }
     size_t host_experts_mlock_skipped = 0;
@@ -244,6 +251,7 @@ struct llama_model_loader {
         }
     }
 
+    // The one-line census of the resolved tier, after the load: `pinned X MiB of Y MiB (cap C MiB),
     // pageable Z MiB`, plus which tensors were pinned and why, plus the pool-source count.
     // issue #274: this is WARN, not INFO.  `common_log_get_verbosity()` maps GGML_LOG_LEVEL_INFO to
     // LOG_LEVEL_TRACE, so an INFO line is INVISIBLE at the default verbosity (`-lv 3`) -- the reporter of
@@ -263,6 +271,7 @@ struct llama_model_loader {
 
         // managed buffer size in bytes for the managed LAZY_MODE_AUTO PLE reader
         // (qwen4exp per_layer_token_embd); 0 = no managed reader (fall back to the mmap
+        // lazy path / full load).  Set by the caller before the create_tensor() calls.
         size_t managed_budget = 0;
 
         // decide whether this tensor is read lazily
@@ -272,13 +281,16 @@ struct llama_model_loader {
         // record the on-disk range of a tensor whose data is loaded on demand by
         // other means (the managed lazy reader). Unlike add(), this does not
         // consult the lazy mode or the tensor size: the range must be excluded
+        // from the load-time WILLNEED prefetch either way, or the kernel would
         // fault the whole table in
         void add_range(const std::string & name, const llama_tensor_weight & w);
 
+        // record a tensor that must be loaded into host RAM even though the load is
         // file-mapped.  An explicit `--lazy-mode off` overrides the mmap-backed buffer for
         // the tensors the arch marks TENSOR_READ_LAZY (the PLE / engram tables): without
         // this the mapping wins and the table is only faulted in on access, so `off` does
         // not deliver the residency it promises.  The bulk of the model stays mapped, so
+        // the load keeps mmap's speed.
         void add_resident(const std::string & name, const llama_tensor_weight & w);
 
         // --lazy-mode mlock: pull every recorded table into the page cache and pin it.  Must be
@@ -295,6 +307,7 @@ struct llama_model_loader {
 
         bool any() const {
             // a `--lazy-mode mlock` range is deliberately not in `ranges` (no MADV_RANDOM), so the
+            // recorded tensors count too: the table still needs the mapping under `--load-mode none`
             return !ranges.empty() || !tensors.empty();
         }
 
@@ -318,6 +331,7 @@ struct llama_model_loader {
         static ggml_backend_buffer_type_t buft();
 
     private:
+        // ranges excluded from the load-time prefetch (lazy and managed-reader tables)
         std::map<uint32_t, llama_mmap::ranges> ranges;
         std::set<std::string>                  tensors;
         // tensors read into a private host buffer (not served from the mapping)

@@ -204,6 +204,7 @@ bool llama_kv_cache::seq_park(llama_seq_id seq_id) {
     // (`../llama-cpp-rdna-boosts/wip/kv-residency/A2-MIXED-BACKING.md` §3.7.11.3).
     //
     // Growing the region to cover the park instead is not free either: on a windowed cache the parked (cold)
+    // cells would take the resident window while the ACTIVE cells fall below the spill boundary, so every decode
     // step would read the running context over the link -- a per-token cost against save-and-clear's one state
     // copy per idle transition.  So this DECLINES, which leaves every cell where it is and lets the caller use its
     // fallback: the server saves the slot to the prompt cache and clears it (server-context.cpp,

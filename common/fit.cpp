@@ -226,12 +226,14 @@ static float fit_kv_spill_read_gbps(ggml_backend_dev_t dev) {
 // layers.  It cannot move the KV, and the placements that would buy the KV back are the user's decision:
 // a placement chosen for the user, at a cost the user never asked for, is exactly the r246 -> r247 regression
 // (the MTP draft window shipped on by default and cost ~10 % of decode past its depth).  So when the context
+// the user asked for does not fit, SAY what exists -- with its measured cost -- and take nothing.  Printed
 // once per fit.
 //
 // Declared up here because the verdict below is recorded by `common_get_device_memory_data_impl`, which runs
 // before this hint is reached.
 static bool g_fit_placement_hint_printed = false;
 
+// Which placements THIS model and THESE devices can actually take (r264, TODO #300 retired).  Advertising one
 // that the code will refuse is worse than saying nothing -- it is a wall of advice about a no-op, and a reader
 // has no way to tell it apart from a supported request.  Two independent predicates:
 //   * the MODEL needs the sparse indexer geometry the pool resolves through (qwen4exp/glm5-next trunks);
@@ -370,6 +372,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         devs.push_back(llama_model_get_device(model, i));
     }
 
+    // TODO #300 (retired r264): record whether the ATTENDANCE POOL is a placement this model+device can take
     // at all, so `--fit`'s advice never offers one the cache will refuse.  Model: the sparse indexer geometry.
     // Device: the pool's pinned host MIRROR has to be a SEPARATE tier, which it is not on a shared
     // host/device pool (an integrated GPU), and a tensor split has no per-device mirror at all.  Only the
@@ -559,6 +562,8 @@ static void fit_placement_hint(const llama_context_params * cparams, enum ggml_l
     const bool offer_win  = !win_on;
     const bool offer_pool = !pool_on && g_fit_kv_pool_applicable;
     if (!offer_win && !offer_pool) {
+        return;   // nothing this model+device can take: say nothing rather than advertise a refusal
+    }
     // ONE log call per line: `common_log_add` prefixes the message it is given, not each `\n`-separated line
     // of a multi-line one, so a single call would print the continuation lines with no level or timestamp.
     common_log_add(common_log_main(), level,
@@ -1065,6 +1070,7 @@ static void common_params_fit_impl(
                             "the fit sizes a fully resident context instead (%" PRIu32 " cells).  Pass `-c <cells>` "
                             "next to `auto` to keep a bigger context and spill the tail.\n", __func__, n_ctx_max);
                 } else {
+                    const int64_t  headroom   = budget - used_other;   // VRAM the resident window may take
                     const size_t   ram_budget = fit_kv_spill_ram_budget(tdevs[0]);
                     // F4: every child reads its own slice of the spill IN PARALLEL, so the wait is
                     // max_i(share_i x spill_i / rate_i) -- calibrate every device, not device 0.
@@ -1311,6 +1317,7 @@ static void common_params_fit_impl(
                 const size_t   cell_bytes = kv_cells != 0 ? kv_bytes / kv_cells : 0;   // every tensor, one cell
                 const int64_t  used_other = (int64_t) dmds_full[0].mb.total() - (int64_t) kv_bytes;
                 const int64_t  free_dev   = dmds_full[0].free;
+                const int64_t  budget_kv  = free_dev - margins[0] - used_other;   // VRAM the window may take
                 const size_t   ram_budget = fit_kv_spill_ram_budget(devs[0]);
 
                 size_t w = kv_fixed ? (size_t) kv_w_req : 0;
@@ -1326,6 +1333,7 @@ static void common_params_fit_impl(
                         (size_t) (kv_cells - w) * cell_bytes > ram_budget) {
                     // the spill is PINNED, non-swappable RAM: widen the window until the worst case fits
                     // (`llama_kv_cache` applies the same clamp at creation; doing it here keeps the report and
+                    // the decision in one place).  This is a HOST constraint, so only take it while the wider
                     // window still meets the VRAM target: otherwise it would "fix" the RAM ceiling by breaking
                     // the VRAM one, and the config would be reported as unfittable for the wrong reason.
                     const size_t tail_cells = ram_budget / cell_bytes;
@@ -1618,6 +1626,7 @@ static void common_params_fit_impl(
                     LOG_ERR("%s:   allocation can fault the GPU instead of failing cleanly\n", __func__);
                 }
                 // Advice, not an error: the facts above are the errors.  Offering a placement this model+device
+                // cannot take is suppressed inside `fit_placement_hint` itself (TODO #300).
                 fit_placement_hint(cparams, GGML_LOG_LEVEL_WARN, __func__);
             }
         }

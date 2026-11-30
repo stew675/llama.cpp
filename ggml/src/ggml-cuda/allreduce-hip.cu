@@ -449,6 +449,7 @@ static __global__ void ggml_cuda_ar_kernel(
             }
             T_wire peer[GGML_CUDA_MAX_DEVICES][ELEMS_PER_VEC];
             if (p2p_lite) {
+                // fine-grained local VRAM: one vector load per peer, as on the host path
                 for (int p = 0; p < n_peers; ++p) {
                     ggml_cuda_memcpy_1<sizeof(peer[0])>(peer[p], &host_peers[p][off]);
                 }
@@ -675,6 +676,7 @@ struct ggml_cuda_ar_pipeline {
     uint64_t spin_hard_budget_cycles; // hard budget in wall_clock64() ticks
 };
 
+// Combined load-convert-add kernel.  The peer's contribution arrives as T_src
 // (which may be a lower-precision type than T_dst when the BF16 round-trip is
 // active).  For bit-equivalence between the two GPUs, dst is first rounded
 // through T_src's precision via ggml_cuda_cast -- peer already truncated its

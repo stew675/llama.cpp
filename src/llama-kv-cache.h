@@ -122,10 +122,13 @@ public:
         // set to false for keys-only caches (e.g. the qwen4exp QSA indexer store):
         // no V tensor is allocated, and no V-side op may be issued against the cache
                          bool   v_enabled = true,
+        // wip/kv-residency (TODO #118) B-A: may this cache take the ATTENDANCE POOL
         // (`--kv-region-pool`)?  Only a cache whose decode read is the sparse QSA arm can use it;
+        // the MTP draft's attention is dense, so the draft cache must not take it.
                          bool   kv_pool_capable = false,
         // ...and the pool's size request in CELLS per layer (-1 = auto, 0 = off, N = N cells).  A number
         // is `--kv-attendance-pool` (on/off); the pool is sized below from the model's indexer geometry
+        // it yet, so `auto` does not take the pool -- it says so once at startup).
                         int32_t kv_pool_cells = -1,
         // the cache is a TRUNCATING window (the MTP drafter's, see llama-ext.h): `n_swa` is a lossy bound on
         // what the drafter may keep, not a mask the model depends on, so `find_slot` may make it a TRUE ring

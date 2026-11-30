@@ -349,6 +349,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+        }
+
+        // Row scale pair (d, m) is invariant over the j0 loop; load it once per element.
         float2 dmA_reg[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
@@ -1047,6 +1050,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+    // Row base scales are invariant over the k01 and j0 loops; load them once.
     // Each thread owns fixed elements of the C tile, so one value per element suffices.
     float x_df_reg[ntx][tile_C::ne];
 #pragma unroll

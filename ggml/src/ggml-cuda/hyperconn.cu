@@ -232,6 +232,7 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
     //   * GGML_CUDA_RMS_NORM_VEC=1 -> the **vec4** path (n_embd % 4 == 0, 16-byte-aligned operands):
     //                  a lane owns the four columns 4*i .. 4*i+3 of `i = tid + k*block_size`, summed as
     //                  one `a*a + b*b + c*c + d*d` (n_embd 2560 -> n4 640 -> block 1024, vpt 1).
+    // Mirror whichever one the chain would take, or the fusion diverges from its own chain by the
     // measured 0.0185 mean KLD / 95.6 % same-top-p of r140.
     float xs[3][4];
     float tmp = 0.0f;
@@ -689,6 +690,7 @@ void ggml_cuda_hc_combine_norm_set_bf16(ggml_backend_cuda_context & ctx, ggml_cu
     }
 }
 
+// Multi-token combine+norm whose xn feeds the cuBLAS BF16 hc GEMMs (MMB does not take BF16 weights on every arch):
 // write the BF16 copy of xn in the same pass, as the cached BF16 src1 of the GEMMs that follow (bf16_src1_cache).
 // hc_f2bf32 rounds to nearest even like the conversion it replaces, and the F32 xn is still stored for dsv4_hc_pre.
 void ggml_cuda_hc_combine_norm_set_bf16_src1(ggml_backend_cuda_context & ctx, ggml_cuda_hc_combine_norm_args & args) {
@@ -1050,6 +1052,7 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
                         }
                         const ggml_tensor * res = add->src[0] == mul ? add->src[1] : add->src[0];
                         // the rms output may reach the gamma MUL through a reshape view: identify the
+                        // operand whose root is rms and take the other side as gamma
                         const ggml_tensor * gamma = nullptr;
                         if (root_of(mulg->src[0]) == (const ggml_tensor *) rms) {
                             gamma = mulg->src[1];

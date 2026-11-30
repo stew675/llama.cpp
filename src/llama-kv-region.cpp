@@ -141,6 +141,7 @@ ggml_backend_buffer_type_t llama_kv_pool_mirror_buft(ggml_backend_dev_t dev) {
 // indexer block (`compress_ratio` cells), so the pool is `ceil(cells / page)` slots.
 // The request arrives as an int32: -1 = `auto`, 0 = off, N = N cells.  `auto` is a FITTABILITY decision --
 // the pool only pays when the context does not fit without it -- and nothing sizes it yet, so `auto` does
+// not take the pool (that is r193-r245's default: the old env var defaulted to unset, i.e. off).  The
 // startup line below says so once, so `auto` is never silent about it.
 // The attendance pool is a DISTINCT-memory design: a pinned host mirror plus a compact device pool filled by
 // DMA, resolved through a page table.  It BUYS device memory back by moving the authoritative KV to the host,
@@ -174,6 +175,7 @@ uint32_t kv_pool_cells_request(int32_t req) {
 // wip/kv-residency (TODO #118): the windowed KV's resident window, in CELLS.  0/unset = off.
 //
 // The resident window is the LAST `W` cells of the context, so the spill is the low cells [0, kv_size - W).
+// A3 (this session) makes `W` a decision `--fit` can take instead of the user's arithmetic:
 //   - a number         -> that window, exactly as before;
 //   - `auto`           -> `--fit` sizes it (`llama_kv_region_set_resident_cells` below).  Without `--fit`
 //                         there is nobody to decide, so the cache declines the window and says so;
@@ -237,6 +239,7 @@ bool llama_kv_region_is_enabled(void) {
 }
 
 // UINT32_MAX = `auto`: fit sizes it (see above).
+// `--fit`'s measurement context: take a region buffer even with no window, purely so the fit can identify
 // the KV.  Never set by the runtime; a probe context allocates no window and runs no batch.
 void llama_kv_region_set_probe(bool on) {
     g_kv_region_probe = on;
@@ -255,6 +258,7 @@ uint32_t llama_kv_region_resident_cells_requested(void) {
     return kv_split_resident_cells_env();   // default 0 = off; the legacy alias may still speak
 }
 
+// How much pinned host RAM the spill may take (bytes), 0 = no ceiling / unknown.  The backend owns the
 // number (`LLAMA_KV_SPILL_RAM_PCT` % of MemAvailable, shared by every cache in the process).
 typedef size_t (*llama_kv_spill_budget_fn)(void);
 
@@ -460,6 +464,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
         // `cells`, committed at its own cell stride -- see `ggml_backend_meta_kv_region_buft`).  Capability is
         // therefore "this device, or every child of this Meta device, answers" (TODO #124).
         // The lookups follow the REQUEST: a cache that asks for no window (every default cache) has no device
+        // plan to read, and `dev_layer` is populated by a real weight load, so asking it here aborted a default
         // cache built without one (the synthetic models in tests/test-kv-cache.cpp).
         const ggml_backend_dev_t kv_dev  = w != 0 ? model.dev_layer(0) : nullptr;
         const bool               kv_meta = kv_dev != nullptr && ggml_backend_dev_is_meta(kv_dev);
@@ -1048,6 +1053,7 @@ ggml_tensor * llama_kv_cache_context::build_kv_pool_drop(ggml_context * ctx, ggm
 // constructor -- the statement moved, the message did not.
 void llama_kv_cache::kv_region_buft_pick(ggml_backend_dev_t dev, ggml_backend_buffer_type_t & buft,
                                         const char * func) {
+    // Windowed KV: take the region buffer type ONLY when a window is actually asked for.  It is a
     // device buffer type with the plain type's vtable contract (same device, same name predicate), so
     // everything downstream -- the scheduler's placement, `memory_breakdown()`, `--fit` -- sees a KV
     // buffer of the same size; only WHEN and WHERE its physical is committed changes.

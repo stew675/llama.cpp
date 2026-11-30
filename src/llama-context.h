@@ -366,11 +366,12 @@ public:
     bool kq_mask_packed_reachable() const;
 
     // TODO #96: the width of the decode/verify layout the slab must keep always-resident.
-    // `cparams.n_rs_batch` is the CORRECTNESS bound (the widest per-seq batch a partial rollback can land
+    // `cparams.n_rs_seq + 1` is the CORRECTNESS bound (the widest per-seq batch a partial rollback can land
     // in) and is set from the UNCLAMPED speculator config, because whether the draft may stay wide is
     // decided after the context exists.  The layout this run will actually issue is capped by the MoE
     // expert cache's verify band when the arena is live (`common` clamps a draftless speculator to
-    // forbids.  Returns `cparams.n_rs_batch` when there is no band (no arena: nothing to reserve for).
+    // `band - 1`), and reserving the unclamped width would take ~5 GiB of arena for a verify the band
+    // forbids.  Returns `cparams.n_rs_seq + 1` when there is no band (no arena: nothing to reserve for).
     uint32_t verify_batch_width() const;
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);

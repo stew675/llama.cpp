@@ -157,6 +157,7 @@ static __global__ void mul_mat_vec_f(
                 if (use_gate) {
                     buf_iw_gate[tid] = 0.0f;
                 }
+            }
         }
         __syncthreads();
     }
@@ -384,6 +385,7 @@ static __global__ void mul_mat_vec_f(
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
             // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
+            // capability, applied to the delivery's batched exchange), so one write per warp
             sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
             if (tid % warp_size == 0) {
                 buf_cols[j][tid/warp_size] = sumf[j];
@@ -1455,6 +1457,7 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
 // with T = float, each row the plain F32 mul_mat_vec_f instantiation, the epilogue add_softplus_mul_bcast_f32's arithmetic:
 //   gate = softplus(alpha_w x + dt) * a, beta = beta_w x (the sigmoid stays for the GATED_DELTA_NET fusion).
 // One mul_mat_vec_f launch computes both projections (alpha rows, then beta rows) and applies the gate chain to the
+// alpha rows before the store.  Each row runs the instantiation the unfused MUL_MAT would take, so both outputs are
 // bit-identical.  The Q8_0 pair is ggml_cuda_gate_beta_verify_try_fuse (mmvq.cu) and the K-quant pair is the row
 // concat's epilogue there (mmvq_gdn_epi_find).  Returns 7 when fused, 0 otherwise.
 int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
@@ -1570,6 +1573,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     const int64_t nt    = y->ne[1];
     if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || w->view_src || !ggml_is_contiguous(w) ||
+            (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_F32) ||   // F16 may take a half accumulator here (not fused)
             ggml_cuda_mmb_supported_mm(w, y, gate) ||
             y->type != GGML_TYPE_F32 || y->ne[2] != 1 || y->ne[3] != 1 || nt < 1 || nt > MMVF_MAX_BATCH_SIZE ||
             gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || gate->ne[0] != 1 || gate->ne[1] != nt ||

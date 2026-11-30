@@ -574,6 +574,7 @@ llama_model_loader::llama_model_loader(
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
                           load_mode == LLAMA_LOAD_MODE_AUTO || load_mode == LLAMA_LOAD_MODE_BUFFERED;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
+    // rdna-boosts: tell the host cache which READ TRANSPORT to use for a host-resident weight.  `--load-mode`
     // is the operator's caching decision, so it IS this decision:
     //     mmap / mmap+mlock / none / mlock -> the mapping (a plain memcpy out of the page cache, or out of a
     //                                        fully resident master)
@@ -583,6 +584,8 @@ llama_model_loader::llama_model_loader(
     //     auto                             -> ADAPTIVE: start optimistically on the mapping and let the
     //                                        runtime monitor fall down the ladder (stall detection + a
     //                                        probe-fill A/B) if the page cache stops holding the set
+    // The three explicit arms LOCK the transport; `auto` is the only adaptive one.  `--load-mode` is the ONLY
+    // thing that decides this: the load mode IS the on-demand read mode, so a separate pool-transport override
     // was a second spelling of the same choice and has been removed.  A library consumer that never runs this
     // call keeps the historical heuristic.
     {
@@ -594,6 +597,7 @@ llama_model_loader::llama_model_loader(
         } else if (load_mode == LLAMA_LOAD_MODE_NONE) {
             // `none` is upstream's "no special loading mode", which IS a plain buffered read: its tensors go
             // through `file->read_raw()` into page-cache-backed memory.  The pool mirrors exactly that, so the
+            // tier's fill transport matches the load the operator chose -- and it is the arm r232 measured best
             // at a sub-complement budget (the coalesced buffered read, 821-875 t/s against 631-663 for O_DIRECT
             // at `-lme 12`).
             transport = 1;   // POOL_TR_FILE
@@ -1648,6 +1652,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                                 if (hb == nullptr || hb == ggml_backend_cpu_buffer_type()) {
                                     continue;
                                 }
+                                if (weight_buft_supported(hparams, t_meta, scale_meta, op, hb, dev)) {
                                     buft = hb;
                                     break;
                                 }
@@ -1819,6 +1824,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         is_lazy = lazy.add(tn.str(), cur, w);
 
         // an explicit `--lazy-mode off` overrides the mmap-backed buffer for these tensors, so
+        // `--load-mode mmap` keeps its fast mapped load for the bulk of the model while the
         // PLE/engram table is still read into host RAM.  Only the explicit OFF does this: AUTO
         // below its 4 GiB threshold stays on the normal (mapped) path, so default loads do not
         // change.
@@ -1929,6 +1935,8 @@ static bool llama_load_release_mmap() {
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
+    // wip/load-mode-orthogonal-pool: so does a `-lme` hole set, which needs a file-backed master.  NO load mode is
+    // exempt any more: `--load-mode` picks how bytes are READ (and `moe_cache_set_host_fill_mode` mirrors that into
     // the pool's transport), not whether the host experts have a home that costs no RAM.  The mapping is built with
     // `prefetch_size == 0` below (the `use_mmap` term), i.e. no MAP_POPULATE and no MADV_WILLNEED, so it costs
     // address space and no pages; its pages are only touched by a fill that chooses the `map` transport.
@@ -2111,6 +2119,7 @@ bool llama_model_loader::load_all_data(
 
     // Buffer size: balance between memory usage and I/O efficiency.  `n_buffers` slots are
     // allocated (4), so the staging ring holds n_buffers * buffer_size of pinned host memory.
+    // 4 MiB per slot measured best on gfx1201 + NVMe (Flash-Next, `-sm tensor --load-mode none`:
     // 1 MiB 15.7 s, 2 MiB 13.7, 4 MiB 13.7, 8 MiB 14.8, 32 MiB 16.3, 64 MiB 16.8); larger slots
     // scale better on faster disks at 4x the pinned footprint.  LLAMA_LOAD_STAGE_MB overrides.
     static const size_t stage_size = [] {
@@ -2158,6 +2167,7 @@ bool llama_model_loader::load_all_data(
         // stream, behind that chunk's queued copies.  So `set_tensor_async`'s "source outlives the
         // copies" precondition holds here by construction, not by luck.
         // (The old `ggml_backend_dev_is_meta(dev) -> nullptr` bail predated that and forced the
+        // whole-tensor pageable `read_buf` path, which is several times slower on `--load-mode none`.)
         if (buft != ggml_backend_dev_buffer_type(dev)) {
             LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
                 ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
@@ -2273,7 +2283,9 @@ bool llama_model_loader::load_all_data(
         // wip/apu-expert-gtt P2: a resident expert table the GTT store holds is filled STRAIGHT from the GGUF
         // into its slot -- the buffered `pread` arm (15.7 GB/s measured, and it needs no alignment round-out,
         // unlike `O_DIRECT` whose 4096-byte requirement a 32-byte-aligned GGUF offset cannot meet).  Two
+        // consequences here: it must not take the model-mapping path (that would `memcpy` from the page cache
         // instead, and would re-fault the whole file), and the region is host-writable so the loader's own
+        // `read_raw` path is the fill.  `read_alignment() == 1` is a buffered file; an `O_DIRECT` load falls
         // through to the staging path (a memcpy into the slot -- correct, just not the measured arm).
         const std::string store_name = ggml_get_name(cur) != nullptr ? ggml_get_name(cur) : "";
         const bool store_fill = host_expert_is_store(store_name) &&
@@ -2314,6 +2326,7 @@ bool llama_model_loader::load_all_data(
                     if (hole) {
                         // TODO #333: the `-lme` budget is the operator's explicit reservation, and a hole is a
                         // host-expert tensor DELIBERATELY left in the pageable model mapping -- pinning it here
+                        // is what made `-lme 30 --load-mode mmap+mlock` pin the whole set.  The load mode's
                         // pin therefore does not apply to the hole set: the GPU reads those bytes through the
                         // pinned pool (or the per-table bounce ring), which wires only what it serves, and the
                         // rest stays reclaimable page cache.  One line, once per process: the two flags now
@@ -2338,10 +2351,12 @@ bool llama_model_loader::load_all_data(
                     }
                 }
 
+                // the tensor points directly into the mapping; the page must survive the load
                 mark_mmap_used(weight->idx, weight->offs, n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
                 // The tensor now lives in a device (or non-mapping host) buffer, so its backing mmap
+                // pages are dead weight during the rest of the load.  Drop them incrementally: a
                 // full-file mapping plus the host expert pool otherwise has to be resident at once,
                 // which starves a memory-constrained host.  `madvise(MADV_DONTNEED)` is not enough
                 // here -- the ROCm runtime re-faults the pages on the next pageable H2D copy -- so the

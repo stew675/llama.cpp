@@ -349,6 +349,7 @@ bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * sour
             snprintf(s.source, sizeof(s.source), "%s", source != nullptr ? source : "");
             return true;
         }
+        // A SECOND load may ADOPT the live region for a smaller request that fits in what is still free.  This
         // is the separate-MTP-drafter shape: the target's store is sized and carved first, and the drafter's
         // head (one nextn block, 3 expert tables) is placed in the same region on top of it.  The caller has
         // already capped its budget by `ggml_cuda_gtt_store_free_bytes()`, so this is a share, not a grow: the
@@ -391,6 +392,8 @@ bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * sour
     snprintf(s.source, sizeof(s.source), "%s", source != nullptr ? source : "");
     // The region is created HERE, before a single expert tensor is placed, so a refusal is a clean decline
     // (the loader keeps today's placement) instead of a half-placed model.  A `--fit` / `--no-alloc` probe
+    // load never reaches this point -- the loader skips the GTT store plan entirely there -- so nothing reserves
+    // non-swappable RAM for a load that allocates no weights.
     if (!gtt_store_create_locked(s, err, errn)) {
         s.opened = false;
         return false;
@@ -497,6 +500,7 @@ void ggml_cuda_gtt_store_release(int device, void * p, size_t size) {
     }
 }
 
+// How many bytes a SECOND load may still place in the live GTT store: SIZE_MAX when no store is open on this
 // device (the caller sizes its own), otherwise the largest free run.  A second model in one process (a separate
 // MTP drafter's head, or llama-bench reloading the same model) must not size or grow the region: its extent is
 // the FIRST model's budget, and the arena tier reserves its slots out of the same free list.
@@ -530,6 +534,7 @@ size_t ggml_cuda_gtt_store_largest_free(int device) {
 }
 
 void * ggml_cuda_gtt_store_carve(int device, size_t size) {
+    // The ALL-RESIDENT placement arm: one allocation per load, never released.
     return ggml_cuda_gtt_store_reserve(device, size);
 }
 

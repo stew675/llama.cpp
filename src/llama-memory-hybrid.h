@@ -35,13 +35,13 @@ public:
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
-                 uint32_t   n_rs_batch,
                  bool       rs_replay,
                      bool   offload,
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
+    // wip/kv-residency (TODO #118) B-A: the attention cache may take the attendance pool
                      bool   kv_pool     = false,
                      int32_t kv_pool_cells = 0);
 

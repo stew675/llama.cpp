@@ -101,6 +101,7 @@ static constexpr __host__ __device__ int mmvq_rdna_nwarps(ggml_type type, int nc
 //                         shapes lose 0.6 % narrow)
 //
 // The knob is shape-scoped, not width-scoped: M is fixed per weight tensor, so all
+// widths W = 1..8 of a tensor take the same branch.  It must therefore be applied to
 // *every* launch of that tensor -- including the fused ones (rms_norm->Q8_1 fold,
 // gate/bias, SSM conv/gate-beta, shared expert).  Excluding the fused single-token
 // launches was the original impurity: they kept the table's 8 warps while the W >= 2
@@ -126,6 +127,7 @@ static constexpr bool mmvq_rdna3_0_small_m_type(ggml_type type) {
            type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_NL;
 }
 
+// Does this weight tensor take the narrow (1-warp) block?  `nrows` is the weight's row
 // count M; it is a tensor property, not a batch property.
 static bool mmvq_rdna3_0_small_m_weight(ggml_type type, int64_t nrows) {
     if (mmvq_rdna3_0_small_m() <= 0) {

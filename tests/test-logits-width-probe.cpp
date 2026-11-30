@@ -73,6 +73,7 @@ int main(int argc, char ** argv) {
     const int P      = argc > 3 ? atoi(argv[3]) : 256;
     const int ubatch = argc > 4 ? atoi(argv[4]) : 512;
 
+    // this fork logs every tensor load at INFO; keep the probe's own output parseable
     llama_log_set(quiet_log, nullptr);
 
     ggml_backend_load_all();

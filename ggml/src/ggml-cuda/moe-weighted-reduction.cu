@@ -13,6 +13,7 @@
 typedef float moe_nt_f4 __attribute__((ext_vector_type(4)));
 
 // The reduction's arithmetic, one knob (see moe-weighted-reduction.cuh).  Reading it also names the arm under
+// GGML_CUDA_MWR_DEBUG, so a census can never grade an arm the run did not take.
 bool ggml_cuda_mwr_exact() {
     static const bool exact = [] {
         const char * e = getenv("GGML_CUDA_MWR_EXACT");
