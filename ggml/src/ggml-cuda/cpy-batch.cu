@@ -31,6 +31,8 @@ __global__ void cb_kernel(const cb_args a, const int64_t n) {
         const int64_t d0 = r % a.dne[0]; r /= a.dne[0];
         const int64_t d1 = r % a.dne[1]; r /= a.dne[1];
         const int64_t d2 = r % a.dne[2]; const int64_t d3 = r / a.dne[2];
+        *(float *) (d + d0 * a.dnb[0] + d1 * a.dnb[1] + d2 * a.dnb[2] + d3 * a.dnb[3]) =
+            *(const float *) (s + s0 * a.snb[0] + s1 * a.snb[1] + s2 * a.snb[2] + s3 * a.snb[3]);
     }
 }
 

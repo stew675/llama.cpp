@@ -245,6 +245,8 @@ extern "C" {
         // instead of staging the whole contiguous range.
         // (optional) measured H2D bandwidth in GB/s (one-off calibration, cached); 0 if unknown.  The
         // scheduler uses it to pick the staging gate (a narrow link needs a wider batch).
+        float  (*stage_h2d_gbps)(ggml_backend_t backend);
+
         // (optional) op-offload H2D staging owned by the split's backend.  The four hooks above
         // assume one destination and a device event on the split backend's device; under `-sm tensor`
         // neither exists -- one logical upload is spliced across N devices, and the split's consumers

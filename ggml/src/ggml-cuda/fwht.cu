@@ -40,9 +40,14 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
             const int64_t ib     = i_cont / QK8_1;
             const int     iqs    = i_cont % QK8_1;
 
+            const float xi = reg[i];
+            float amax = fabsf(xi);
+            float sum  = xi;
+
             amax = warp_reduce_max<QK8_1>(amax);
             sum  = warp_reduce_sum<QK8_1>(sum);
 
+            const float  d = amax / 127.0f;
             const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
 
             y[ib].qs[iqs] = q;
@@ -241,6 +246,7 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
 
     switch (src->type) {
         case GGML_TYPE_F32:
+            return ggml_cuda_op_fwht_impl<float>(ctx, src, dst, (block_q8_1 *) q8_1);
         case GGML_TYPE_F16:
             return ggml_cuda_op_fwht_impl<half>(ctx, src, dst, (block_q8_1 *) q8_1);
         default:

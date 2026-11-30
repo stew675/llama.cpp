@@ -68,8 +68,18 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int v3 = ggml_hip_perm(0x000001FF, 0x000001FF, q3_indices);
 #else
             // unpack crumbs into nibble indices
+            const int n0 = ggml_cuda_byte_perm(0x11100100, 0x11100100, q >> 0); // [0, 1, 4, 5] [ 8,  9, 12, 13]
+            const int n1 = ggml_cuda_byte_perm(0x11100100, 0x11100100, q >> 2); // [2, 3, 6, 7] [10, 11, 14, 15]
             // unpack nibbles into byte values
+            const int s0 = ggml_cuda_byte_perm(0x01FF, 0x01FF, n0 >>  0);
+            const int s1 = ggml_cuda_byte_perm(0x01FF, 0x01FF, n1 >>  0);
+            const int s2 = ggml_cuda_byte_perm(0x01FF, 0x01FF, n0 >> 16);
+            const int s3 = ggml_cuda_byte_perm(0x01FF, 0x01FF, n1 >> 16);
             // unshuffle values
+            const int v0 = ggml_cuda_byte_perm(s0, s1, 0x5410);
+            const int v1 = ggml_cuda_byte_perm(s0, s1, 0x7632);
+            const int v2 = ggml_cuda_byte_perm(s2, s3, 0x5410);
+            const int v3 = ggml_cuda_byte_perm(s2, s3, 0x7632);
 #endif // defined(GGML_USE_HIP)
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -1163,7 +1173,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[l]];
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * l));
 
+            const int grid0 = apply_ksigns(grid_pos.x, signs, 0);
 
+            const int grid1 = apply_ksigns(grid_pos.y, signs, 4);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid0;
@@ -1224,7 +1236,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l] & 0x1FF];
             const uint32_t signs = unpack_ksigns(q2[l] >> 9);
 
+            const int grid_l = apply_ksigns(grid_pos.x, signs, 0);
 
+            const int grid_h = apply_ksigns(grid_pos.y, signs, 4);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1290,6 +1304,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         for (int l = 0; l < QR2_S; ++l) {
             const int * grid_pos = (const int *)(iq2s_grid + (qs[l] | ((qh << (8-2*l)) & 0x300)));
 
+            // sign bit b of the byte negates grid byte b (low nibble: grid_l, high nibble: grid_h); exact, see apply_ksigns
+            const int grid_l = apply_ksigns(grid_pos[0], signs_packed_8[l], 0);
+            const int grid_h = apply_ksigns(grid_pos[1], signs_packed_8[l], 4);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1353,7 +1370,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
             const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
 
+            const int grid_l = apply_ksigns(grid_pos.x, signs, 0);
 
+            const int grid_h = apply_ksigns(grid_pos.y, signs, 4);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1420,6 +1439,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                 iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
 
+            // sign bit b of the byte negates grid byte b (low nibble: grid_l, high nibble: grid_h); exact, see apply_ksigns
+            const int grid_l = apply_ksigns(grid_pos.x, signs_packed_8[l], 0);
+            const int grid_h = apply_ksigns(grid_pos.y, signs_packed_8[l], 4);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;

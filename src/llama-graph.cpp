@@ -3170,6 +3170,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
 
         // the mask: the two cannot both apply, and ggml_flash_attn_ext_set_bias asserts that the
+        // port the bias was folded into a fresh mask node in build_attn(), so the derived form could
         // never be keyed to it; keeping the lookup unguarded would make it reach a mask-less node.)
         if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,

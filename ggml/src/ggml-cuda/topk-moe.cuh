@@ -32,3 +32,4 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * weights,
                                    const ggml_tensor * logits,
                                    const ggml_tensor * ids);
+                                  const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)

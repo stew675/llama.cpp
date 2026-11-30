@@ -679,11 +679,16 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
 
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
 
+            const int stride_k = warp_size >> n;
 
+            const int stride_i = warp_size / stride_k;
 
 
 #pragma unroll
+            for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
+                const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
 
+                if (i0 + nwarps*stride_i > I && i >= I) {
 
                 constexpr int preload = 64;
                 const unsigned int tile_KV_32 = ggml_cuda_cvta_generic_to_shared(tile_KV);
@@ -700,6 +705,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
                     i_KV = k_VKQ_0 + i;
 
 #pragma unroll
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
                     uint32_t offset = i*stride_tile*sizeof(half2) + k*cpy_nb;
                     if constexpr (use_swizzle) {
                         offset = ggml_cuda_mma::swizzle<stride_tile*sizeof(half2), char>(offset, i);
@@ -715,15 +721,21 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
 
+            const int stride_k = warp_size >> n;
 
+            const int stride_i = warp_size / stride_k;
 
 
 #pragma unroll
+            for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
+                const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
 
+                if (i0 + nwarps*stride_i > I && i >= I) {
 
                 const __align__(16) half2 zero[cpy_ne] = {{0.0f, 0.0f}};
                 GGML_UNUSED(zero);
 #pragma unroll
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
                     const half2 * src;
                     if constexpr (use_sparse) {
@@ -737,10 +749,12 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                             src = KV + int64_t(k_VKQ_0 + i)*stride_KV + k*cpy_ne;
                         }
                     } else {
+                        // the softmax, so the duplicated values never reach the result while every
                         // read stays inside the KV cache (the unchecked read past k_VKQ_max faults at
                         // a full 131k context).  The single global pointer also avoids the
                         // kv=113), and the per-row branch plus zero array is what pushed the
                         // i_sup - 1 is deliberately allowed to be -1: a V chunk that lies wholly past
+                        // with i_sup == 0, so row -1 is the last VALID row, not a wrap. Do not "fix"
                         // this to max(i_sup - 1, 0): row 0 of that chunk is k_VKQ_max, one row past the
                         src = zero;
 
@@ -764,14 +778,20 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
         const half2 * const __restrict__ KV_0 = use_sparse || (KV_indirection && indices) ? KV : KV + int64_t(k_VKQ_0)*stride_KV;
 
+            const int stride_k = warp_size >> n;
 
+            const int stride_i = warp_size / stride_k;
 
 
 #pragma unroll
+            for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
+                const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
 
+                if (i0 + nwarps*stride_i > I && i >= I) {
 
                 const __align__(16) half2 zero[h2_per_chunk] = {{0.0f, 0.0f}};
 #pragma unroll
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
                     const half2 * src;
                     if constexpr (use_sparse) {
@@ -1453,6 +1473,7 @@ void launch_fattn(
                 mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
                 mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
                 mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+                // wip/fa-stage-chunking is MMA-prefill only and an indexed-bias op is dispatched to the
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
         (const float2 *) Q->data,

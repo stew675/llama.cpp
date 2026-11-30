@@ -75,6 +75,7 @@ for filename in glob("*.cu"):
             f.write(SOURCE_FATTN_VEC.format(type_k=type_k, type_v=type_v))
 
 # tree) do not exist on this base -- the R09r repair replaced them with this typed set, and
+# undefined symbols).  Regenerating must reproduce the tree byte for byte; that is the invariant R09r
         for ncols in [8, 16, 32, 64]:
             for ncols2 in [1, 2, 4, 8, 16, 32]:
                 if ncols2 > ncols:

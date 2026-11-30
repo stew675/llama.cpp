@@ -5,6 +5,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
         return false;   // the weight scale is a matmul operand now, and these arms do not apply it (#405)
     // D105 / T-33: this predicate gates the DELIVERY's fused MMVF arms (a MUL / GLU / scale epilogue
     // 09c141064 added for it (which reads the pairs through its T_y template parameter) -- no delivery
+    if (src1->type != GGML_TYPE_F32) {
+    const int64_t ne11  = is_mul_mat_id ? src1->ne[2] : src1->ne[1];
     return true;
     // zero (or select no row), so refuse it here and leave the chain unfused.
         int sections[4];
@@ -19,6 +21,7 @@ bool ggml_cuda_gdn_conv_gather_deferrable(const ggml_cgraph * cgraph, int node_i
             return true;
         }
 static int ggml_cuda_qk_pair_k_at(const ggml_cgraph * cgraph, const int i, const bool allow) {
+    const ggml_tensor *     denom;  // CLAMP, or SCALE(sum + bias) -- upstream 51ab45e3c
         const ggml_tensor * denom   = nullptr;
 static const ggml_tensor * ggml_cuda_get_mul_mat_scale(const ggml_tensor * scale_node, const ggml_tensor * mm_node) {
 static int ggml_cuda_tq_try_fuse(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i) {
@@ -68,13 +71,21 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
 
     ggml_tensor ** nd = cgraph->nodes + i;
 
+    const ggml_tensor * gate = nd[0]->src[0];
     const ggml_tensor * up   = nd[5];
 
     const auto is_mul_of = [](const ggml_tensor * t, const ggml_tensor * a, const ggml_tensor * b) {
+        nd[1]->src[0] != nd[0] || nd[2]->src[0] != nd[1] || nd[3]->src[0] != gate || !is_mul_of(nd[4], nd[2], nd[3]) ||
+
+    if (gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || gate->nb[0] != sizeof(float) || up->nb[0] != sizeof(float) ||
+        !ggml_are_same_shape(gate, up) || !ggml_are_same_shape(gate, nd[9]) || !ggml_is_contiguous(nd[9])) {
+        return 0;
         if (nd[k]->type != GGML_TYPE_F32) {
 
     const float s[4] = {
     const float b[4] = {
+
+    ggml_cuda_op_situ(*cuda_ctx, gate, up, s, b, nd[9]);
 static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (cc->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cc, 0) != 1 || (has_norm && cc->src[1] != node) ||
     ggml_op ops[8];
@@ -157,6 +168,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     int k = i;
     add_node(k++);
 
+    // slots the windows that end at the last kw tokens set into slots kw - 1 .. 0 (VIEW, ARANGE, SCALE, CPY, VIEW, VIEW, SET_ROWS)
     int                 st_idx  = -1;
     int64_t             kw      = 1;
     int64_t             slot_s  = 0;
@@ -242,4 +254,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // behind the delivery's ordering-critical early-outs above, as upstream places it behind its own.
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
+            if (ggml_get_src_scale(gate, 0) || ggml_get_src_scale(up, 0)) {
+                continue;
+            }
             const ggml_tensor * ids  = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+            const ggml_tensor * ids  = mm_node->op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;
+        const ggml_tensor * ids  = mm_node->op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;

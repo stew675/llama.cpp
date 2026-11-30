@@ -32,5 +32,6 @@ void moe_cache_set_host_fill_mode(int transport) {
 bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, void * stream, int device) {
 bool moe_cache_source_pageable(const void * p) {
 size_t moe_cache_repair_copy(const ggml_tensor * weight_cpy, int device, void * stream) {
+moe_cache_serve_status moe_cache_fusion_launched(moe_cache_serve_status status, int kind) {
 bool moe_cache_serves_in_place(const ggml_tensor * weight, int64_t n_tok, int device) {
 void moe_cache_init(int device) {

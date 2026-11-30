@@ -3235,6 +3235,7 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
         const double v = e != nullptr ? atof(e) : 0.0;
         return v > 0.0 ? v : 2.0;
     }();
+    float bw = 0.0f;
     if (backend->iface.stage_h2d_gbps != nullptr) {
         bw = backend->iface.stage_h2d_gbps(backend);
     }
@@ -3285,6 +3286,7 @@ static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched) {
     }
     static int64_t calibrated = -1;
     if (calibrated < 0) {
+        float bw = 0.0f;
         for (int b = 0; b < sched->n_backends; b++) {
             if (sched->backends[b]->iface.stage_h2d_gbps != NULL) {
                 bw = sched->backends[b]->iface.stage_h2d_gbps(sched->backends[b]);

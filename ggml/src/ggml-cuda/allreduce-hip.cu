@@ -93,6 +93,7 @@ static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
 // 27B at 2-5 ARs/layer/64 layers is plenty for a distribution.
 
 // ---------------------------------------------------------------------------
+// Chunked kernel AllReduce -- 2 GPUs, supports float, half, and bfloat16.
 //
 // Both GPUs run this kernel simultaneously on independent streams.  sendbuf
 // and recvbuf live in T_dst (the caller's tensor type); host_mine / host_other
@@ -201,6 +202,7 @@ template <typename T_dst, typename T_wire>
     // in-kernel phase 1.  Validate the control's slot/token/types AND our own
     // arrival so a stale, wrong-typed, or absent stage write falls back to
     // in-kernel staging (correct data, no benefit).
+    constexpr bool input_is_f32 = std::is_same<T_dst, float>::value;
     constexpr bool wire_is_bf16 = std::is_same<T_wire, nv_bfloat16>::value;
     const int * my_arrival = arrival_base +
     // The control lives in DEVICE memory (only the one-time init values pass
@@ -395,6 +397,7 @@ template <typename T_dst, typename T_wire>
     }
 
     // Phase 3: read every peer's T_wire vector, cast both sides through T_wire
+    // for bit-equivalence, sum in float, and write back to recvbuf.  Each rank
     // rounds its own contribution through T_wire first, then adds every peer's
     // T_wire value, so the result is bit-identical on every device (and for
     // n_devices == 2 identical to the original pairwise sum).
@@ -436,13 +439,17 @@ template <typename T_dst, typename T_wire>
             }
             #pragma unroll
             for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                float acc = ggml_cuda_cast<float>(own[k]);
                 for (int p = 0; p < n_peers; ++p) {
+                    acc += ggml_cuda_cast<float>(peer[p][k]);
                 }
                 recvbuf[off + k] = ggml_cuda_cast<T_dst>(acc);
             }
         }
         if (bid == 0 && tid < count - tail) {
+            float acc = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[tail + tid]));
             for (int p = 0; p < n_peers; ++p) {
+                acc += ggml_cuda_cast<float>(p2p && !p2p_lite ? *(const volatile T_wire *)&host_peers[p][tail + tid]
                                                                : host_peers[p][tail + tid]);
             }
             recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(acc);
@@ -464,6 +471,7 @@ template <typename T_dst, typename T_wire>
 // only captured-node design that is coherent on this platform: D2H memcpy
 // nodes are NOT captured (executed once at hook time) and SDMA bypasses the
 // GPU L2, so the SDMA-based v4 variant cannot work.
+        const float * __restrict__ sendbuf,   // F32 shard (the subgraph tail)
         nv_bfloat16 * __restrict__ host_wire_base, // device mapping of host_wire
         int         *               arrival_base,  // device mapping of the arrival ring
         const ggml_cuda_ar_stage_control * __restrict__ control,  // per-device stage state
@@ -629,6 +637,7 @@ template <typename T_dst, typename T_src>
     for (int i = tid; i < count; i += nt) {
         const T_src d_low = ggml_cuda_cast<T_src>(dst[i]);
         dst[i] = ggml_cuda_cast<T_dst>(
+            ggml_cuda_cast<float>(d_low) + ggml_cuda_cast<float>(src[i]));
     }
 }
 
@@ -658,6 +667,7 @@ void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * us
     ggml_cuda_ar_stage_hook_data[device] = user_data;
 }
 
+                                 const float * data, int64_t count) {
     ggml_cuda_ar_stage_fn fn = ggml_cuda_ar_stage_hook_fns[device];
     if (fn == nullptr) {
         return;
@@ -675,6 +685,7 @@ void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * us
         if (p->devices[i] == device) { rank = i; break; }
     }
     if (rank < 0 || data == nullptr || count <= 0 ||
+        count > (int64_t)(GGML_CUDA_AR_MAX_BYTES / sizeof(float))) {
         return;
     }
     // BF16 unconditionally); the bf16_threshold routing lives in the AR
@@ -1043,6 +1054,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         ggml_cuda_set_device(p->devices[0]);
         std::vector<double> us; us.reserve(p->prof_n);
         double total_us = 0;
+            float ms = 0;
             CUDA_CHECK(hipEventElapsedTime(&ms, p->prof_t0[i], p->prof_t1[i]));
             double d = (double) ms * 1e3;
             us.push_back(d);
@@ -1513,15 +1525,21 @@ bool ggml_cuda_ar_allreduce(
         if (use_bf16) {
             GGML_ASSERT(kernel_type == GGML_TYPE_BF16);
             nv_bfloat16 * src[GGML_CUDA_MAX_DEVICES] = {};
+            float       * dst[GGML_CUDA_MAX_DEVICES] = {};
             for (int i = 0; i < n; ++i) {
                 src[i] = static_cast<nv_bfloat16 *>(copy_src_ptr[i]);
+                dst[i] = static_cast<float *>(tensors[i]->data);
             }
+            ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, float>(
                 p, backends, src, dst, inner_compute, ne);
         } else {
             switch (kernel_type) {
                 case GGML_TYPE_F32: {
+                    float * buf[GGML_CUDA_MAX_DEVICES] = {};
                     for (int i = 0; i < n; ++i) {
+                        buf[i] = static_cast<float *>(tensors[i]->data);
                     }
+                    ok = ggml_cuda_ar_allreduce_copy_outer<float, float>(
                         p, backends, buf, buf, inner_compute, ne);
                     break;
                 }
@@ -1620,8 +1638,10 @@ bool ggml_cuda_ar_allreduce(
 
                 if (use_bf16) {
                     GGML_ASSERT(input_type == GGML_TYPE_F32);
+                    LAUNCH_AR_KERNEL(float, nv_bfloat16);
                 } else {
                     switch (input_type) {
+                        case GGML_TYPE_F32:  LAUNCH_AR_KERNEL(float,       float);       break;
                         case GGML_TYPE_F16:  LAUNCH_AR_KERNEL(half,        half);        break;
                         case GGML_TYPE_BF16: LAUNCH_AR_KERNEL(nv_bfloat16, nv_bfloat16); break;
                         default: GGML_ASSERT(false);

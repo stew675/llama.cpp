@@ -418,7 +418,9 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
 
     if (model != nullptr) {
         model->arch = arch;
+            // [TAG_MOE_AMAX_SCALE] the ONLY refusal -sm relaxed-tensor relaxes is the MoE amax rescale's: no
             // device holds a complete row, so each one pools its own slice and the factor differs per device
+            // the one rule it was added for.  `llm_arch_mmid_down_bf16()` is the amax set.
         }
     }
 
@@ -2164,6 +2166,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         }
 
         // the rotation blocks of the inputs of ffn_down, attn_output and ssm_out would straddle the device slices,
+        // GGML_ASSERT(split_state.ne[j] % div == 0) -- the abort this gate exists to prevent.  See
         }
 
         if ((hadamard_version == 2) != hdmd.tied_output) {
