@@ -909,7 +909,8 @@ template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_chec
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
-        const int32_t * const __restrict__ indices, const kq_derived_t derived) {
+        const int32_t * const __restrict__ indices, const kq_derived_t derived,
+        const uint8_t * const __restrict__ sparse_membership = nullptr) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     // V3 derived mask: nothing to load, compute 0 / -INFINITY per cell instead.  This is a runtime
@@ -925,7 +926,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
     // mask for every row, the derived path must not re-read cell_pos for every row.
     // nbatch_fa is a multiple of 32 and <= 256 (static_assert on the config table), so the even `i`
     // never makes `i + 1` leave the tile and no tail handling is needed.
-    if (derived.cell_pos != nullptr) {
+    if (derived.cell_pos != nullptr && sparse_membership == nullptr) {
 #pragma unroll
         for (int i0 = 0; i0 < nbatch_fa; i0 += 2*warp_size) {
             const int i = i0 + 2*threadIdx.x;
@@ -1000,7 +1001,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 
                 if constexpr (use_sparse) {
                     const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                    tile_mask[j_sram*(nbatch_fa + 8) + i] = index >= 0 ? mask_h[int64_t(j_vram)*stride_mask + index] : half(-INFINITY);
+                    if (sparse_membership != nullptr) {
+                        // WIP STEP 1B direct: the membership byte for this union entry carries one
+                        // bit per query of the tile; index < 0 marks the padding tail.
+                        const uint8_t mem = (i < i_sup && index >= 0 && j_sram < 8) ?
+                            sparse_membership[k_VKQ_0 + i] : 0;
+                        tile_mask[j_sram*(nbatch_fa + 8) + i] =
+                            (mem & (uint8_t(1u) << j_sram)) ? half(0.0f) : half(-INFINITY);
+                    } else {
+                        tile_mask[j_sram*(nbatch_fa + 8) + i] = index >= 0 ? mask_h[int64_t(j_vram)*stride_mask + index] : half(-INFINITY);
+                    }
                 } else {
                     tile_mask[j_sram*(nbatch_fa + 8) + i] = i < i_sup ? mask_h[int64_t(j_vram)*stride_mask + k_VKQ_0 + i] : half(0.0f);
                 }
@@ -1284,7 +1294,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const int k_VKQ_sup, const kq_derived_t derived, const fattn_kv_native_t kv_native,
         // RDNA4 band fetch-ahead (see flash_attn_ext_f16_band_depth): the caller's ring of fetched batches, which holds
         // the first batches of this iteration when band_on, and the next iteration's kb0 (-1: none).
-        void * const band_ring_v = nullptr, const bool band_on = false, const int band_kb0_next = -1) {
+        void * const band_ring_v = nullptr, const bool band_on = false, const int band_kb0_next = -1,
+        const uint8_t * const __restrict__ sparse_membership = nullptr) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     constexpr int  warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int  ncols           = ncols1 * ncols2;
@@ -1378,7 +1389,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
         if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices, derived);
+                (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices, derived, sparse_membership);
         }
     }
     (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
@@ -1823,7 +1834,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         if (!last_iter) {
             if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                    (mask_h, tile_mask, stride_mask, k_VKQ_0 + nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived);
+                    (mask_h, tile_mask, stride_mask, k_VKQ_0 + nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived, sparse_membership);
             }
             if constexpr (bias_indexed) {
                 flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, k_VKQ_0 + nbatch_fa, jt*ncols1, ne01);
@@ -2187,7 +2198,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         float2 * const meta_kv, const int kv_start,
         // > 1 only in the decode/verify band, where the block processes the KV iterations
         // kb0_start, kb0_start + kb0_step, ... (< kb0_stop) and may own none of them.
-        const int kb0_step = 1) {
+        const int kb0_step = 1,
+        const uint8_t * const __restrict__ sparse_membership = nullptr) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
@@ -2367,7 +2379,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         constexpr int  k_VKQ_sup    = nbatch_fa;
         if (ncols2 > 1 || mask_h || derived.cell_pos != nullptr) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived);
+                (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr, derived, sparse_membership);
         }
         if constexpr (bias_indexed) {
             flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0*nbatch_fa, jt*ncols1, ne01);
@@ -2399,7 +2411,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
                     (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native);
+                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, nullptr, false, -1, sparse_membership);
             }
         } else {
         for (; kb0 + kb0_step < kb0_stop; kb0 += kb0_step) {
@@ -2410,7 +2422,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native);
+                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, nullptr, false, -1, sparse_membership);
         }
         constexpr bool last_iter = true;
         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
@@ -2419,7 +2431,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
               T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native);
+             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, nullptr, false, -1, sparse_membership);
         }
     } else {
         constexpr bool oob_check = false;
@@ -2468,7 +2480,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
                     (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, kb0_next < kb0_stop ? kb0_next : -1);
+                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, kb0_next < kb0_stop ? kb0_next : -1, sparse_membership);
                 kb0 = kb0_next;
             }
           } else {
@@ -2483,7 +2495,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
                     (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, -1);
+                     KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, -1, sparse_membership);
             }
           }
         } else {
@@ -2496,7 +2508,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, kb0 + kb0_step);
+                 KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, kb0 + kb0_step, sparse_membership);
         }
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
@@ -2505,7 +2517,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, band_fetch_ahead, band_wide>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, -1);
+             KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, k_VKQ_sup, derived, kv_native, band_ring_v, band_q8, -1, sparse_membership);
         }
     }
     } // kb0 < kb0_stop
@@ -3001,6 +3013,15 @@ static __global__ void flash_attn_ext_f16(
     // Fully-masked KV-group bitmap (issue #48): batch-wide on the derived path (mask == nullptr),
     // per (stream, query tile) on the packed path.  See launch_fattn.
     const uint32_t * GGML_CUDA_RESTRICT kq_blocks = kq_blocks_ptr;
+    // WIP STEP 1B direct: in the sparse packed-membership form the launcher passes the membership
+    // byte array through kq_blocks_ptr (there is no fully-masked group bitmap in that form).
+    const uint8_t * GGML_CUDA_RESTRICT sparse_membership_base = nullptr;
+    if constexpr (use_sparse) {
+        if (kq_blocks_ptr != nullptr) {
+            sparse_membership_base = reinterpret_cast<const uint8_t *>(kq_blocks_ptr);
+            kq_blocks = nullptr;
+        }
+    }
     const int  * GGML_CUDA_RESTRICT KV_max        = KV_max_ptr;
     float      * GGML_CUDA_RESTRICT dst            = dst_ptr;
     float2     * GGML_CUDA_RESTRICT dst_meta       = dst_meta_ptr;
@@ -3167,14 +3188,14 @@ static __global__ void flash_attn_ext_f16(
                 flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
                     (Q_f2, K_h2, V_h2, mask_h, nullptr, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                      ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa,
-                     kb0_start, kb0_stop, derived_seq, kv_native, nullptr, 0, kb0_step);
+                     kb0_start, kb0_stop, derived_seq, kv_native, nullptr, 0, kb0_step, nullptr);
             } else {
                 constexpr bool needs_fixup = false;
                 constexpr bool is_fixup    = true;
                 flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
                     (Q_f2, K_h2, V_h2, mask_h, nullptr, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                      ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa,
-                     kb0_start, kb0_stop, derived_seq, kv_native, nullptr, 0, kb0_step);
+                     kb0_start, kb0_stop, derived_seq, kv_native, nullptr, 0, kb0_step, nullptr);
             }
             return;
         }
@@ -3232,6 +3253,8 @@ static __global__ void flash_attn_ext_f16(
         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
         const kq_derived_t derived_seq = derived.for_sequence(sequence, ne11, ne01.z, ne33);
+        const uint8_t * membership_tile = (use_sparse && sparse_membership_base != nullptr) ?
+            sparse_membership_base + (int64_t(sequence % ne33)*iter_j + jt)*ne11 : nullptr;
         const uint32_t * kq_blocks_tile = kq_blocks;
         if (kq_blocks != nullptr) {
             if (mask != nullptr) { // packed mask: per (Q stream, query tile)
@@ -3258,13 +3281,13 @@ static __global__ void flash_attn_ext_f16(
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
                 (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived_seq, kv_native,
-                 meta_kv, kv_start);
+                 meta_kv, kv_start, 1, membership_tile);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
                 (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived_seq, kv_native,
-                 meta_kv, kv_start);
+                 meta_kv, kv_start, 1, membership_tile);
         }
 
         // The next process_tile call reuses the tile_Q buffer for its Q/K tiles, so all warps must
@@ -3317,6 +3340,8 @@ static __global__ void flash_attn_ext_f16(
     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
     const kq_derived_t derived_seq = derived.for_sequence(sequence, ne11, ne01.z, ne33);
+    const uint8_t * membership_tile = (use_sparse && sparse_membership_base != nullptr) ?
+        sparse_membership_base + (int64_t(sequence % ne33)*iter_j + jt)*ne11 : nullptr;
     const uint32_t * kq_blocks_tile = kq_blocks;
     if (kq_blocks != nullptr) {
         if (mask != nullptr) { // packed mask: per (Q stream, query tile)
@@ -3342,7 +3367,7 @@ static __global__ void flash_attn_ext_f16(
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
         (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, head_bias, jt, zt_gqa, kb0_start, kb0_stop, derived_seq, kv_native,
-         meta_kv, kv_start);
+         meta_kv, kv_start, 1, membership_tile);
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale, kq_blocks_ptr,
         max_bias, m0, m1, n_head_log2, logit_softcap,

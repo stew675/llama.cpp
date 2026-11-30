@@ -30,3 +30,32 @@
 // ggml_cuda_flash_attn_ext_get_alloc_size agree, and both ask the predicates in fattn-rdna-policy.cu,
 // so they cannot disagree.  Everything else (other quantized types, mixed K/V types, tile layouts the
 // kernels cannot chunk, builds without fast FP16) keeps the existing conversion.
+
+static constexpr int GGML_CUDA_FA_Q8_CHUNK = 8; // elements staged per 16-byte shared-memory chunk
+
+// The staging source of one K/V operand, as the launcher and the kernel agree on it: either the
+// launcher staged an F16 copy in the node's scratch, or the kernel reads the raw cache itself.
+//
+// r443: Q4_1 and Q5_0 are RETIRED and have no arm here (there is no instance for them, so a native
+// read would name an uninstantiated kernel).  A `-ctk q4_1` / `-ctv q5_0` cache still works: it simply
+// reaches FATTN_KV_NATIVE_NONE, i.e. the F16 staging path, which is what it already did while the
+// default GGML_CUDA_FA_QUANTS list omitted them.  The values stay dense so a stored int is readable
+// in a log; nothing persists them.
+enum fattn_kv_native_type : int {
+    FATTN_KV_NATIVE_Q8_0 = 1, // raw q8_0 rows, dequantized while staging the tiles (V4, default)
+    FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
+    FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)
+};
+static constexpr int FATTN_KV_NATIVE_PER_OPERAND = -1;
+
+// The native K/V type a kernel instantiated with `type_KV` reads through the *dequant loaders*
+// (constexpr, because the tile and vec kernels fix their K/V type at compile time).  BF16 and F16 are
+// read through the kernel's own T_KV, so they map to NONE here.
+template <ggml_type type_KV>
+constexpr int ggml_cuda_fattn_native_type_from_kernel() {
+    if constexpr (type_KV == GGML_TYPE_Q8_0)   { return FATTN_KV_NATIVE_Q8_0; }
+    if constexpr (type_KV == GGML_TYPE_Q4_0)   { return FATTN_KV_NATIVE_Q4_0; }
+    if constexpr (type_KV == GGML_TYPE_Q5_1)   { return FATTN_KV_NATIVE_Q5_1; }
+    if constexpr (type_KV == GGML_TYPE_IQ4_NL) { return FATTN_KV_NATIVE_IQ4_NL; }
+    return FATTN_KV_NATIVE_NONE;
+}

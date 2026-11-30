@@ -300,6 +300,15 @@ public:
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
         bool packed_kq_mask = false, bool reserve_injection = false, int lane = 0);
+    bool kq_mask_packed_reachable() const;
+
+    // TODO #96: the width of the decode/verify layout the slab must keep always-resident.
+    // `cparams.n_rs_seq + 1` is the CORRECTNESS bound (the widest per-seq batch a partial rollback can land
+    // in) and is set from the UNCLAMPED speculator config, because whether the draft may stay wide is
+    // decided after the context exists.  The layout this run will actually issue is capped by the MoE
+    // expert cache's verify band when the arena is live (`common` clamps a draftless speculator to
+    // `band - 1`), and reserving the unclamped width would take ~5 GiB of arena for a verify the band
+    // forbids.  Returns `cparams.n_rs_seq + 1` when there is no band (no arena: nothing to reserve for).
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -457,6 +466,14 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    bool kq_mask_pos_2d_seen = false;
+
+    // latched by decode() when a batch of several sequences arrives that the derived kq mask cannot serve (a cell shared
+    // between two of them, a token in several, a position past the stride - llama_kv_cache::kq_mask_derivable_seqs), so
+    // the packed kq mask is reserved from then on - see kq_mask_packed_reachable()
+    const std::vector<llama_kv_cache *> & kq_mask_kvs() const;
+    mutable bool kq_mask_kvs_done = false;
+    mutable std::vector<llama_kv_cache *> kq_mask_kvs_store;
 
     // the last result of resolve_act_type(), it is logged again only when it changes
     std::string act_type_msg;
@@ -488,6 +505,8 @@ private:
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
+    // the per-device regions above, grown independently and kept (one region per simple device of the split; region 0
+    // is the only one when the output is not a split).  Fold (r96, PR #189) retained, r498 single-region removal.
     // training
     ggml_opt_context_t opt_ctx = nullptr;
 
