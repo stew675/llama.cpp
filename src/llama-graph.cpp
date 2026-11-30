@@ -46,6 +46,9 @@ static ggml_tensor * build_attn_inp_kq_mask(
     ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
     ggml_set_input(res);
     ggml_set_name(res, "attn_inp_kq_mask");
+    // any of the three tensors can be left unallocated when the flash attention node that would read
+    // them is not part of the graph (an input the graph never consumes is never allocated) - the
+    // same guard the packed mask fill uses
 
     return res;
 }
