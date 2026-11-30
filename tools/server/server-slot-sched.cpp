@@ -7,6 +7,7 @@
 #include "log.h"
 
 extern "C" {
+}
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -121,6 +122,7 @@ static std::string make_name(const std::string & compat, const server_tokens::pr
     return res + FILE_EXT;
 }
 
+struct server_cache_disk_hasher {
 static void read_bytes(std::ifstream & in, void * data, size_t size) {
     in.read((char *) data, size);
     if (in.bad() || !in.is_open()) {

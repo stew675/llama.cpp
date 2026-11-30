@@ -15,26 +15,105 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * gate_scale = nullptr;
     // when set (with glu_op == GGML_GLU_OP_NONE), the gate result is written
     // to this separate destination instead of being combined into the main output
+    const ggml_tensor * dst_gate = nullptr;
+    // SSM conv-input fusion: the matmul output is the last row of an
+    // interleaved [conv_kernel_size, channels] conv input. The kernel writes
+    // conv_input[cs*c + cs-1] = result and copies the (cs-1) conv states rows
+    // from conv_states (a contiguous [(cs-1)*channels] GET_ROWS output) into
+    // conv_input[cs*c + k], k < cs-1. The separate CONCAT kernel is skipped.
+    const ggml_tensor * conv_input = nullptr;
+    const ggml_tensor * conv_states = nullptr;
+    int conv_kernel_size = 0;
+    // Index x_scale by the destination channel (token), not the source channel
+    // (expert). Used for the MoE down x topk-weights fusion.
+    bool x_scale_channel_dst = false;
     ggml_glu_op glu_op;
     float glu_limit = 0.0f;
     ggml_prec prec_src1 = GGML_PREC_UNDEFINED; // src1 precision requested by the fused MUL_MATs (MMQ)
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // dense row concat (ggml_cuda_mul_mat_row_concat_try_fuse): up to two more weights over the same src1, their rows
+    // appended after the rows of src0 in the same launch, each written to its own destination
+    const ggml_tensor * cat_x[2] = { nullptr, nullptr };
+    ggml_tensor * cat_dst[2] = { nullptr, nullptr };
+    // GDN gate / beta epilogue on the row concat (mmvq_gdn_epi_find, mmvq.cu): segment gdn_gate_seg (0 = src0, k + 1 =
+    // cat_x[k]) writes softplus(v + gdn_dt[row]) * gdn_a[row], segment gdn_beta_seg writes sigmoid(v); -1: none
+    const ggml_tensor * gdn_dt = nullptr;
+    const ggml_tensor * gdn_a = nullptr;
+    int gdn_gate_seg = -1;
+    int gdn_beta_seg = -1;
 };
-
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;
     const void * gate_bias = nullptr;
     const void * x_scale = nullptr;
     const void * gate_scale = nullptr;
+    const void * dst_gate = nullptr;
+    const void * conv_input = nullptr;
+    const void * conv_states = nullptr;
+    int conv_kernel_size = 0;
+    bool x_scale_channel_dst = false;
     ggml_glu_op glu_op;
     float glu_limit = 0.0f;
     const void * shared_up = nullptr;
     const void * shared_gate = nullptr;
-    void * shared_dst = nullptr; // of the type of dst
+    float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    // fused MoE gate/up + GLU (mul_mat_vec_q_moe, 1 token): the GLU output's Q8_1 for the down projection (nullptr = off),
+    // its counters and the Q8_1 blocks per expert slot (padded row / QK8_1)
+    block_q8_1 * glu_q8 = nullptr;
+    int * glu_q8_cnt = nullptr;
+    uint32_t glu_q8_stride_channel = 0;
+    // the shared-expert lane's GLU output (shared_dst) as Q8_1 for the shared down projection (nullptr = off); its
+    // counters follow the routed lanes' (lane index = the number of routed lanes)
+    block_q8_1 * shared_glu_q8 = nullptr;
+    uint32_t shared_glu_q8_stride = 0;
+    // MoE down (1 token) + weighted reduction: the last expert lane of a row block writes
+    // red_dst[r] = sum_e ((dst_e[r] * wscale_e) * scale_e) * w_e (red_dst = nullptr: off).  `red_wscale` is the down
+    // matmul's own weight scale (ggml_get_src_scale(dst, 0)), which the graph applies as a post-pass kernel over the
+    // output this fold consumes in-register: the fold must apply it too, or the reduction silently runs without that
+    // operand (issue #408).  It is per-tensor (broadcast) or per-expert (indexed through red_ids, the RAW routing ids,
+    // not the expert-cache remap); a per-channel x per-expert scale is not foldable and is declined at ARM time.
+    float * red_dst = nullptr;
+    const float * red_w = nullptr;
+    const float * red_scale = nullptr;
+    int * red_cnt = nullptr;
+    // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
+    bool red_contract = false;
+    // RDNA2, mul_mat_vec_q_moe: walk the K-blocks once with the rows of a block side by side instead of one
+    // (row, K-block) item at a time (set by the launch; GGML_CUDA_MOE_ROWS_ABREAST=0: off)
+    bool moe_rows_abreast = false;
+    // GDN alpha/beta pair in one mmvf launch (ggml_cuda_gate_beta_bf16_try_fuse): rows >= gb_nrows read gb_x2 and
+    // write gb_dst2; rows below write softplus(v + gb_dt[row]) * gb_a[row].
+    const void * gb_x2 = nullptr;
+    float * gb_dst2 = nullptr;
+    const float * gb_dt = nullptr;
+    const float * gb_a = nullptr;
+    int gb_nrows = 0;
+    // 1: the beta rows store sigmoid(v) (the merged ssm_beta_alpha fold, which writes the SIGMOID node's tensor)
+    int gdn_gate_seg = -1;
+    int gdn_beta_seg = -1;
+    // dense row concat (ksplit, 1 token): rows >= cat_row[k] read cat_x[k] and write cat_dst[k], at row - cat_row[k]
+    const void * cat_x[2] = { nullptr, nullptr };
+    float * cat_dst[2] = { nullptr, nullptr };
+    uint32_t cat_row[2] = { 0, 0 };
+    // mixed-type row concat (RDNA4, ggml_cuda_mmvq_cat2_ok): cat_x[cat2_k] has type cat2_type and row stride cat2_stride_row
+    // (blocks); its row blocks run that type's kernel body (-1: every segment has the launch's type)
+    int       cat2_k          = -1;
+    ggml_type cat2_type       = GGML_TYPE_COUNT;
+    uint32_t  cat2_stride_row = 0;
+    // shared-expert gate (ggml_cuda_shexp_gate_sigmoid_try_fuse): one weight row, every block computes the gate dot g[t],
+    // then block b writes sma_dst[t][i] = sma_y[t][i] + sma_x[t][i] * sigmoid(g[t]) for its slice of i
+    const float * sma_x = nullptr;
+    const float * sma_y = nullptr;
+    float * sma_dst = nullptr;
+    int sma_ne0 = 0;
+    int sma_nblk = 0;
+    int64_t sma_x_s1 = 0;
+    int64_t sma_y_s1 = 0;
+    int64_t sma_dst_s1 = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
 };
 

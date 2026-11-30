@@ -1086,7 +1086,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // If a take-over hook had told the scheduler to skip `input_cpy` for it, that buffer holds stale or
     // uninitialised bytes; re-fill it from the host master.  Fast-path atomic check: zero work when no
     // promise is outstanding.
+    if (moe_cache_has_pending_promises()) {
         moe_cache_repair_copy(src0, ctx.device, ctx.stream());
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 

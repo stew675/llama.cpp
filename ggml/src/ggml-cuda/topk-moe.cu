@@ -20,6 +20,59 @@ struct topk_moe_config {
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
 template <int experts_per_thread, bool use_limit>
+    float max_val = -INFINITY;
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        const int  idx    = lane + i * warp_size;
+        const bool active = !use_limit || (idx < limit);
+        if (active) {
+            max_val = max(max_val, vals[i]);
+    }
+
+    max_val = warp_reduce_max<warp_size>(max_val);
+
+    if (experts_per_thread == 1) {
+        // the generic kernel uses a single warp for ncols <= WARP_SIZE: one warp reduction
+        const bool  active  = !use_limit || (lane < limit);
+        vals[0]             = active ? expf(vals[0] - max_val) : 0.f;
+        const float sum     = warp_reduce_sum(vals[0]);
+        const float inv_sum = 1.0f / sum;
+
+        if (active) {
+            vals[0] *= inv_sum;
+        }
+        return;
+    }
+
+    // phase 1: per "virtual warp" (the generic kernel's consecutive 32-column group)
+    float partial = 0.f;
+#pragma unroll
+    for (int w = 0; w < experts_per_thread; w++) {
+        const int   idx    = lane + w * WARP_SIZE;
+        const bool  active = !use_limit || (idx < limit);
+        vals[w]            = active ? expf(vals[w] - max_val) : 0.f;
+        const float rw     = warp_reduce_sum(vals[w]);
+        if (lane == w) {
+            partial = rw;
+        }
+    }
+
+    // phase 2: re-reduce the per-warp results (lanes >= experts_per_thread contribute 0)
+    const float sum     = warp_reduce_sum(lane < experts_per_thread ? partial : 0.f);
+    const float inv_sum = 1.0f / sum;
+
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        const int  idx    = lane + i * warp_size;
+        const bool active = !use_limit || (idx < limit);
+        if (active) {
+            vals[i] *= inv_sum;
+        }
+    }
+}
 
 template <int experts_per_thread, bool use_limit>
 __device__ void sigmoid_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {

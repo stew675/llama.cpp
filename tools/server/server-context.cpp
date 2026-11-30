@@ -899,7 +899,11 @@ struct server_slot {
                 const int64_t d_hits   = moe_hits   - moe_hits_prev;
                 const int64_t d_misses = moe_misses - moe_misses_prev;
                 const int64_t d_total  = d_hits + d_misses;
+                if (d_total > 0) {
+                    SLT_INF(*this, "  MoE arena = %0.4f (%5lld hit / %5lld reaches this turn), arena %.1f MiB\n",
                             (double) d_hits / (double) d_total, (long long) d_hits, (long long) d_total,
+                            (double) moe_arena / (1024.0 * 1024.0));
+                }
                 moe_hits_prev   = moe_hits;
                 moe_misses_prev = moe_misses;
             }
@@ -8969,14 +8973,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     }
 
     common_chat_session session;
-    oaicompat_chat_params_parse(
+    json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
             session);
+    json prompt = body_parsed.at("prompt");
 
-    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
+    size_t n_tokens;
+    if (json_is_array_of_numbers(prompt)) {
+        n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
+    } else {
+        n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
+    }
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
     if (is_oai) {

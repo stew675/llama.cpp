@@ -1794,7 +1794,65 @@ void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type) {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+static struct ggml_object * ggml_new_object(struct ggml_context * ctx, enum ggml_object_type type, size_t size) {
+    // always insert objects at the end of the context's memory pool
+    struct ggml_object * obj_cur = ctx->objects_end;
+
+    const size_t cur_offs = obj_cur == NULL ? 0 : obj_cur->offs;
+    const size_t cur_size = obj_cur == NULL ? 0 : obj_cur->size;
+    const size_t cur_end  = cur_offs + cur_size;
+
+    // align to GGML_MEM_ALIGN
+    GGML_ASSERT(size <= SIZE_MAX - (GGML_MEM_ALIGN - 1));
+    size_t size_needed = GGML_PAD(size, GGML_MEM_ALIGN);
+
+    char * const mem_buffer = ctx->mem_buffer;
+    struct ggml_object * const obj_new = (struct ggml_object *)(mem_buffer + cur_end);
+
+    // integer overflow checks
+    if (cur_end > SIZE_MAX - size_needed) {
+        GGML_LOG_WARN("%s: overflow detected in cur_end (%zu) + size_needed (%zu)\n", __func__, cur_end, size_needed);
+        return NULL;
     }
+    if (cur_end + size_needed > SIZE_MAX - GGML_OBJECT_SIZE) {
+        GGML_LOG_WARN("%s: overflow detected in cur_end (%zu) + size_needed (%zu) + GGML_OBJECT_SIZE (%zu)\n", __func__,
+                cur_end, size_needed, (size_t) GGML_OBJECT_SIZE);
+        return NULL;
+    }
+
+    if (cur_end + size_needed + GGML_OBJECT_SIZE > ctx->mem_size) {
+        GGML_LOG_WARN("%s: not enough space in the context's memory pool (needed %zu, available %zu)\n",
+                __func__, cur_end + size_needed + GGML_OBJECT_SIZE, ctx->mem_size);
+        GGML_LOG_WARN("%s: ctx %p: requested object type %d size %zu, mem_size = %zu, n_objects = %d, used = %zu\n",
+                __func__, (void *) ctx, (int) type, size, ctx->mem_size, ctx->n_objects, cur_end);
+#ifndef NDEBUG
+        GGML_ABORT("not enough space in the context's memory pool");
+#endif
+        return NULL;
+    }
+
+    *obj_new = (struct ggml_object) {
+        .offs = cur_end + GGML_OBJECT_SIZE,
+        .size = size_needed,
+        .next = NULL,
+        .type = type,
+    };
+
+    GGML_ASSERT_ALIGNED(mem_buffer + obj_new->offs);
+
+    if (obj_cur != NULL) {
+        obj_cur->next = obj_new;
+    } else {
+        // this is the first object in this context
+        ctx->objects_begin = obj_new;
+    }
+
+    ctx->objects_end = obj_new;
+
+    //printf("%s: inserted new object at %zu, size = %zu\n", __func__, cur_end, obj_new->size);
+
+    return obj_new;
+}
 
 static struct ggml_tensor * ggml_new_tensor_impl(
         struct ggml_context * ctx,
@@ -2099,6 +2157,10 @@ struct ggml_tensor * ggml_dup_inplace(
         struct ggml_context * ctx,
         struct ggml_tensor  * a) {
     return ggml_dup_impl(ctx, a, true);
+}
+
+// ggml_all_gather
+
 struct ggml_tensor * ggml_all_gather(
         struct ggml_context * ctx,
         struct ggml_tensor  * a) {
@@ -5665,7 +5727,9 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
 // Frontend hint for the CUDA/HIP FA chooser (see ggml.h).  Process-wide; set once per context.
 static bool g_fa_tensor_parallel = false;
 
+void ggml_set_fa_tensor_parallel(bool enable) {
     g_fa_tensor_parallel = enable;
+}
 
 bool ggml_get_fa_tensor_parallel(void) {
     return g_fa_tensor_parallel;

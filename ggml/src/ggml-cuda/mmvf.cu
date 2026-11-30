@@ -18,14 +18,14 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
 }
 
 int64_t ggml_cuda_mmvf_block_size(const int64_t ncols, const int cc, const int warp_size) {
+}
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
-    typename T_y = float, typename T_dst = float>
+          bool gate_beta = false, bool sig_mul_add = false, typename T_y = float>
 static __global__ void mul_mat_vec_f(
-        const T * x_ptr, const T_y * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst_ptr,
+        const T * x_ptr, const T_y * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const int ncols2, const uint3 nchannels_y, const int stride_row, const int stride_col_y2, const int stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const int ids_stride) {
         const int ids_stride, const int nrows) {
     static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
         (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 src1 needs BF16 or FP8 weights");
@@ -465,13 +465,21 @@ static __global__ void mul_mat_vec_f(
     dst[tid*stride_col_dst + row] = ggml_cuda_cast<T_dst>(value);
 
     if constexpr (!has_fusion) {
-        GGML_UNUSED_VARS(use_gate, use_bias, use_bias_bf16, use_gate_bias, use_scale, use_gate_scale, glu_op, glu_limit, gate_x, x_bias, gate_bias,
+        GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, glu_op, glu_limit, gate_x, x_bias, gate_bias,
             x_scale, gate_scale, sumf_gate);
     }
     if constexpr (!std::is_same_v<T, ggml_fp8_e4m3_t>) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale);
     }
 }
+
+// Short rows (few K iterations per thread) waste most of a multi-warp block on the cross-warp reduction and launch
+// 5..8 waves per row. This kernel gives each row one warp that plays the vblock threads of mul_mat_vec_f: lane l
+// accumulates virtual threads l, l + warp_size, ... in their own registers, in the same K order; each virtual warp's
+// sum is the same butterfly, and the per-warp sums are combined by the same butterfly (0 past the virtual warps).
+// So every output is bit-identical to mul_mat_vec_f<T, float, ncols_dst, vblock> (no fusion, no ids).
+// Warp w of block b takes rows (b*rows_per_block + w) + k*gridDim.x*rows_per_block.
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
 }
 
 #if !defined(GGML_USE_HIP)
@@ -557,6 +565,7 @@ template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_m
 
     const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, nbytes_shared, stream};
 
+        }
     if (fusion.gb_x2 != nullptr) {
     }
 
@@ -1159,5 +1168,6 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
             return false;
     }
 }
+            y->type != GGML_TYPE_F32 ||
 int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 }

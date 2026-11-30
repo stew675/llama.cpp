@@ -754,6 +754,16 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+#define FATTN_MMA_CASE(TK, TV)                                                                          \
+#define FATTN_MMA_PAIRS_ROW(TK) \
+    FATTN_MMA_CASE(TK, F16)     \
+    FATTN_MMA_CASE(TK, Q4_0)    \
+    FATTN_MMA_CASE(TK, Q5_1)    \
+    FATTN_MMA_CASE(TK, Q8_0)    \
+    FATTN_MMA_CASE(TK, BF16)    \
+    FATTN_MMA_CASE(TK, IQ4_NL)  \
+    FATTN_MMA_CASE(TK, F8_E4M3) \
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -762,6 +772,56 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
             ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
             return;
+    // F32 is staged to F16 by the launcher, so it names the f16 instance.
+#define is_K_type_F16     (type_K == GGML_TYPE_F16)
+#define is_K_type_Q4_0    (type_K == GGML_TYPE_Q4_0)
+#define is_K_type_Q5_1    (type_K == GGML_TYPE_Q5_1)
+#define is_K_type_Q8_0    (type_K == GGML_TYPE_Q8_0)
+#define is_K_type_BF16    (type_K == GGML_TYPE_BF16)
+#define is_K_type_IQ4_NL  (type_K == GGML_TYPE_IQ4_NL)
+#define is_K_type_F8_E4M3 (type_K == GGML_TYPE_F8_E4M3)
+#define is_V_type_F16     (type_V == GGML_TYPE_F16)
+#define is_V_type_Q4_0    (type_V == GGML_TYPE_Q4_0)
+#define is_V_type_Q5_1    (type_V == GGML_TYPE_Q5_1)
+#define is_V_type_Q8_0    (type_V == GGML_TYPE_Q8_0)
+#define is_V_type_BF16    (type_V == GGML_TYPE_BF16)
+#define is_V_type_IQ4_NL  (type_V == GGML_TYPE_IQ4_NL)
+#define is_V_type_F8_E4M3 (type_V == GGML_TYPE_F8_E4M3)
+
+    // The diagonal pairs first: they are the ones a launcher-selected cache reaches.
+    FATTN_MMA_CASE(F16,   F16)
+    FATTN_MMA_CASE(Q4_0,  Q4_0)
+    FATTN_MMA_CASE(Q5_1,  Q5_1)
+    FATTN_MMA_CASE(Q8_0,  Q8_0)
+    FATTN_MMA_CASE(BF16,  BF16)
+    FATTN_MMA_CASE(IQ4_NL, IQ4_NL)
+    FATTN_MMA_CASE(F8_E4M3, F8_E4M3)
+
+    // A mixed pair, when the configuration compiled it (GGML_CUDA_FA_QUANTS=all): each operand then
+    // takes the arm its own type compiled.
+    FATTN_MMA_PAIRS_ROW(F16)
+    FATTN_MMA_PAIRS_ROW(Q4_0)
+    FATTN_MMA_PAIRS_ROW(Q5_1)
+    FATTN_MMA_PAIRS_ROW(Q8_0)
+    FATTN_MMA_PAIRS_ROW(BF16)
+    FATTN_MMA_PAIRS_ROW(IQ4_NL)
+    FATTN_MMA_PAIRS_ROW(F8_E4M3)
+
+#undef is_K_type_F16
+#undef is_K_type_Q4_0
+#undef is_K_type_Q5_1
+#undef is_K_type_Q8_0
+#undef is_K_type_BF16
+#undef is_K_type_IQ4_NL
+#undef is_K_type_F8_E4M3
+#undef is_V_type_F16
+#undef is_V_type_Q4_0
+#undef is_V_type_Q5_1
+#undef is_V_type_Q8_0
+#undef is_V_type_BF16
+#undef is_V_type_IQ4_NL
+#undef is_V_type_F8_E4M3
+
         }
     }
 
@@ -769,6 +829,8 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
 }
 
+#undef FATTN_MMA_CASE
+#undef FATTN_MMA_PAIRS_ROW
 
 #define FATTN_VEC_CASE(D, type_K_case, type_V_case)                                                                                \
     if constexpr (GGML_CUDA_FA_##type_K_case##_##type_V_case) {                                                                    \
@@ -860,6 +922,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(BF16, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, F8_E4M3)
 
+    // iq4_nl pairs (not part of upstream's checked-in cross product; shipped with this enablement)
 
     return nullptr;
 }
@@ -1130,6 +1193,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+    int gqa_ratio_eff = 1;
+        gqa_ratio_eff *= 2;
 
     // the tile kernel for DKQ=576 only has the ncols2 = 4 and 16 variants
     const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;

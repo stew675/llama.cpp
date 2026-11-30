@@ -1059,6 +1059,11 @@ struct llama_model {
     // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
     size_t lazy_size() const;
 
+    size_t max_host_weight_tensor_bytes() const;
+
+    // issue #164: the largest per-device slice of a host-resident expert table (see
+    // `ggml_backend_meta_split_dev_bytes`).  It is the *slice* -- not the whole table -- that one transport
+    // buffer has to hold, and the split is not necessarily even (it is granularity-rounded).
     size_t max_host_expert_slice_bytes() const;
 
     // TODO #124: true when a tensor split MIRRORS this model's KV cache on every device instead of sharding
