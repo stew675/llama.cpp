@@ -209,6 +209,9 @@ int ggml_cuda_get_device() {
     // the first kernel launch).
     static std::once_flag unresolved_warned;
     std::call_once(unresolved_warned, [physical]() {
+        GGML_LOG_WARN("ggml_cuda_get_device: current " GGML_CUDA_NAME " device %d is not served by this "
+                      "backend library; answering with device 0 of this library's table\n", physical);
+    });
     return 0;
 }
 
@@ -369,6 +372,7 @@ static void ggml_cuda_low_free_warn(int device, size_t size, size_t free_b, size
                   "another client's buffers to make room costs this run PCIe time.  Lower -c / -ub / -ngl or "
                   "use a smaller quant; GGML_CUDA_MIN_FREE_MIB=<MiB> turns this into a deterministic refusal "
                   "first.  (Diagnostic only -- silence it with GGML_CUDA_LOW_FREE_MIB=0.)\n",
+                  __func__, device, free_b / 1024.0 / 1024.0, total_b / 1024.0 / 1024.0, size / 1024.0 / 1024.0);
 }
 
 // One-shot report for a device allocation the driver refused after the MoE-arena yield above it has already
@@ -11479,6 +11483,21 @@ static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev
 // their own would drop the over-commit guard that stops a >RAM load (measured 2026-10-19: 121 GiB resident +
 // 13 GiB swap on a 123 GiB box), so an integrated device answers FALSE there -- byte for byte today's
 // arithmetic.
+static bool ggml_backend_cuda_device_mem_pool_separate(ggml_backend_dev_t dev) {
+    const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
+    if (dev_ctx == nullptr) {
+        return true;
+    }
+    if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
+        return true;   // VRAM on a discrete device: never system RAM, on any platform
+    }
+#if defined(_WIN32)
+    return true;       // WDDM: a dedicated frame-buffer segment (the BIOS/UMA carve-out)
+#else
+    return false;      // GTT: the device allocation IS system RAM
+#endif
+}
+
 static void ggml_backend_cuda_device_gtt_store_report(ggml_backend_dev_t dev, size_t filled_bytes,
         int n_tables, int64_t n_slots) {
     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
@@ -11662,6 +11681,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .gtt_store_arena           = */ ggml_backend_cuda_device_gtt_store_arena,
     /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
     /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
+    /* .mem_pool_separate         = */ ggml_backend_cuda_device_mem_pool_separate,
 };
 
 // backend reg
