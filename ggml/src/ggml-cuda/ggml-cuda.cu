@@ -27,6 +27,7 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
+#include "ggml-cuda/fattn-qsa.cuh"
 #include "ggml-cuda/kv-pool.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -1572,6 +1573,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (moe_red_cnt != nullptr) {
         CUDA_CHECK(cudaFree(moe_red_cnt));
     }
+    ggml_cuda_fattn_kq_blocks_free(*this);   // the shared FA KV-group bitmap (GGML_CUDA_FA_KQ_BLOCKS_REUSE)
+    {
         // the GDN norm-gate census (GGML_CUDA_FUSE_GDN_NORM_GATE_CENSUS=1): decisions counted at the gate node, once
         // per host walk, so a replayed graph adds nothing.  [2] is non-zero only with GGML_CUDA_FUSE_GDN_NORM_GATE_SILU=0.
         static const bool census = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_NORM_GATE_CENSUS"); return e != nullptr && atoi(e) != 0; }();
@@ -5155,6 +5158,10 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
     const int64_t ne11 = src1->ne[1];
     }
     const int64_t ne11_mmvf = ne11 <= MMVF_MAX_BATCH_SIZE_FLAT ? 1 : ne11;
+    if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11_mmvf, /*mul_mat_id =*/ false) || src0->ne[1] == 1) {
+        return false;
+    }
+    if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         return false;
     }
     // the few-row MMQ takes the shape before every MMVQ/MMQ arm below, and it reads src1 itself: a fold that
@@ -5222,6 +5229,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // still <= MMVF_MAX_BATCH_SIZE.  Keep the whole band on the decode family (MMVF) or the
     // verify batch falls through to MMF and accumulates differently.
     const int64_t ne11_mmvf = ne11 <= MMVF_MAX_BATCH_SIZE_FLAT ? 1 : ne11;
+    if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11_mmvf, /*mul_mat_id =*/ false)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         return false;
@@ -5303,6 +5311,8 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
             return false;
         }
     } else if (src0->type == GGML_TYPE_F8_E4M3 &&
+            ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
+        return false;
     } else if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && mmvf_src1_ok(src0, src1) &&
             GGML_CUDA_CC_IS_AMD(cc) && src0->ne[0] % 2 == 0) {
         // the even-column test is upstream's MMVF requirement, and it must be modelled here too: this
@@ -5410,6 +5420,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                 return fold;
             }
+        } else if (src0->type == GGML_TYPE_F8_E4M3 &&
+                ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
             ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
             return false;
         } else if (ne2 <= MMVQ_MAX_BATCH_SIZE && mmvf_src1_ok(src0, src1)) {
@@ -5966,6 +5978,8 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
             ggml_cuda_flash_attn_ext(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_QSA:
+            ggml_cuda_flash_attn_qsa(ctx, dst);
+            break;
         case GGML_OP_KV_POOL:
             ggml_cuda_kv_pool(ctx, dst);
             break;
@@ -7312,6 +7326,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // The Q8_1 input cache is only valid within one graph execution, and so is the shared FA KV-group bitmap.
     cuda_ctx->q8_1_cache_clear();
+    ggml_cuda_fattn_new_graph_eval(*cuda_ctx);
     cuda_ctx->mwr_done_graph = nullptr;
     cuda_ctx->bf16_src1_cache_clear();
     // wip/slab-transient-absorption (step 2b-2): the two per-graph activation caches must not OUTLIVE the
@@ -9186,6 +9201,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_FLASH_ATTN_QSA:
+            return ggml_cuda_flash_attn_qsa_supported(dev_ctx->device, op);
         case GGML_OP_KV_POOL:
             if (ggml_get_op_params_i32(op, 1) == 1) {
                 // ours: the drop form (ggml_kv_pool_drop)

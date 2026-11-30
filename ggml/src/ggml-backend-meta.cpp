@@ -2200,6 +2200,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     }
 
     const auto & entry = it->second;
+    // tensor on one device), so a cached NONE is a valid answer.  The no-device sentinel that this tree's
     if (entry.axis >= 0 && entry.axis < GGML_MAX_DIMS) {
         int64_t ne_ret = 0;
             for (size_t j = 0; j < n_bufs; j++) {

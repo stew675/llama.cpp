@@ -395,6 +395,7 @@ bool ggml_backend_cuda_moe_cache_remap(ggml_backend_t backend, const ggml_tensor
 // The K/V types the context will actually cache are an argument because a pair the kernels read
 // natively is never staged, so its bound is 0 (issue #367: the flat reserve this used to return for
 // every quantized K cache cost a 12 GiB card eight layers of offload).  The predicate is the
+// launcher's own (ggml_cuda_fattn_kv_pair_native_host, installed by the FA family through the F1 seam
 // table), so the reserve cannot disagree with it -- and a build WITHOUT that family answers 0 here, not
 // "assume non-native": there is no staging arena to reserve, and 0 is already the native-pair answer, so
 // the shipped build is unchanged and the FA-less one is inert rather than over-reserving.

@@ -57,6 +57,7 @@ function(ggml_get_system_arch)
 endfunction()
 
 # Determines which FlashAttention kernel template instances to compile, returns them in OUT_SRCS.
+# upstream 94a1e4b72 renamed this from ggml_cuda_fattn_vec_instances and folded the tile + mma instance
 function(ggml_cuda_fattn_instances DIR OUT_SRCS)
     set(FA_TYPES q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl bf16 f16 f8_e4m3)
 
@@ -123,10 +124,13 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         endif()
         list(APPEND SRCS "${SRC}")
 
+        # typed instances: the tile, vec AND mma kernels are each instantiated per (type_K, type_V)
         # pair (upstream 94a1e4b72's form, carrying the delivery's whole type set).  D104's decision
         # (option 1, the maintainer's priority) is typed instances for both families, so the mma
         # family's runtime K/V dispatch is gone with its untyped names -- its files carry the
         if (NOT TILE_SRCS)
+            message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
+        endif()
         list(APPEND SRCS ${TILE_SRCS})
         if (NOT MMA_SRCS)
             message(FATAL_ERROR "FlashAttention: no mma instance TUs for ${COMBINATION}")

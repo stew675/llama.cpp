@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "fattn-tile.cuh"
+
 template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
@@ -58,17 +59,52 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
     }
 }
 
+// ---------------------------------------------------------------------------------------------
 // The runtime K/V type select, in upstream 94a1e4b72's typed-instance form (D104).
+//
+// The delivery's r383 form switched on ggml_cuda_fattn_tile_type(K, V, cc) at run time and called the
+// ONE instantiation that type named; the typed form instantiates per (type_K, type_V) pair instead, so
 // the same host-side choice now selects a template argument.  That is why the launcher's need_f16_K /
 // the one function that says which type BOTH operands are converted to, so the instance it names is
 // always a DIAGONAL pair <type, type>.  (The instance set carries the whole 9x9 product -- the generator
+//
+// A pair with no compiled instance (a starved GGML_CUDA_FA_QUANTS) falls back to f16-f16 with the
+// launcher converting, exactly like the vec family.
+// ---------------------------------------------------------------------------------------------
+#define FATTN_TILE_CASE(TK)                                                                          \
+    if constexpr (GGML_CUDA_FA_##TK##_##TK) {                                                        \
+        if (tile_type == GGML_TYPE_##TK) {                                                           \
+            ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_##TK, GGML_TYPE_##TK>(ctx, dst); \
+            return;                                                                                  \
+        }                                                                                            \
+    }
+
 void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
+                                                           ggml_flash_attn_ext_has_indexed_bias(dst));
+
+    FATTN_TILE_CASE(F16)
+    FATTN_TILE_CASE(Q4_0)
+    FATTN_TILE_CASE(Q4_1)
+    FATTN_TILE_CASE(Q5_0)
+    FATTN_TILE_CASE(Q5_1)
+    FATTN_TILE_CASE(Q8_0)
+    FATTN_TILE_CASE(BF16)
+    FATTN_TILE_CASE(IQ4_NL)
+    FATTN_TILE_CASE(F8_E4M3)
+
     if (tile_type != GGML_TYPE_F16) {
+        static bool warned = false;
+        if (!warned) {
+                "Add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
+                __func__, ggml_type_name(tile_type), ggml_type_name(tile_type), ggml_type_name(tile_type));
+            warned = true;
         }
     }
 
     ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
 }
+
+#undef FATTN_TILE_CASE

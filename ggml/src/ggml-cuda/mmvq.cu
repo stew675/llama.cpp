@@ -936,11 +936,14 @@ static __global__ void mul_mat_vec_q(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
                 if constexpr (has_fusion) {
                     if (use_gate) {
                     }
                 }
                 if (threadIdx.y > 0) {
+                    if (threadIdx.x % warp_size == 0) {
+                        if constexpr (has_fusion) {
                     }
                 }
             }

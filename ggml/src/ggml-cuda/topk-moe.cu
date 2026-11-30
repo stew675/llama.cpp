@@ -450,4 +450,6 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+            !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+        return false;
                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
