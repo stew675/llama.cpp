@@ -279,6 +279,7 @@ static int ggml_cuda_mmq_get_J_best(
     const ggml_tensor * src0s[] = { src0_0 ? src0_0 : dst0->src[0], src0_1 ? src0_1 : dst1->src[0] };
     ggml_tensor * dsts[] = { dst0, dst1 };
     const ggml_tensor * src1 = dst0->src[1];
+    const ggml_tensor * ids = ids_o ? ids_o : (dst0->op == GGML_OP_MUL_MAT_ID ? dst0->src[2] : nullptr);
     const ggml_tensor * src0 = src0s[0];
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
@@ -467,6 +468,7 @@ static int ggml_cuda_mmq_get_J_best(
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * swiglu, bool swiglu_dense) {
+    // D105 / T-33: the fused GLU arms below quantize silu(gate) * up through const float * operands
     GGML_ASSERT((!swiglu && !swiglu_dense) || src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);

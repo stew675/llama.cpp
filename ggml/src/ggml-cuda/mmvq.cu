@@ -1,6 +1,7 @@
 #include "mmvq.cuh"
 #include "mmvq-wmma.cuh"        // the verify-band WMMA iu8 family (block 07, opt-in: --wmma-verify)
 #include "graph.cuh"            // ggml_cuda_stream_context is defined there (the concurrent-region guard)
+#include "gdn-conv.cuh"        // the ksplit body's GDN epilogue chain (block 10)
 #include "mmq-few.cuh"          // ggml_cuda_should_use_mmq_few (upstream #32065's early-out)
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -2103,6 +2104,7 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
 
 int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int last, ggml_tensor * const * mm,
                              const int n_mm, const int * mm_idx, mmvq_gdn_epi_m & m) {
+    if (!ggml_cuda_gdn_epi_enabled()) {
         return 0;
     }
     const ggml_tensor * view[3] = { nullptr, nullptr, nullptr };   // the RESHAPE of mm[k]

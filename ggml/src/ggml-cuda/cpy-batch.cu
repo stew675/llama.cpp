@@ -1,3 +1,4 @@
+#include "gdn-conv.cuh"
 #include "cpy-batch.cuh"
 #include "graph.cuh"             // ggml_cuda_stream_context (the concurrent-region guard)
 
@@ -72,6 +73,7 @@ int ggml_cuda_cpy_batch(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, c
         const ggml_tensor * b = cgraph->nodes[j];
         if (cb_noop(b)) continue;
         if (!cb_member(b) || !cb_same(b->src[0], first->src[0]) || !cb_same(b->src[1], first->src[1])) break;
+        if (ggml_cuda_gdn_conv_snap_try_fuse(cgraph, j)) break;   // written by the GDN direct conv (snapshot fold)
         idx[n++] = j; last = j;
     }
     if (n < 2) return 0;
