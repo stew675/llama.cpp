@@ -7,6 +7,7 @@
 #include "common-math.cuh"
 #include "quantize.cuh"
 #include "convert.cuh"
+#include "unary.cuh"
 #include <cstdint>
 
 // HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
@@ -592,7 +593,10 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
 }
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool scatter>
+// glu: x is the SWIGLU gate and the value quantized is silu(x) * up, the same float the unfused
+// unary_gated_op_kernel<op_silu> writes (up rows at stride up_s01), so the result is bit-identical.
+// src_t is upstream's src1 type (F32 or BF16); the glu arm is F32-only by construction (its `up`
+// operand is const float *, D105/T-33) and only ever instantiated with src_t = float.
 static __global__ void quantize_mmq_q8_1(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
