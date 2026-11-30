@@ -110,6 +110,9 @@ struct server_model_meta {
 
     void update_args(common_preset_context & ctx_presets, std::string bin_path);
     void update_caps(const common_params & base);
+
+    // apply the preset's env entries to a child environment
+    void apply_env(std::vector<std::string> & env) const;
 };
 
 // a download that never finished: the tag it was asked under, the sidecar kinds it

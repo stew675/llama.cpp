@@ -275,6 +275,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
 | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
 | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
+| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with the LM-head rows of token ids < N plus the control/user-defined ids, then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
 | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
 | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
 | `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
@@ -2203,6 +2204,23 @@ We also offer additional options that are exclusive to presets (these aren't tre
 - `load-on-startup` (boolean): Controls whether the model loads automatically when the server starts. Only applies at startup: if the model list is reloaded later (for example after editing the preset file), a newly added model is listed but not loaded
 - `stop-timeout` (int, seconds): After requested unload, wait for this many seconds before forcing termination (default: 10)
 - `dedup-cache-models` (boolean): When the preset uses `hf-repo` pointing to a model that is already downloaded, hide the corresponding cached model entry from `GET /models` (the preset entry remains visible). Set it in the `[*]` section to apply to all presets.
+- `env` (may be repeated): an environment variable for the child process that serves this model. `env = NAME=VALUE` sets it, `env = NAME=` sets it to the empty string, and `env = !NAME` removes a variable inherited from the router. Entries accumulate instead of overriding each other, and the `[*]` section's entries are merged per variable with the model's own (a model section wins). The variables are applied before the child starts, so a model can run with a different set of `GGML_*` settings, and they reach the child the router spawns to measure a model's memory as well as the instance itself.
+
+  ```ini
+  [*]
+  env = GGML_CUDA_ALLREDUCE=hybrid
+
+  [Qwen3.8-27B]
+  hf = some/repo:Q4_K_XL
+  env = GGML_CUDA_ALLREDUCE=q8ce   ; override the global value for this model only
+  ctk = q8_0
+  ctv = q8_0
+
+  [Qwen3.6-35B-A3B]
+  env = !GGML_CUDA_ALLREDUCE      ; inherit nothing, i.e. the built-in default
+  ```
+
+  `env` is preset-only: it is not a command-line argument, and a single-model server cannot apply it to itself (a warning is logged if it appears in a config file that is read by anything other than the router). The router's own `LLAMA_SERVER_ROUTER_PORT`/`LLAMA_SERVER_ROLE` variables are reserved and are refused. A `preset.ini` downloaded from a Hugging Face repo (the `--models-preset` form of `-hf repo`) may not carry `env` at all: a remote preset could otherwise set `LD_PRELOAD` in every child. Note that the entries are part of the preset, so they are visible in the `GET /models` output; do not put secrets in them.
 
 ### Routing requests
 

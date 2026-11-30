@@ -576,6 +576,22 @@ static void set_child_env(std::vector<std::string> & env, const std::string & ke
     env.push_back(key + "=" + value);
 }
 
+void server_model_meta::apply_env(std::vector<std::string> & env) const {
+    for (const auto & e : preset.get_env_entries()) {
+        if (e[0] == '!') {
+            const std::string key = e.substr(1);
+            env.erase(std::remove_if(env.begin(), env.end(), [&](const std::string & s) {
+                return s.rfind(key + "=", 0) == 0;
+            }), env.end());
+            SRV_INF("  env: unset %s\n", key.c_str());
+        } else {
+            const size_t eq = e.find('=');
+            set_child_env(env, e.substr(0, eq), e.substr(eq + 1));
+            SRV_INF("  env: %s\n", e.c_str());
+        }
+    }
+}
+
 // where the unfinished downloads are remembered, inside the model cache
 static std::string unfinished_downloads_path() {
     return hf_cache::get_cache_path() + "/unfinished-downloads.json";
@@ -787,6 +803,19 @@ void server_models::load_models() {
         preset.merge(base_preset);
     }
 
+    // the router sets these itself in every child
+    for (const auto & [name, preset] : final_presets) {
+        // a downloaded preset.ini must not reach the children's environment (LD_PRELOAD and the like)
+        if (!base_params.models_preset_hf.empty() && !preset.get_env_entries().empty()) {
+            throw std::runtime_error(string_format("env in preset '%s' is not accepted from the HF repo '%s'",
+                name.c_str(), base_params.models_preset_hf.c_str()));
+        }
+        for (const auto & e : preset.get_env_entries()) {
+            const std::string key = e[0] == '!' ? e.substr(1) : e.substr(0, e.find('='));
+            if (key == SERVER_ENV_ROUTER_PORT || key == SERVER_ENV_CHILD_ROLE) {
+                throw std::runtime_error(string_format("env '%s' in preset '%s' is reserved for the router", key.c_str(), name.c_str()));
+            }
+        }
     }
 
     auto get_source = [&](const std::string & name) {
@@ -1247,6 +1276,9 @@ void server_models::load(const std::string & name, const load_options & opts) {
 
         std::vector<std::string> child_args = inst.meta.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
+        if (opts.role == SERVER_ROLE_INSTANCE) {
+            inst.meta.apply_env(child_env);
+        }
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
 
         if (opts.role == SERVER_ROLE_DOWNLOAD) {

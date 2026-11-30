@@ -420,6 +420,7 @@ void server_models_sched::measure_next() {
         std::vector<std::string> child_args = meta.args;
         child_args.push_back("--offline");
         std::vector<std::string> child_env = models.base_env;
+        meta.apply_env(child_env); // the env can change the memory a model needs
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(models.base_params.port));
         child_env.push_back(std::string(SERVER_ENV_CHILD_ROLE) + "=" + server_role_type_to_str(SERVER_ROLE_MEASURE));
 

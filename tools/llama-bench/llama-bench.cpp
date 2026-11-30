@@ -266,6 +266,7 @@ static const char * split_mode_str(llama_split_mode mode) {
             return "row";
         case LLAMA_SPLIT_MODE_TENSOR:
             return "tensor";
+        case LLAMA_SPLIT_MODE_RELAXED_TENSOR:
             return "relaxed-tensor"; // block 0300, TEMPORARY
         default:
             GGML_ABORT("invalid split mode");
@@ -280,9 +281,15 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
             return "auto";
         case LLAMA_LAZY_MODE_ON:
             return "on";
+        case LLAMA_LAZY_MODE_MLOCK:
+            return "mlock";
+        case LLAMA_LAZY_MODE_MLOCKR:
+            return "mlockr";
         default:
             GGML_ABORT("invalid lazy mode");
+    }
 }
+
 static const char * host_experts_mode_str(llama_host_experts_mode mode) {
     switch (mode) {
         case LLAMA_HOST_EXPERTS_MODE_AUTO:   return "auto";
@@ -364,6 +371,7 @@ struct cmd_params {
     std::vector<llama_split_mode>    split_mode;
     std::vector<llama_load_mode>     load_mode;
     std::vector<llama_lazy_mode>     lazy_mode;
+    std::vector<llama_host_experts_mode> host_experts_mode;
     std::vector<int>                 main_gpu;
     std::vector<bool>                no_kv_offload;
     std::vector<llama_flash_attn_type> flash_attn;
@@ -376,6 +384,7 @@ struct cmd_params {
     std::vector<bool>                repack;
     std::vector<size_t>              fit_params_target;
     std::vector<uint32_t>            fit_params_min_ctx;
+    std::vector<int>                 kv_window;
     ggml_numa_strategy               numa;
     int                              reps;
     ggml_sched_priority              prio;
@@ -410,6 +419,7 @@ static const cmd_params cmd_params_defaults = {
     /* split_mode           */ { LLAMA_SPLIT_MODE_LAYER },
     /* load_mode            */ { LLAMA_LOAD_MODE_AUTO },
     /* lazy_mode            */ { LLAMA_LAZY_MODE_AUTO },
+    /* host_experts_mode    */ { LLAMA_HOST_EXPERTS_MODE_PINNED },
     /* main_gpu             */ { 0 },
     /* no_kv_offload        */ { false },
     /* flash_attn           */ { LLAMA_FLASH_ATTN_TYPE_AUTO },
@@ -422,6 +432,7 @@ static const cmd_params cmd_params_defaults = {
     /* repack               */ { llama_model_default_params().use_extra_bufts },
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
+    /* kv_window            */ { 0 },
     /* numa                 */ GGML_NUMA_STRATEGY_DISABLED,
     /* reps                 */ 5,
     /* prio                 */ GGML_SCHED_PRIO_NORMAL,
@@ -485,9 +496,13 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
     printf("  -nkvo, --no-kv-offload <0|1>                      (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
     printf("  -fa, --flash-attn <on|off|auto>                   (default: %s)\n", join(transform_to_str(cmd_params_defaults.flash_attn, llama_flash_attn_type_name), ",").c_str());
+    printf("  --kv-window <auto|N>                              the resident window of the attention KV, in cells (auto = --fit sizes it); see llama-server --help (default: %s)\n", join(cmd_params_defaults.kv_window, ",").c_str());
     printf("  -dev, --device <dev0/dev1/...>                    (default: auto)\n");
     printf("  -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio> (default: %s)\n", join(transform_to_str(cmd_params_defaults.load_mode, llama_load_mode_name), ",").c_str());
     printf("  -lzm, --lazy-mode <on|auto|off>                   (default: %s)\n", join(transform_to_str(cmd_params_defaults.lazy_mode, lazy_mode_str), ",").c_str());
+    printf("  -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio|buffered> (default: %s)\n", join(transform_to_str(cmd_params_defaults.load_mode, llama_load_mode_name), ",").c_str());
+    printf("  -lzm, --lazy-mode <on|auto|off|mlock>             (default: %s)\n", join(transform_to_str(cmd_params_defaults.lazy_mode, lazy_mode_str), ",").c_str());
+    printf("  --host-experts <pinned|auto|pool>                 (default: %s)\n", join(transform_to_str(cmd_params_defaults.host_experts_mode, host_experts_mode_str), ",").c_str());
     printf("  -embd, --embeddings <0|1>                         (default: %s)\n", join(cmd_params_defaults.embeddings, ",").c_str());
     printf("  -ts, --tensor-split <ts0/ts1/..>                  (default: 0)\n");
     printf("  -ot --override-tensor <tensor name pattern>=<buffer type>;...\n");
@@ -780,6 +795,8 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                         mode = LLAMA_LOAD_MODE_MMAP_MLOCK;
                     } else if (m == "dio") {
                         mode = LLAMA_LOAD_MODE_DIRECT_IO;
+                    } else if (m == "buffered") {
+                        mode = LLAMA_LOAD_MODE_BUFFERED;
                     } else {
                         invalid_param = true;
                         break;
@@ -806,6 +823,10 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                         mode = LLAMA_LAZY_MODE_AUTO;
                     } else if (m == "off") {
                         mode = LLAMA_LAZY_MODE_OFF;
+                    } else if (m == "mlock") {
+                        mode = LLAMA_LAZY_MODE_MLOCK;
+                    } else if (m == "mlockr") {
+                        mode = LLAMA_LAZY_MODE_MLOCKR;
                     } else {
                         invalid_param = true;
                         break;
@@ -816,6 +837,64 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.lazy_mode.insert(params.lazy_mode.end(), modes.begin(), modes.end());
+            } else if (arg == "--host-experts") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+
+                std::vector<llama_host_experts_mode> modes;
+                for (const auto & m : p) {
+                    llama_host_experts_mode mode;
+                    if (m == "auto") {
+                        mode = LLAMA_HOST_EXPERTS_MODE_AUTO;
+                    } else if (m == "pinned" || m == "pin" || m == "1") {
+                        mode = LLAMA_HOST_EXPERTS_MODE_PINNED;
+                    } else if (m == "pool") {
+                        mode = LLAMA_HOST_EXPERTS_MODE_POOL;
+                    } else if (m == "mmap" || m == "0") {
+                        fprintf(stderr, "error: --host-experts mmap is not supported (pageable host masters fault without XNACK, issue #116)\n");
+                        invalid_param = true;
+                        break;
+                    } else {
+                        invalid_param = true;
+                        break;
+                    }
+                    modes.push_back(mode);
+                }
+                if (invalid_param) {
+                    break;
+                }
+                params.host_experts_mode.insert(params.host_experts_mode.end(), modes.begin(), modes.end());
+            } else if (arg == "--kv-window") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+                std::vector<int> wins;
+                for (const auto & w : p) {
+                    if (w == "auto") {
+                        wins.push_back(-1);   // --fit owns the number
+                        continue;
+                    }
+                    try {
+                        const int v = std::stoi(w);
+                        if (v < 0) {
+                            invalid_param = true;
+                            break;
+                        }
+                        wins.push_back(v);
+                    } catch (...) {
+                        invalid_param = true;
+                        break;
+                    }
+                }
+                if (invalid_param) {
+                    break;
+                }
+                params.kv_window.insert(params.kv_window.end(), wins.begin(), wins.end());
             } else if (arg == "-mg" || arg == "--main-gpu") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1139,6 +1218,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.lazy_mode.empty()) {
         params.lazy_mode = cmd_params_defaults.lazy_mode;
     }
+    if (params.host_experts_mode.empty()) {
+        params.host_experts_mode = cmd_params_defaults.host_experts_mode;
+    }
     if (params.main_gpu.empty()) {
         params.main_gpu = cmd_params_defaults.main_gpu;
     }
@@ -1187,6 +1269,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.fit_params_min_ctx.empty()) {
         params.fit_params_min_ctx = cmd_params_defaults.fit_params_min_ctx;
     }
+    if (params.kv_window.empty()) {
+        params.kv_window = cmd_params_defaults.kv_window;
+    }
 
     return params;
 }
@@ -1209,6 +1294,7 @@ struct cmd_params_instance {
     llama_split_mode   split_mode;
     llama_load_mode    load_mode;
     llama_lazy_mode    lazy_mode;
+    llama_host_experts_mode host_experts_mode;
     int                main_gpu;
     bool               no_kv_offload;
     llama_flash_attn_type flash_attn;
@@ -1221,6 +1307,7 @@ struct cmd_params_instance {
     bool               repack;
     size_t             fit_target;
     uint32_t           fit_min_ctx;
+    int                kv_window;
 
     llama_model_params to_llama_mparams() const {
         llama_model_params mparams = llama_model_default_params();
@@ -1232,6 +1319,7 @@ struct cmd_params_instance {
         mparams.split_mode    = split_mode;
         mparams.load_mode     = load_mode;
         mparams.lazy_mode     = lazy_mode;
+        mparams.host_experts_mode = host_experts_mode;
         mparams.main_gpu      = main_gpu;
         mparams.tensor_split  = tensor_split.data();
         mparams.no_host       = no_host;
@@ -1270,6 +1358,10 @@ struct cmd_params_instance {
             merged.push_back({ nullptr, nullptr });
 
             mparams.tensor_buft_overrides = merged.data();
+            // The loader retargets these forward `blk.<i>` patterns to the LAST N trunk layers (the
+            // default; `LLAMA_HOST_EXPERTS_FROM_END=0` restores the forward placement).
+            const char * env_from_end = getenv("LLAMA_HOST_EXPERTS_FROM_END");
+            mparams.n_cpu_moe_from_end = (env_from_end == nullptr || atoi(env_from_end) != 0) ? n_cpu_moe : 0;
         }
 
         return mparams;
@@ -1280,6 +1372,7 @@ struct cmd_params_instance {
                split_mode == other.split_mode &&
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
+               host_experts_mode == other.host_experts_mode &&
                devices == other.devices && no_host == other.no_host && repack == other.repack &&
                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
     }
@@ -1297,6 +1390,9 @@ struct cmd_params_instance {
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
         cparams.swa_full        = false;
+        // the resident window REQUEST (-1 = `--kv-window auto`, i.e. --fit sizes it); 0 leaves the KV fully
+        // resident.  A numeric window needs no fit, so `--kv-window N` measures the streamed KV directly.
+        cparams.kv_resident_cells = kv_window;
 
         return cparams;
     }
@@ -1310,11 +1406,13 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & m : params.model)
     for (const auto & fpt : params.fit_params_target)
     for (const auto & fpc : params.fit_params_min_ctx)
+    for (const auto & kw : params.kv_window)
     for (const auto & nl : params.n_gpu_layers)
     for (const auto & ncmoe : params.n_cpu_moe)
     for (const auto & sm : params.split_mode)
     for (const auto & lm : params.load_mode)
     for (const auto & lzm : params.lazy_mode)
+    for (const auto & hem : params.host_experts_mode)
     for (const auto & mg : params.main_gpu)
     for (const auto & devs : params.devices)
     for (const auto & ts : params.tensor_split)
@@ -1356,6 +1454,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .split_mode            = */ sm,
                 /* .load_mode             = */ lm,
                 /* .lazy_mode             = */ lzm,
+                /* .host_experts_mode    = */ hem,
                 /* .main_gpu              = */ mg,
                 /* .no_kv_offload         = */ nkvo,
                 /* .flash_attn            = */ fa,
@@ -1368,6 +1467,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .kv_window             = */ kw,
             };
             instances.push_back(instance);
         }
@@ -1394,6 +1494,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .split_mode            = */ sm,
                 /* .load_mode             = */ lm,
                 /* .lazy_mode             = */ lzm,
+                /* .host_experts_mode    = */ hem,
                 /* .main_gpu              = */ mg,
                 /* .no_kv_offload         = */ nkvo,
                 /* .flash_attn            = */ fa,
@@ -1406,6 +1507,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .kv_window             = */ kw,
             };
             instances.push_back(instance);
         }
@@ -1432,6 +1534,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .split_mode            = */ sm,
                 /* .load_mode             = */ lm,
                 /* .lazy_mode             = */ lzm,
+                /* .host_experts_mode    = */ hem,
                 /* .main_gpu              = */ mg,
                 /* .no_kv_offload         = */ nkvo,
                 /* .flash_attn            = */ fa,
@@ -1444,6 +1547,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .kv_window             = */ kw,
             };
             instances.push_back(instance);
         }
@@ -1475,6 +1579,7 @@ struct test {
     llama_split_mode         split_mode;
     llama_load_mode          load_mode;
     llama_lazy_mode          lazy_mode;
+    llama_host_experts_mode  host_experts_mode;
     int                      main_gpu;
     bool                     no_kv_offload;
     llama_flash_attn_type    flash_attn;
@@ -1487,6 +1592,7 @@ struct test {
     bool                     repack;
     size_t                   fit_target;
     uint32_t                 fit_min_ctx;
+    int                      kv_window;
     int                      n_prompt;
     int                      n_gen;
     int                      n_depth;
@@ -1516,6 +1622,7 @@ struct test {
         split_mode     = inst.split_mode;
         load_mode      = inst.load_mode;
         lazy_mode      = inst.lazy_mode;
+        host_experts_mode = inst.host_experts_mode;
         main_gpu       = inst.main_gpu;
         no_kv_offload  = inst.no_kv_offload;
         flash_attn     = inst.flash_attn;
@@ -1528,6 +1635,7 @@ struct test {
         repack         = inst.repack;
         fit_target     = inst.fit_target;
         fit_min_ctx    = inst.fit_min_ctx;
+        kv_window      = inst.kv_window;
         n_prompt       = inst.n_prompt;
         n_gen          = inst.n_gen;
         n_depth        = inst.n_depth;
@@ -1584,10 +1692,10 @@ struct test {
             "n_ubatch",       "n_threads",      "cpu_mask",      "cpu_strict",     "poll",
             "type_k",         "type_v",         "n_gpu_layers",  "n_cpu_moe",      "split_mode",
             "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
-            "tensor_buft_overrides",            "load_mode",     "lazy_mode",
+            "tensor_buft_overrides",            "load_mode",     "lazy_mode",     "host_experts_mode",
             "embeddings",
             "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
-            "n_prompt",       "n_gen",          "n_depth",
+            "n_prompt",       "n_gen",          "n_depth",       "kv_window",
             "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
         };
         return fields;
@@ -1600,7 +1708,7 @@ struct test {
             field == "poll" || field == "model_size" || field == "model_n_params" || field == "n_gpu_layers" ||
             field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
             field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
-            field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn") {
+            field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn" || field == "kv_window") {
             return INT;
         }
         if (field == "f16_kv" || field == "no_kv_offload" || field == "cpu_strict" ||
@@ -1610,7 +1718,7 @@ struct test {
         if (field == "avg_ts" || field == "stddev_ts") {
             return FLOAT;
         }
-        if (field == "load_mode" || field == "lazy_mode") {
+        if (field == "load_mode" || field == "lazy_mode" || field == "host_experts_mode") {
             return STRING;
         }
         return STRING;
@@ -1681,6 +1789,7 @@ struct test {
                                             tensor_buft_overrides_str,
                                             llama_load_mode_name(load_mode),
                                             lazy_mode_str(lazy_mode),
+                                            host_experts_mode_str(host_experts_mode),
                                             std::to_string(embeddings),
                                             std::to_string(no_op_offload),
                                             std::to_string(no_host),
@@ -1690,6 +1799,7 @@ struct test {
                                             std::to_string(n_prompt),
                                             std::to_string(n_gen),
                                             std::to_string(n_depth),
+                                            std::to_string(kv_window),
                                             test_time,
                                             std::to_string(avg_ns()),
                                             std::to_string(stdev_ns()),
@@ -2023,6 +2133,8 @@ struct markdown_printer : public printer {
         if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
             fields.emplace_back("fit_min_ctx");
         }
+        if (params.kv_window.size() > 1 || params.kv_window != cmd_params_defaults.kv_window) {
+            fields.emplace_back("kv_window");
         }
         fields.emplace_back("test");
         fields.emplace_back("t/s");
