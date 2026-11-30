@@ -89,6 +89,7 @@ static int64_t qsa_env_tokens(const char * name) {
 // carry "(gfxNNNN)" for AMD parts), or -1 if none was found.  The QSA arm policy is per-arch.
 static int qsa_arch_gfx() {
     int gfx = -1;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         const enum ggml_backend_dev_type ty = ggml_backend_dev_type(dev);
         if (ty == GGML_BACKEND_DEVICE_TYPE_CPU || ty == GGML_BACKEND_DEVICE_TYPE_META) {
@@ -119,6 +120,7 @@ static int qsa_arch_gfx() {
 // cache + dense draft attention); the decode/verify arm stays opt-in (LLAMA_MTP_SPARSE_DECODE=1).
 static bool qwen4exp_mtp_sparse_enabled() {
     static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MTP_SPARSE");
         return env == nullptr || std::atoi(env) != 0;
     }();
     return enabled;
@@ -627,6 +629,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
                                         ml.llm_kv(LLM_KV_HYPER_CONNECTION_COUNT).c_str(), hparams.dsv4_hc_mult));
     }
     qwen4exp_require_nonzero(ml, LLM_KV_HYPER_CONNECTION_LOW_RANK, hparams.hc_low_rank);
+    hparams.n_embd_out_impl   = hparams.dsv4_hc_mult * hparams.n_embd;
     hparams.n_embd_nextn_impl = hparams.dsv4_hc_mult * hparams.n_embd;
 
     ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
@@ -637,13 +640,11 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     qwen4exp_require_nonzero(ml, LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
     ml.get_key_or_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios, hparams.n_layer_all, false);
 
-    // QSA pools the indexer keys of blocks of compress_ratio cells, one block size for the whole model
-    hparams.indexer_kpool = 0;
-    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
-        const uint32_t r = hparams.dsv4_compress_ratios[il];
-        if (r == 0) {
-            continue;
     {   // The converted GGUF leaves the nextn/MTP layer's compress ratio at 0, but the MTP sidecar
+        // ships blk.N.indexer.* and runs that layer with the same sparse attention as the trunk, so
+        // inherit the trunk's ratio.  With the sparse draft off (the default) the layer stays dense
+        // (no ratio), matching the pre-change behaviour.
+        if (qwen4exp_mtp_sparse_enabled() && hparams.n_layer_nextn > 0 && hparams.indexer_head_size > 0) {
             int32_t trunk_r = 0;
             for (uint32_t j = 0; j < hparams.n_layer(); ++j) {
                 if (hparams.dsv4_compress_ratios[j] > 0) { trunk_r = hparams.dsv4_compress_ratios[j]; }
@@ -655,19 +656,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
                 }
             }
         }
-        if (hparams.indexer_kpool != 0 && r != hparams.indexer_kpool) {
-            throw std::runtime_error(format("QSA layers must share one compress ratio, got %u and %u", hparams.indexer_kpool, r));
-        }
-        hparams.indexer_kpool = r;
     }
-    if (hparams.indexer_kpool == 1 || (hparams.indexer_kpool > 0 && hparams.indexer_top_k % hparams.indexer_kpool != 0)) {
-        throw std::runtime_error(format("QSA needs a compress ratio above 1 that divides the budget, got %u and %u",
-                                        hparams.indexer_kpool, hparams.indexer_top_k));
-    }
-    // the reference groups the visible tokens in cache order and always keeps the tail
-    hparams.indexer_kpool_row         = 2; // raw key | pooled key
-    hparams.indexer_kpool_by_order    = true;
-    hparams.indexer_kpool_select_tail = true;
 
     // PLE n-gram hash embeddings; if the key group is absent every field stays zero
     hparams.is_ple_impl.reset();
@@ -1667,6 +1656,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // call per target chunk, as the reference does.  Otherwise it stays a plain KV cache.
     llm_graph_input_attn_kv * inp_attn = nullptr;
     const llama_memory_hybrid_idx_context * mctx_hyb = nullptr;
+    if (qwen4exp_mtp_sparse_enabled() && hparams.indexer_head_size > 0) {
         auto * inp_hyb = build_inp_mem_hybrid();
         const auto * m = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
         if (m->get_idx() != nullptr) {
@@ -1680,6 +1670,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 if (t) { ggml_build_forward_expand(gf, ggml_scale(ctx0, ggml_cast(ctx0, t, GGML_TYPE_F32), 0.0f)); }
             }
         }
+    }
     if (!inp_attn) { inp_attn = build_attn_inp_kv(); }
 
     ggml_tensor * h_norm;
