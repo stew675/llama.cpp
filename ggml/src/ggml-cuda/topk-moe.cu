@@ -20,6 +20,7 @@ struct topk_moe_config {
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
 template <int experts_per_thread, bool use_limit>
+__device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {
     float max_val = -INFINITY;
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -30,6 +31,7 @@ template <int experts_per_thread, bool use_limit>
         const bool active = !use_limit || (idx < limit);
         if (active) {
             max_val = max(max_val, vals[i]);
+        }
     }
 
     max_val = warp_reduce_max<warp_size>(max_val);
@@ -153,6 +155,7 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
     }
     return n_experts / warp_size + 1;
 }
+                    // descending within (i & k) == 0 blocks, ascending in the others: a descending sort overall
 
 /*
     This kernel does the following:
@@ -351,6 +354,14 @@ __global__ void topk_moe_cuda(const float *         logits,
 
         for (int i = 0; i < experts_per_thread; i++) {
             output_weights[i] *= inv_sum;
+            // The generic sum_rows takes reduce_rows_f32_short at this width: a SEQUENTIAL accumulation,
+            // `sum = 0; for i < ncols: sum += x[i]`.  A warp butterfly is a different association order and
+            // differs by ULPs -- and the top-k turns a ULP into a different expert at a near-tie, which is
+            // what made this fold change the model output (TODO #464).  Lane j holds the weight of selection j
+            // in output_weights[0] (every k < WARP_SIZE writes index 0), so reading the lanes in selection
+            // order reproduces the chain's accumulation order exactly.
+            // reduce_rows_f32 (above the short width): one element per lane, then block_reduce<SUM> -- over
+            // this width that is warp_reduce_sum over lanes 0..n_expert_used-1 with zeros above these
         }
     }
 
@@ -391,60 +402,77 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     switch (n_expert) {
         case 1:
             ggml_cuda_kernel_launch(topk_moe_cuda<1, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 2:
             ggml_cuda_kernel_launch(topk_moe_cuda<2, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
                 (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 4:
             ggml_cuda_kernel_launch(topk_moe_cuda<4, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 8:
             ggml_cuda_kernel_launch(topk_moe_cuda<8, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 16:
             ggml_cuda_kernel_launch(topk_moe_cuda<16, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 32:
             ggml_cuda_kernel_launch(topk_moe_cuda<32, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 64:
             ggml_cuda_kernel_launch(topk_moe_cuda<64, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 128:
             ggml_cuda_kernel_launch(topk_moe_cuda<128, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 256:
             ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 288: // StepFun 3.7
             ggml_cuda_kernel_launch(topk_moe_cuda<288, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 384: // DeepSeek V4.1
             ggml_cuda_kernel_launch(topk_moe_cuda<384, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 512:
             ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         case 576:
             ggml_cuda_kernel_launch(topk_moe_cuda<576, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
             break;
         default:
             GGML_ASSERT(false && "fatal error");
     }
+}
+
+// GGML_CUDA_FUSE_TRACE=1 (presence-only): one line per process per class when the fold LAUNCHES.  A gate has to be
+// able to tell "the fused router ran" from "the matcher stopped firing": both read the same logit number on a
+// comparison arm, which is how a change that silently disabled this fold was nearly shipped (WORKLOG.md 261211.015).
 static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
 }
 
@@ -554,3 +582,4 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+                                  const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)

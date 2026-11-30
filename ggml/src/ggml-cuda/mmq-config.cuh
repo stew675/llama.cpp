@@ -341,13 +341,22 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
 
 struct mmq_args {
     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst;
-    const ggml_cuda_mm_id_tile_spec * tile_spec; void * dst; ggml_type type_dst; const float * y_scale;
+    const ggml_cuda_mm_id_tile_spec * tile_spec; float * dst; const float * y_scale;
+    // per-expert compact column bounds (the delivery's routed-compact dispatch keys on them); the same
+    // compaction produces them, they are requested from ggml_cuda_launch_mm_ids_helper's optional output
+    const int32_t * expert_bounds;
     int64_t ncols_x; int64_t nrows_x; int64_t ncols_dst; int64_t stride_row_x; int64_t ncols_y; int64_t nrows_dst;
     int64_t nchannels_x; int64_t nchannels_y; int64_t stride_channel_x; int64_t stride_channel_y; int64_t stride_channel_dst;
     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
-    ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
+    // Upstream #29948: gate != nullptr selects the interleaved fused gate/up/GLU path (MMA accumulator layouts).
+    ggml_cuda_mm_fusion_args_device fusion = {};
+    // The delivery's fused gate+up arm (RDNA): a second weight stream plus the GLU epilogue in registers.
+    // When x_gate != nullptr the kernel computes both dots and writes glu(x_gate_dot, x_dot).
+    const char * x_gate = nullptr;
+    ggml_glu_op glu_op = GGML_GLU_OP_COUNT;
+    float glu_limit = 0.0f;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -357,7 +366,7 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
 
-template <ggml_type type, ggml_prec prec_src1>
+template <ggml_type type, ggml_prec prec_src1 = GGML_PREC_Q8, bool has_fusion = false, bool has_gate = false>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
 
 #define DECL_MMQ_CASE(type)                                                        \
@@ -367,6 +376,8 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
 #define DECL_MMQ_CASE_W4A4(type)                                                   \
     template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
 
+#define DECL_MMQ_CASE_GATE(type)                                                   \
+    template void mul_mat_q_case<type, GGML_PREC_Q8, false, true>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
 
 extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
@@ -383,6 +394,16 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q3_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q5_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q6_K);
+// -----------------------------------------
+// Fused gate+up+GLU MMQ: the explicit instantiations live in the per-type
+// template-instances/mmq-instance-*.cu files (see MMQ_GATE_TYPES in generate_cu_files.py).
+// Without these declarations mmq.cu implicitly instantiates all of them itself, which is
+// both redundant with the instance files and a large single-TU build cost.
+extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q3_K);
+extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q4_K);
+extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q5_K);
+extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q6_K);
+extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q8_0);
 // -----------------------------------------
 extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XXS);

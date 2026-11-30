@@ -41,6 +41,8 @@
 #include "ggml-cuda/cpy-batch.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
+#include "ggml-cuda/mmvq-wmma.cuh"
+#include "ggml-cuda/mmf32.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -3010,6 +3012,7 @@ static __device__ __forceinline__ float ggml_cuda_ce_xor(float v) {
 
 template <int m>
 static __device__ __forceinline__ float ggml_cuda_ce_fwht_step(float v, int lane) {
+    const float o = ggml_cuda_ce_xor<m>(v);
     return (lane & m) ? (o - v) : (v + o);
 }
 
@@ -3027,7 +3030,9 @@ static __device__ __forceinline__ float ggml_cuda_ce_fwht32(float v, int lane) {
 // Quantize the 32 values held by one lane group into one q8_0 block, with the scale rounded to fp16
 // FIRST so that the dequantize side of the same block sees exactly the scale the quantize side used.
 static __device__ __forceinline__ void ggml_cuda_ce_q8_store(float v, block_q8_0 * __restrict__ dst, int lane) {
+    const float     amax = warp_reduce_max<32>(fabsf(v));
     const ggml_half dh   = __float2half(amax / 127.0f);
+    const float     d    = __half2float(dh);
     dst->qs[lane] = d > 0.0f ? (int8_t) max(-127, min(127, __float2int_rn(v / d))) : (int8_t) 0;
     if (lane == 0) {
         dst->d = dh;
@@ -3051,6 +3056,10 @@ struct ggml_cuda_ce_q8_peers {
     const int lane = threadIdx.x % 32;
     for (int64_t b = (int64_t) blockIdx.x * GGML_CUDA_CE_Q8_GROUPS + threadIdx.x / 32; b < nblocks;
          b += (int64_t) gridDim.x * GGML_CUDA_CE_Q8_GROUPS) {
+        float v = 0.0f;
+        for (int p = 0; p < npeers; ++p) {
+            v += __half2float(peers.p[p][b].d) * (float) peers.p[p][b].qs[lane];
+        }
         if (own != nullptr) {
             v += ggml_cuda_ce_fwht32(own[b * QK8_0 + lane], lane);
         }
@@ -3061,6 +3070,7 @@ struct ggml_cuda_ce_q8_peers {
     const int lane = threadIdx.x % 32;
     for (int64_t b = (int64_t) blockIdx.x * GGML_CUDA_CE_Q8_GROUPS + threadIdx.x / 32; b < nblocks;
          b += (int64_t) gridDim.x * GGML_CUDA_CE_Q8_GROUPS) {
+        float v = __half2float(x[b].d) * (float) x[b].qs[lane];
         y[b * QK8_0 + lane] = ggml_cuda_ce_fwht32(v, lane);
     }
 
@@ -3235,6 +3245,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
             }
                 ggml_cuda_set_device(cctx(i)->device);
                 cudaStream_t s = cctx(i)->stream();
+                    ggml_cuda_ce_q8_quant<<<ggml_cuda_ce_q8_grid(nblk_q8), 256, 0, s>>>(
+                        (const float *) tensors[i]->data, (block_q8_0 *) cbuf(i), nblk_q8);
                     CUDA_CHECK(cudaGetLastError());
             for (int i = 0; i < n; ++i) {
                 ggml_cuda_set_device(cctx(i)->device);
@@ -3268,6 +3280,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
                     GGML_ASSERT(npeers < GGML_CUDA_CE_Q8_RANKS);
                     peers.p[npeers++] = (const block_q8_0 *) (ctmp1(i) + treg(p));
                 }
+                const float * own = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE)
+                                        ? (const float *) tensors[i]->data + qele[i]
                                         : nullptr;
                 ggml_cuda_ce_q8_sum_requant<<<ggml_cuda_ce_q8_grid(qblk[i]), 256, 0, s>>>(
                     own, peers, npeers, (block_q8_0 *) (cbuf(i) + qoff[i]), qblk[i]);
@@ -3300,11 +3314,17 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
                         CUDA_CHECK(cudaStreamWaitEvent(s, comm_ctx->ce_ev_recv[c], 0));
                     }
                 }
+                ggml_cuda_ce_q8_dequant<<<ggml_cuda_ce_q8_grid(qblk[i]), 256, 0, s>>>(
                     (const block_q8_0 *) (cbuf(i) + qoff[i]),
+                    (float *) tensors[i]->data + qele[i], qblk[i]);
+                for (int p = 0; p < n; ++p) {
                     if (p == i) {
                         continue;
                     }
+                    ggml_cuda_ce_q8_dequant<<<ggml_cuda_ce_q8_grid(qblk[p]), 256, 0, s>>>(
                         (const block_q8_0 *) (ctmp2(i) + treg(p)),
+                        (float *) tensors[i]->data + qele[p], qblk[p]);
+                }
                 CUDA_CHECK(cudaGetLastError());
                 CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev_out[i], s));
             }
@@ -6200,8 +6220,11 @@ static int g_transport_zero_carve = -1;
 // A mixed carve/no-carve outcome therefore cannot arise, and the region request stays one process-wide value
 // (the minimum across the devices that kept, which a decline pins to zero).
 static float slab_transport_fill_floor_gbps(void) {
+    static const float v = [] {
         const char * e = getenv("GGML_SCHED_STAGE_FILL_GBPS");
         const double d = e != nullptr ? atof(e) : 0.0;
+        return (float) (d > 0.0 ? d : 10.0);
+    }();
     return v;
 }
 
@@ -6215,9 +6238,12 @@ static float slab_transport_fill_floor_gbps(void) {
     if (off != nullptr && off[0] != '\0' && atoi(off) == 0) {
         return true;
     }
+    const float  fill  = ggml_cuda_device_h2d_fill_gbps(device, piece);
     if (fill <= 0.0f) {
         return true;
     }
+    const float floor_gbps = slab_transport_fill_floor_gbps();
+    const float link       = ggml_cuda_device_h2d_gbps(device);   // 0.0 when the scheduler has not calibrated yet
     if (link > 0.0f) {
         GGML_LOG_INFO("%s: device %d: the 512 MiB link ceiling is %.1f GB/s against the fill's %.1f GB/s at "
                       "%.1f MiB per copy\n", __func__, device, (double) link, (double) fill,

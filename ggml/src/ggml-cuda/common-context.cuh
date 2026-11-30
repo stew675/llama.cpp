@@ -82,7 +82,13 @@ struct ggml_cuda_device_info {
 
     cuda_device_info devices[GGML_CUDA_MAX_DEVICES] = {};
 
+    // r410 (issue #415): the INVERSE of `devices[].physical_device` -- for each runtime (HIP/CUDA) device
+    // ORDINAL, the position of that device in `devices[]`, or -1 when this backend library does not serve it.
+    // The whole library indexes devices by TABLE POSITION (`ctx->device`, `devices[i]`, a buffer type's
     // `device`), while the runtime's own API (`cudaGetDevice`, `cudaSetDevice`, `cudaMemcpyPeerAsync`, ...)
+    // speaks ordinals.  A per-arch variant library filters this table (r401), so the two diverge.  Built once
+    // in `ggml_cuda_init()`; `ggml_cuda_get_device()` reads it.  With one library serving the whole visible
+    // set -- a plain source build -- every ordinal maps to itself.
     int physical_to_device[GGML_CUDA_MAX_DEVICES] = {};
 
     std::array<float, GGML_CUDA_MAX_DEVICES> default_tensor_split = {};

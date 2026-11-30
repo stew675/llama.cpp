@@ -178,6 +178,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
     }
     return new ggml_backend_event{dev, ev_ctx};
 
+static void ggml_backend_meta_device_event_free(ggml_backend_dev_t /*dev*/, ggml_backend_event_t event) {
     auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
     for (ggml_backend_event_t e : ev_ctx->simple_events) {
         ggml_backend_event_free(e);
@@ -226,6 +227,7 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
     if (meta_dev_ctx->simple_devs.empty()) {
         return false;
+    }
     // [TAG_META_OFFLOAD_MOE_ONLY]
     // Only the host-resident *MoE expert* op, which is what this hook exists for: its weights are the
     // ones the loader keeps in the host buffer (-ncmoe/-cmoe), and the split state of a MUL_MAT_ID is
@@ -262,6 +264,12 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
     return true;
 }
 
+// wip/flash-next-prefill: the transport region's hooks, forwarded to the simple devices for the same reason as
+// the narrow-2 ones below -- the meta device owns no slab of its own.  This is LOAD-BEARING, not tidiness: the
+// ARM (`slab_stage_set`) is what makes a device's slab carve the region for a wide pass (and re-carve it after
+// the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
+// `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
+// gather or take the serial upload.
     ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
         ggml_backend_dev_slab_stage_set(d, arm);
     }
@@ -402,6 +410,8 @@ ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev,
 // `ggml_backend_meta_buffer_init_tensor_impl` uses to build each device's tensor (the split is
 // granularity-rounded, so it need not be even), and the byte size scales linearly with it because the
 // tensor is contiguous.
+size_t ggml_backend_meta_split_dev_bytes(const struct ggml_tensor * tensor,
+        const struct ggml_backend_meta_split_state * split_state, size_t n_devs, size_t dev) {
     if (tensor == nullptr || split_state == nullptr || dev >= n_devs) {
         return 0;
     if (split_state->axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
@@ -546,6 +556,7 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
         chunk = chunk == 0 ? c : std::min(chunk, c);
     }
     return chunk;
+}
 
 static size_t ggml_backend_meta_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
@@ -3725,10 +3736,12 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * 
 
 static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    float bw = 0.0f;
         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
         if (simple_backend->iface.stage_h2d_gbps == nullptr) {
             return 0.0f;
         }
+        const float b = simple_backend->iface.stage_h2d_gbps(simple_backend);
         if (b <= 0.0f) {
             return 0.0f;
         }

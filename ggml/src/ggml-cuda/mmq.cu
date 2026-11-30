@@ -2,8 +2,10 @@
 #include "common-context.cuh"
 #include "common-rdna-host.cuh"
 #include "mmq-config.cuh"
+#include "mmvq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "graph.cuh"            // ggml_cuda_stream_context (the concurrent-region guard)
 
 #include <climits>
 #include <cstdint>
@@ -146,12 +148,67 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
     return GGML_PREC_Q4;
 }
 
+// Fused gate+up+GLU dispatch (the mul_mat_id_glu_ops pattern). The fused
+// kernel is only instantiated for the types listed here; other types fall back
+// to the 3-op sequence via the try_fuse gate.
+//
+// The fused-gate prompt (moe_mmq_type) and the DECL_MMQ_CASE_GATE instantiations only cover
+// Q3_K/Q4_K/Q5_K/Q8_0/Q6_K, none of which are FP4, so the activation precision is always Q8_1.
+// Keep that explicit: if an FP4 gate type is ever added, its Q4 (W4A4) arm must be threaded here
+// like ggml_cuda_mul_mat_q_switch_type does for MXFP4/NVFP4 - a hardcoded Q8 would silently
+// disable the Blackwell W4A4 path.  (wip/mmq-prec-gate-fp4.)
+static void ggml_cuda_mul_mat_q_switch_type_gate(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
+    GGML_ASSERT(prec_src1 == GGML_PREC_Q8);
+    switch (args.type_x) {
+        case GGML_TYPE_Q3_K:
+            mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8, false, true>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q4_K:
+            mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8, false, true>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q5_K:
+            mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8, false, true>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q8_0:
+            mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8, false, true>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q6_K:
+            mul_mat_q_case<GGML_TYPE_Q6_K, GGML_PREC_Q8, false, true>(ctx, args, stream);
+            break;
+        default:
+            fprintf(stderr, "gate type = %d\n", (int) args.type_x);
+            GGML_ABORT("fatal error: fused gate MMQ not implemented for this type");
+            break;
+    }
+}
+
+static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, const int cc, const size_t smpbo,
+        const ggml_prec prec_src1, const int64_t ncols_opt,
+        const bool has_ids, const int64_t nchannels_y, const int64_t ncols_dst, const bool has_gate,
+        int & J_best, int & nthreads_best);
+
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
+// Upstream's API, answered by the delivery's selector (which is a superset: the RDNA3.5/RDNA4 routed-compact
+// bands, GGML_CUDA_MMQ_J_MAX and the fused-gate register cap all live in ggml_cuda_mmq_select_J).
 static int ggml_cuda_mmq_get_J_best(
         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
         int * nthreads_best = nullptr) {
     int J_best        = 0;
+    int nthreads_best_local = 0;
+    if (nthreads_best != nullptr) {
+        *nthreads_best = nthreads_best_local;
+    }
+    return J_best;
+}
+
+// Select the MMQ J tile width + per-tile nthreads.  Upstream #29953 moved this out of
+// mul_mat_q_switch_J into the callers; this is the delivery's shared implementation, carrying
+// block 04's GGML_CUDA_MMQ_J_MAX cap, block 13's RDNA3.5 routed-compact widths and the
+// fused-gate register cap.  `has_ids`/`nchannels_y`/`ncols_dst` drive the routed selection;
+// `has_gate` (the fused gate+up single-kernel path) applies the per-type J cap.
 static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, const int cc, const size_t smpbo,
+        const ggml_prec prec_src1, const int64_t ncols_opt,
+        const bool has_ids, const int64_t nchannels_y, const int64_t ncols_dst, const bool has_gate,
         int & J_best, int & nthreads_best) {
     J_best = 0;
     nthreads_best = 0;
@@ -238,6 +295,7 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
     return J_best;
 }
 
+                              const ggml_tensor * src0_0, const ggml_tensor * src0_1,
 void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
                               const ggml_tensor * ids_o) {
 }
@@ -388,6 +446,21 @@ void ggml_cuda_mul_mat_q(
     // A weight that fits a few row tiles (the 48-row ssm_alpha/ssm_beta of a gated delta net) gets only a few tiles at
     // the widest J and leaves most of the GPU idle. On RDNA4 the narrowest tile is then 2-3x faster (512 columns).
     // Each output still sums its K blocks in the same order, so the result does not change.
+    if (GGML_CUDA_CC_IS_RDNA4(cc) && !ids) {
+        const int nsm = ggml_cuda_info().devices[id].nsm;
+        const ggml_cuda_mmq_config config_best = ggml_cuda_mmq_get_config(src0->type, J_best, fallback, cc, prec_src1);
+        const int64_t ntiles = (ne01 + config_best.I - 1)/config_best.I * ((ne11 + J_best - 1)/J_best) * ne12*ne13;
+        if (4*ntiles < nsm) {
+            for (int J = 8; J < J_best; J += 8) {
+                const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, fallback, cc, prec_src1);
+                if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
+                    J_best        = J;
+                    nthreads_best = config.nthreads;
+                    break;
+                }
+            }
+        }
+    }
 
     // A tile of size J can read in at most J - 1 extra columns.
     // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
@@ -563,13 +636,51 @@ void ggml_cuda_mul_mat_q(
         args_gate.x_gate   = (const char *) fusion->gate->data;
         args_gate.glu_op   = fusion->glu_op;
         args_gate.glu_limit = fusion->glu_limit;
+        ggml_cuda_mul_mat_q_switch_type_gate(ctx, args_gate, stream, prec_src1);
         return;
     }
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
+void ggml_cuda_mul_mat_q_swiglu(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * swiglu) {
+    ggml_cuda_mul_mat_q(ctx, src0, swiglu, ids, dst, nullptr, swiglu);
+}
+
+void ggml_cuda_mul_mat_q_swiglu_dense(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * dst, const ggml_tensor * swiglu) {
+    ggml_cuda_mul_mat_q(ctx, src0, swiglu, nullptr, dst, nullptr, swiglu, /*swiglu_dense=*/true);
+}
+
+// The RDNA4 dense K-quant large-batch route (r483, contributor PR #476): dequantize the weight ONCE into BF16
+// and let hipBLASLt run the GEMM instead of MMQ's per-32-element 6-bit subblock unpacking.
+//
+// Measured on gfx1201 / ROCm 10.2 (this delivery's line; the submitter's Windows / ROCm 10.0 numbers do NOT
+// transfer -- do not re-quote them as this line's): 27B Q6_K +21 % pp1536, +29 % pp2048, +30 % pp3072/4096, and
+// +29.8 % / +19.7 % on 2- and 3-GPU `-sm tensor` at pp2048; 27B UD-Q4_K_M +2.4..3.3 % from pp2048 and ~0 at
+// pp1536 (on this line the hipBLASLt BF16 GEMM tops out where the delivery's Q4_K MMQ already is); 35B-A3B
+// Q4_K_M +0.5 %; Gemma4-12B neutral; decode flat.  Prefill-logit KLD 0.000486 / 99.02 % top-p against the MMQ
+// arm at ctx 2048 -ub 2048, i.e. the same class as a benign ubatch reordering (0.000392), and identical over
+// fresh processes on this line (no hipBLASLt solution lottery here).
+//
+// What it must NOT reach, and does not: Q8_0 and every type but Q4_K/Q6_K (the type list below), the whole
+// decode/verify band (ne11 >= 1536), routed experts (n_experts == 0), and the determinism control
+// `ROCBLAS_USE_HIPBLASLT=0`, which restores MMQ rather than falling back to rocBLAS Tensile.
+//
+// ONE predicate, TWO call sites: `ggml_cuda_mul_mat_cublas` reads this to pick BF16 for the compute type, and
+// `ggml_cuda_should_use_mmq` reads it to route the GEMM there.  Keep them together: a route that sent a Q4_K/Q6_K
+// GEMM to cublas while the compute type stayed F16 would pay the dequant and give back the BF16 gain.
 bool ggml_cuda_rdna4_kquant_cublas() {
+    static const bool on = [] {
+        const char * lt = getenv("ROCBLAS_USE_HIPBLASLT");
+        if (lt != nullptr && atoi(lt) == 0) {
+            return false;
+        }
+        const char * e = getenv("GGML_CUDA_RDNA4_CUBLAS_KQUANT");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
@@ -680,6 +791,23 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             //     so it's only faster for sufficiently small batch sizes:
             switch (type) {
                 case GGML_TYPE_Q6_K:
+                    // OPT-IN (GGML_CUDA_Q6K_MMQ=1, issue #374): on RDNA3_0 extend MMQ up to block 06's MMB dense floor
+                    // (mmb_min_t, 512) where upstream's 128 cap instead dequantises Q6_K and hands the GEMM to rocBLAS
+                    // (297 ms against 161 ms of mul_mat_q<Q6_K> on a reporter's 7900 GRE, +6.2 % prefill).  At and
+                    // above that floor MMB's dense tile already takes Q6_K (GGML_CUDA_GCDBG=1 at ub 512/1024 shows 0
+                    // cublas GEMMs), so the switch reaches only the 129..511 band (or an MMB-off build).  On this
+                    // repo's gfx1100 (7900 XTX) the swap is a wash -- pp4096 at ub 256 1028.2 vs 1027.1 t/s, ub 384
+                    // 1093.4 vs 1091.2 -- and mean KLD 0.005112 / same top-1 96.01 % against the rocBLAS arm at
+                    // ub 256 (a family switch at a point the model is not confident about, GREEDY-PURITY.md §46).
+                    // Hence OPT-IN, not the default.  ENVIRONMENT.md carries it.
+                    if (GGML_CUDA_CC_IS_RDNA3_0(cc) && ne11 <= 512) {
+                        static const bool q6k_mmq = [] {
+                            const char * e = getenv("GGML_CUDA_Q6K_MMQ"); return e != nullptr && atoi(e) != 0;
+                        }();
+                        if (q6k_mmq) {
+                            return true;
+                        }
+                    }
                     return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
                 case GGML_TYPE_IQ2_XS:
                 case GGML_TYPE_IQ2_S:
@@ -689,6 +817,12 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             }
         }
 
+        // MMQ is faster at small/medium batches and always for Q8_0 (native INT8 WMMA, minimal unpack), so the
+        // route is dense Q4_K/Q6_K only and only above the width its dequant amortizes over; see
+        // `ggml_cuda_rdna4_kquant_cublas()` for the measurements and for what it must not touch.
+        if (GGML_CUDA_CC_IS_RDNA4(cc) && n_experts == 0 && ggml_cuda_rdna4_kquant_cublas() &&
+                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) && ne11 >= 1536) {
+            return false;
         }
 
         // For RDNA4 MMQ is consistently faster than dequantization + hipBLAS:
@@ -730,4 +864,185 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;
     const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
     return tiles_efficiency_percent >= 90;
+}
+
+// Two consecutive MUL_MAT(_ID) nodes sharing src1/ids (the qwen4exp sparse-MoE gate+up pair or the
+// shared-expert up+gate pair): merge into one shared activation quantize + one mm_ids_helper.
+// Returns 1 when fused, 0 otherwise.  GGML_PAIR_OFF / GGML_PAIR_DENSE_OFF / GGML_PAIR_ROUTED_OFF are
+// the A/B kill switches.
+//
+// PRIORITY CHAIN for a gate+up pair (TODO #115): a pair the MMB dispatch claims is MMB's, so this
+// fusion must stand down on exactly that claim -- and on nothing weaker.  The three matchers that can
+// serve such a pair are, in order: MMB's fused GLU triple (a strict subset of the individual claim),
+// the decode/prefill triple fusions (mmvq/mmq), and this shared-quantize pair, which is the fallback
+// for the shapes none of them takes.  Asking the *type-only* question here (the pair stood down for
+// any weight type MMB supports) made the pair stand down for shapes MMB does not claim at all
+// (T < mmb_min_t(), n_used > 64, a K that is not a whole super-block count, ...), which handed those
+// to the mmq triple instead of the pair; and it is also a correctness rule, not only a preference:
+// the graph optimizer may mark a shared activation BF16-only (so its F32 buffer is never written)
+// when *every* consumer is an MMB reader, and a fusion that preempts such a reader must read F32.
+int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    // The two muls share src1 and may be assigned to different concurrent branch streams (GGML_CUDA_GRAPH_OPT=1).
+    if (!ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    static const bool pair_off           = getenv("GGML_PAIR_OFF") != nullptr;
+    static const bool disable_pair_dense  = getenv("GGML_PAIR_DENSE_OFF") != nullptr;
+    static const bool disable_pair_routed = getenv("GGML_PAIR_ROUTED_OFF") != nullptr;
+    ggml_tensor * node = cgraph->nodes[i];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    // Stand down only when the MMB dispatch claims BOTH muls (checklist #5): the predicates are the
+    // SAME ones ggml_cuda_mul_mat()/_mul_mat_id() dispatch on, so this is the exact claim.  Both
+    // nodes' source slots are checked here because the predicates dereference them, and this matcher
+    // runs on EVERY node: an op with no src[1] followed by a MUL_MAT must not reach them.
+    ggml_tensor * node_next = i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1] : nullptr;
+    const bool both_muls = node->src[0] && node->src[1] && node_next && node_next->src[0] && node_next->src[1] &&
+        node_next->op == node->op;
+    const bool mmb_pair_taken = both_muls &&
+    if (pair_off || mmb_pair_taken ||
+            !(node->op == GGML_OP_MUL_MAT_ID ? !disable_pair_routed : (node->op == GGML_OP_MUL_MAT && !disable_pair_dense)) ||
+            i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * next = cgraph->nodes[i + 1];
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src0_next = next->src[0];
+    const bool has_ids = node->op == GGML_OP_MUL_MAT_ID;
+    const bool valid_sources = next->op == node->op && src0 && src0_next && node->src[1] && next->src[1] &&
+        (!has_ids || (node->src[2] && next->src[2]));
+    const bool shared_inputs = valid_sources && node->src[1] == next->src[1] &&
+        // The MUL_MAT_ID arm assumes the standard sparse-MoE activation layout with more than one
+        // routed expert; require the preconditions here too so other layouts fall back.
+        (!has_ids || (node->src[2] == next->src[2] &&
+                      node->src[1]->ne[1] == 1 && node->src[2]->ne[0] > 1));
+    const int64_t mmq_cols = shared_inputs ? (has_ids ? node->src[1]->ne[2] : node->src[1]->ne[1]) : 0;
+    const int64_t n_experts = shared_inputs && has_ids ? src0->ne[2] : 0;
+    const bool use_mmq = shared_inputs && node->src[1]->type == GGML_TYPE_F32 &&
+        node->type == GGML_TYPE_F32 && next->type == GGML_TYPE_F32 &&
+        src0->type != GGML_TYPE_NVFP4 && src0->type != GGML_TYPE_MXFP4 &&
+        src0_next->type != GGML_TYPE_NVFP4 && src0_next->type != GGML_TYPE_MXFP4 &&
+        ggml_are_same_shape(src0, src0_next) && ggml_are_same_shape(node, next) &&
+        ggml_cuda_should_use_mmq(src0->type, cc, mmq_cols, n_experts) &&
+        ggml_cuda_should_use_mmq(src0_next->type, cc, mmq_cols, n_experts) &&
+        mmq_get_q8_1_ds_layout(src0->type, cc) == mmq_get_q8_1_ds_layout(src0_next->type, cc);
+    const int64_t ncols_dst = has_ids ? node->ne[2] : node->ne[1];
+    static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
+    const bool mmvq_extended_rows = !dense_band_off && !has_ids && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && src0->ne[1] % 128 != 0;
+    const int64_t mmvq_band = (has_ids || mmvq_extended_rows) ? MMVQ_MOE_MAX_BATCH_SIZE : MMVQ_MAX_BATCH_SIZE;
+    const bool use_mmvq = ncols_dst <= mmvq_band &&
+        (!has_ids || ncols_dst <= get_mmvq_mmid_max_batch(src0->type, cc) ||
+                     ncols_dst <= get_mmvq_mmid_max_batch(src0_next->type, cc));
+        if (!has_ids) {
+            ggml_cuda_mul_mat_q_pair(ctx, node, next);   // dense pair (e.g. the shared-expert up+gate): no routing
+            return 1;
+        }
+        // Check for triple-fusion {MUL_MAT_ID(gate), MUL_MAT_ID(up), GLU(SwiGLU)} when the routed WMMA path is active on RDNA4.
+        ggml_tensor src0_c0, ids_c, src0_c1;
+        // `op` is the MUL_MAT_ID consumer even when the GLU is folded in: `moe_cache_fusion_serve` derives the expert-cache
+        // layer from `op->name` (a "<role>-<layer>" suffix), and the GLU node is the one node in this window whose naming is
+        // not guaranteed to carry it -- a name without the numeric suffix resolves to layer -1, which silently declines the
+        // semantic lookup and costs the in-place serve.  Passing the gate node keeps the pre-r486 identity.
+                                                                    ctx.device, ctx.stream(),
+        if (serve == MOE_CACHE_SERVE_MIXED) {
+            return 0;   // one lane would read a table the scheduler never copied: let the per-op chain resolve it
+        }
+    return 0;
+}
+
+// Routed (MUL_MAT_ID) SWIGLU -> MMQ: fold silu(gate)*up into the mmq activation quantize (the
+// qwen4exp MoE down feed; the GLU output is never materialized).  Returns 1 when fused.
+int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_tensor * node = cgraph->nodes[i];
+    if (node->op != GGML_OP_GLU || i + 1 >= cgraph->n_nodes || ggml_get_glu_op(node) != GGML_GLU_OP_SWIGLU || !node->src[1]) {
+        return 0;
+    }
+    // The down projection is the next node: stand down when the MMB dispatch claims it (checklist #5,
+    // TODO #115 -- the exact claim, not the type-only one: the GLU output may be marked BF16-only for
+    // an MMB reader, in which case folding this GLU into the mmq quantize would read a dead F32 row).
+    const ggml_tensor * down = cgraph->nodes[i + 1];
+    const bool mmb_glu_taken = down->op == GGML_OP_MUL_MAT_ID && down->src[0] && down->src[1] && down->src[2] &&
+    if (mmb_glu_taken) {
+        return 0;
+    }
+    ggml_tensor * next = cgraph->nodes[i + 1];
+    // the fused launch IS the down matmul's node, so a weight scale on the down has to be refused here: this fold
+    // applies none, and the graph node that would have (ggml_cuda_op_mul_mat_scale) is the one it elides (#405, T-47)
+    const bool has_ids = next->op == GGML_OP_MUL_MAT_ID;
+    if (!(has_ids || next->op == GGML_OP_MUL_MAT)) {
+        return 0;
+    }
+    const ggml_tensor * weights = next->src[0];
+    const ggml_tensor * ids = has_ids ? next->src[2] : nullptr;
+    const ggml_tensor * gate = node->src[0];
+    const ggml_tensor * up = node->src[1];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int64_t mmq_cols = has_ids ? node->ne[2] : node->ne[1];
+    const int64_t n_experts = has_ids ? weights->ne[2] : 0;
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(weights->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        ggml_nbytes(weights) != ggml_backend_buffer_get_alloc_size(weights->buffer, weights) && weights->view_src;
+
+    const bool target_qwen36 = node->ne[0] == 512 && next->ne[0] == 2048 &&
+        (!has_ids || (gate->ne[1] == 8 && weights->ne[2] == 256));
+    const bool target_qwen4exp = node->ne[0] == 640 && next->ne[0] == 2560 &&
+        (!has_ids || (gate->ne[1] == 10 && weights->ne[2] == 512));
+    const bool target_shape = target_qwen36 || target_qwen4exp;
+    const bool weight_type_ok = weights->type == GGML_TYPE_Q8_0 ||
+        (target_qwen4exp && weights->type == GGML_TYPE_IQ4_NL);
+    const bool shape_ok = target_shape && next->src[1] == node && gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 &&
+        node->type == GGML_TYPE_F32 && next->type == GGML_TYPE_F32 && weight_type_ok &&
+        ggml_are_same_shape(gate, up) && ggml_are_same_shape(gate, node) && gate->nb[0] == sizeof(float) && up->nb[0] == sizeof(float) &&
+        gate->ne[3] == 1 && (has_ids ? gate->ne[1] == ids->ne[0] && gate->ne[2] == ids->ne[1] : gate->ne[2] == 1);
+    const bool use_mmq = shape_ok && !bad_padding_clear && GGML_CUDA_CC_IS_RDNA3_5(cc) &&
+        ggml_cuda_should_use_mmq(weights->type, cc, mmq_cols, n_experts);
+
+    if (use_mmq && ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, next->op }, { i + 1 })) {
+        if (!has_ids) {
+            ggml_cuda_mul_mat_q_swiglu(ctx, weights, ids, next, node);
+            return 1;
+        }
+        // TODO #327: the fold reads the DOWN expert table directly, so a cache-served table must reach it as
+        // the arena copy (with the remapped routing) exactly as it reaches the per-op dispatch.  No gate lane
+        // here.  MIXED means one lane flipped unserveable mid-call: stand the fold down for the per-op chain.
+        ggml_tensor src0_c, ids_c;
+        const moe_cache_serve_status serve = moe_cache_fusion_serve(
+            next, weights, nullptr, ids, ctx.device, ctx.stream(), &src0_c, &ids_c, nullptr);
+        if (serve == MOE_CACHE_SERVE_MIXED) {
+            return 0;
+        }
+        if (serve == MOE_CACHE_SERVE_IN_PLACE) {
+            ggml_cuda_mul_mat_q_swiglu(ctx, &src0_c, &ids_c, next, node);
+        } else {
+            ggml_cuda_mul_mat_q_swiglu(ctx, weights, ids, next, node);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// Dense SWIGLU -> MUL_MAT that runs as mmq (prefill FFN down projection, any weight type): the mmq
+// activation quantize computes silu(gate) * up itself.  GGML_CUDA_FUSE_SWIGLU_MMQ=0 turns it off.
+int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool fuse_swiglu_mmq = [] { const char * e = getenv("GGML_CUDA_FUSE_SWIGLU_MMQ"); return e == nullptr || atoi(e) != 0; }();
+    ggml_tensor * node = cgraph->nodes[i];
+    if (!fuse_swiglu_mmq || node->op != GGML_OP_GLU || ggml_get_glu_op(node) != GGML_GLU_OP_SWIGLU ||
+            i + 1 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL_MAT ||
+            cgraph->nodes[i + 1]->src[1] != node) {
+        return 0;
+    }
+    ggml_tensor * next = cgraph->nodes[i + 1];
+    const ggml_tensor * a = node->src[0];
+    const ggml_tensor * b = node->src[1];
+    const auto rows_ok = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->nb[1] % 16 == 0 &&
+               ((uintptr_t) t->data) % 16 == 0 && t->ne[2] == 1 && t->ne[3] == 1;
+    };
+    const bool shape_ok = node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && node->ne[0] % 4 == 0 &&
+        node->ne[2] == 1 && node->ne[3] == 1 && rows_ok(a) && (b == nullptr || (rows_ok(b) && ggml_are_same_shape(a, b))) &&
+        a->ne[0] == (b ? node->ne[0] : 2*node->ne[0]) && a->ne[1] == node->ne[1];
+    if (shape_ok && ggml_is_quantized(next->src[0]->type) && ggml_cuda_mul_mat_takes_mmq(ctx, next->src[0], node, next) &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 })) {
+        ggml_cuda_mul_mat_q_swiglu_dense(ctx, next->src[0], next, node);
+        return 1;
+    }
+    return 0;
 }
