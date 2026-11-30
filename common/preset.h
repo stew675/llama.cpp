@@ -39,7 +39,11 @@ struct common_preset {
     // get option value by its env variable, return false if not found
     bool get_option(const std::string & env, std::string & value) const;
 
+    // entries of the preset-only "env" option, in order: "NAME=VALUE" sets NAME, "!NAME" removes it
+    std::vector<std::string> get_env_entries() const;
+
     // merge another preset into this one, overwriting existing options
+    // (the "env" option is merged per variable instead)
     void merge(const common_preset & other);
 
     // apply preset options to common_params
