@@ -353,6 +353,7 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
         snap.n = m.n_snap;
         for (int a = 0; a < m.n_snap; ++a) { snap.dst[a] = (float *) m.snap_dst[a]->data; snap.col[a] = m.snap_col[a]; }
     }
+    // the state's GET_ROWS was deferred by the graph loop (ggml_cuda_gdn_conv_gather_deferrable): read the cache row
     const float *   state     = (const float *) m.state->data;
     const int32_t * state_ids = nullptr;
     int64_t         state_row = 0;

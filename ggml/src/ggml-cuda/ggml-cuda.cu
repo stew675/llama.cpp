@@ -119,6 +119,7 @@
 #include <cstring>
 #include <sys/mman.h>
 #endif
+#include "ggml-cuda-try-fuse.cuh"
 #include "ggml-cuda-vmm.h"
 #include "ggml-cuda-vmm-region.h"
 #include "ggml-cuda-moe-cache-hooks.cuh"
@@ -4758,6 +4759,7 @@ static const bool g_cuda_splice_env_on = [] {
 static int64_t g_gc_pre_us = 0;    // graph_compute before evaluate_and_capture (q8_1 clear, graph-key probe)
 static int64_t g_ev_pre_us = 0;    // evaluate_and_capture before the main node loop (concurrent events, alloc)
 static int64_t g_ev_rest_us = 0;   // the main node loop + evaluate_and_capture's tail
+static int64_t g_fuse_us = 0;      // inside ggml_cuda_try_fuse
 static int64_t g_fwd_us = 0;       // inside ggml_cuda_compute_forward
 static int64_t g_fuse_calls = 0, g_fwd_calls = 0, g_loop_start = 0;
 // per-op-type attribution of the forward cost
@@ -5274,10 +5276,31 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
             const bool gate_has_mul = ffn_gate_bias->src[0] == ffn_gate || ffn_gate_bias->src[1] == ffn_gate;
             if (!up_has_mul || !gate_has_mul) {
                 return false;
+    if (is_mul_mat_id && ffn_up->src[2] != ffn_gate->src[2]) {
+        return false;
+    }
+
+    static constexpr std::array<ggml_glu_op, 4> valid_glu_ops = { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI, GGML_GLU_OP_SWIGLU_CLAMP };
+
+    if (std::find(valid_glu_ops.begin(), valid_glu_ops.end(), ggml_get_glu_op(glu)) == valid_glu_ops.end()) {
+        return false;
+    }
+
+    if (const bool swapped = ggml_get_op_params_i32(glu, 1); swapped) {
+        return false;
+    }
+
+    return true;
+}
+
+// The fusion dispatcher (and the matchers it needs, e.g. ggml_cuda_should_fuse_mul_mat_vec_f and
+// ggml_cuda_rdna3_5_dense_glu_disabled) lives in ggml-cuda-try-fuse.cu; declared in ggml-cuda-try-fuse.cuh.
+
 // verify_band: callers that only pre-fill the mmvq Q8_1 activation cache (norm -> Q8_1, gated unary -> Q8_1)
 // and leave the matmul itself unchanged.  Their kernels are row-generic, so on RDNA4 and RDNA3_0 the verify band
 // (2..8 tokens) takes them too; the quantized values are the ones quantize_q8_1 would write, so W = 1..8
 // stay bit-identical.  GGML_CUDA_FUSE_Q8_1_VERIFY=0 turns it off.
+// `ggml_cuda_should_fuse_mul_mat_vec_q()` and `ggml_cuda_match_shared_expert()` live in mmvq.cu now
 // (block 09 extracted them for the shared-expert fusion); declared in mmvq.cuh.  Upstream's two later
 // refinements -- the VOLTA floor and the few-row-MMQ early-out -- are carried in mmvq.cu's copies.
 
@@ -5495,6 +5518,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 }
 
 // The routed-expert (MUL_MAT_ID) MMVF arm reads src1 as an F32 pair, or as a BF16 pair for BF16 and FP8
+// weights (upstream 09c141064; MMF cannot read a BF16 src1, so those experts must take MMVF).
 // Shared by the dispatch and by ggml_cuda_mul_mat_id_needs_sync, which has to agree with it exactly.
 static inline bool mmvf_src1_ok(const ggml_tensor * src0, const ggml_tensor * src1) {
     return src1->type == GGML_TYPE_F32 ||
@@ -7362,14 +7386,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (fuse_gdn_state_gather && node->op == GGML_OP_GET_ROWS &&
+                    ggml_cuda_gdn_gather_candidate(cgraph, i) != nullptr) {
                     bool deferrable;
                     if (gdn_gather_index_mode == 0) {
+                        deferrable = ggml_cuda_gdn_state_gather_deferrable(cgraph, i);
+                    } else {
                         if (!gdn_gather_index.built) {
+                            ggml_cuda_gdn_gather_index_build(cgraph, gdn_gather_index);
+                        }
+                        deferrable = ggml_cuda_gdn_state_gather_deferrable(cgraph, i, gdn_gather_index);
+                        if (gdn_gather_index_mode == 2 && deferrable != ggml_cuda_gdn_state_gather_deferrable(cgraph, i)) {
                             GGML_ABORT("GDN gather index mismatch at node %d (%s): index %d, walk %d",
                                        i, node->name, (int) deferrable, (int) !deferrable);
                         }
                     }
                     if (!deferrable && gdn_gather_index_mode != 0) {
+                        deferrable = ggml_cuda_gdn_conv_gather_deferrable(cgraph, i, gdn_gather_index);
+                    }
                     if (!deferrable && gdn_gather_index_mode != 0) {
                         deferrable = ggml_cuda_gdn_store_gather_deferrable(cgraph, i, gdn_gather_index);
                     }
@@ -8131,6 +8164,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
 
         for (size_t i = start; i < last_node; ++i) {
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[last_node]);
+
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (cgraph->nodes[i]->src[j]) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[j], cgraph->nodes[last_node]);
+                }
             }
         }
     };
@@ -8138,6 +8177,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!disable_fusion) {
         // Q-norm attention (Qwen3, Qwen3-MoE): the model graph runs the Q projection and its RMS_NORM, MUL, ROPE before
         // the V and K projections, so the Q GEMV cannot join the V / K row concat and the allocator hands the Q chain's
+        // freed buffers to V / K, which stops the Q / K norm+rope pair (ggml_cuda_qk_pair_k_at).  Move the V / K
         // projections (MUL_MAT + RESHAPE / VIEW, which read none of the Q nodes) in front of the Q projection: the same
         // nodes, one stream, so the results are bit-identical.  Structural only (no data pointers yet), every ubatch
         static const bool qk_rotate = [] { const char * e = getenv("GGML_CUDA_QK_ROTATE"); return e == nullptr || atoi(e) != 0; }();
@@ -8147,7 +8187,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // chains, the views they read and everything downstream of them) behind the Q chain.  Same nodes, one stream:
         // bit-identical.  1-token graphs only (the row concat is a 1-token fusion; prefill keeps the stock order).
         // GGML_CUDA_QK_ROTATE_HADAMARD=0: off (the Q chain then ends at its ROPE, as before).
+        static const bool qk_skip_plain = [] { const char * e = getenv("GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN"); return e == nullptr || atoi(e) != 0; }();
         static const bool qk_rotate_had = [] { const char * e = getenv("GGML_CUDA_QK_ROTATE_HADAMARD"); return e == nullptr || atoi(e) != 0; }();
+        // gemma4: the plain V norm sits between the V and K projections, so the row concat takes K and Q but not V.  In
+        // 1-token graphs defer it (and anything reading it) behind the Q chain like a Hadamard rotation: V, K and Q then
+        // run as one launch.  The K chain matcher skips the plain norm (ggml_cuda_qk_pair_k_at).  Same nodes, one
+        // stream: bit-identical.  GGML_CUDA_QK_DEFER_PLAIN=0: off.
+        static const bool qk_defer_plain = [] { const char * e = getenv("GGML_CUDA_QK_DEFER_PLAIN"); return e == nullptr || atoi(e) != 0; }();
         const auto is_had = [](const ggml_tensor * t) {
             return t->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(t, 1) == GGML_HINT_SRC0_IS_HADAMARD;
         };
@@ -8174,11 +8220,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             bool ok = true;
             for (int k = q_end + 1; k < std::min(cgraph->n_nodes - 2, q_end + 16) && ok; ++k) {
                 const ggml_tensor * t = n[k];
-                if (t->op == GGML_OP_RMS_NORM) {
+                // a plain RMS_NORM (no weight MUL after it: gemma4's V norm) is not the K chain; it moves with the
+                // projections (GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN=0: off, as ggml_cuda_qk_pair_k_at)
+                const bool plain = qk_skip_plain && t->op == GGML_OP_RMS_NORM &&
+                                   !(n[k + 1]->op == GGML_OP_MUL && (n[k + 1]->src[0] == t || n[k + 1]->src[1] == t));
+                if (t->op == GGML_OP_RMS_NORM && !plain) {
                     j = k;
                     break;
                 }
-                ok = t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW;
+                ok = t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || plain;
                 for (int s = 0; s < GGML_MAX_SRC && t->src[s] && ok; ++s) {
                     const ggml_tensor * r = t->src[s];
                     while (r->view_src) {
@@ -8199,9 +8249,21 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             // reads one of those are deferred behind the Q chain; the projections stay in front of it.
             bool late[16] = {};
             bool any_late = false;
+            if (qk_skip_plain && qk_defer_plain && n[i]->ne[1] == 1) {
+                for (int k = q_end + 1; k < j; ++k) {
+                    const ggml_tensor * t = n[k];
+                    bool l = t->op == GGML_OP_RMS_NORM && !(n[k + 1]->op == GGML_OP_MUL && (n[k + 1]->src[0] == t || n[k + 1]->src[1] == t));
+                    for (int s = 0; s < GGML_MAX_SRC && t->src[s] && !l; ++s) {
+                        for (int m = q_end + 1; m < k && !l; ++m) {
+                            l = late[m - q_end - 1] && t->src[s] == n[m];
+                        }
+                    }
+                    late[k - q_end - 1] = l;
+                }
+            }
             if (had) {
                 for (int k = q_end + 1; k < j; ++k) {
-                    bool l = is_had(n[k]);
+                    bool l = is_had(n[k]) || late[k - q_end - 1];
                     for (int s = 0; s < GGML_MAX_SRC && n[k]->src[s] && !l; ++s) {
                         for (int m = q_end + 1; m < k && !l; ++m) {
                             l = late[m - q_end - 1] && n[k]->src[s] == n[m];
@@ -8235,6 +8297,20 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             if (early_reads_late) {
                 continue;
             }
+            // ... and the move must not break the Q chain's own reads: the projections and (with the plain-norm
+            // extension) the V norm end up IN FRONT of the Q chain, so a Q node that read one of them would read it
+            // before it was written.  The builder never does this; checked, not assumed, in both directions.
+            bool q_reads_moved = false;
+            for (int q = i; !q_reads_moved && q <= q_end; ++q) {
+                for (int s = 0; s < GGML_MAX_SRC && n[q]->src[s] && !q_reads_moved; ++s) {
+                    for (int m = q_end + 1; m < j && !q_reads_moved; ++m) {
+                        q_reads_moved = n[q]->src[s] == n[m];
+                    }
+                }
+            }
+            if (q_reads_moved) {
+                continue;
+            }
             if (!any_late) {
                 std::rotate(n + i, n + q_end + 1, n + j);
             } else {
@@ -8257,6 +8333,75 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 std::copy(tmp, tmp + nt, n + i);
             }
             i = j + 2;
+        }
+
+        // gemma4's attention tail, 1-token graphs: RMS_NORM MUL ADD -> h, then the router input RMS_NORM(h) SCALE MUL, and
+        // later, past the router and the expert chain, the two FFN input norms RMS_NORM(h) MUL(w) that read only h and a
+        // weight.  Move those two pairs directly behind the router MUL, so ggml_cuda_rms_norm_hub_try_fuse can take all
+        // five norms in one launch.  The same nodes, earlier: results are bit-identical.  Structural only.
+        // GGML_CUDA_FUSE_NORM_HUB=0: off.
+        for (int i = 2; ggml_cuda_norm_hub_on() && !ggml_cuda_rms_norm_vec() && i + 4 < cgraph->n_nodes; ++i) {
+            ggml_tensor ** n = cgraph->nodes;
+            const ggml_tensor * h = n[i];
+            if (h->op != GGML_OP_ADD || h->type != GGML_TYPE_F32 || ggml_nrows(h) != 1 ||
+                    n[i - 1]->op != GGML_OP_MUL || n[i - 2]->op != GGML_OP_RMS_NORM ||
+                    n[i + 1]->op != GGML_OP_RMS_NORM || n[i + 1]->src[0] != h ||
+                    n[i + 2]->op != GGML_OP_SCALE || n[i + 2]->src[0] != n[i + 1] ||
+                    n[i + 3]->op != GGML_OP_MUL || (n[i + 3]->src[0] != n[i + 2] && n[i + 3]->src[1] != n[i + 2])) {
+                continue;
+            }
+            const int end = std::min(cgraph->n_nodes - 1, i + 96);
+            int pj[2];
+            int np = 0;
+            bool ok = true;
+            for (int j = i + 4; ok && np < 2 && j < end; ++j) {
+                const ggml_tensor * t = n[j];
+                if (t->op == GGML_OP_RMS_NORM && t->src[0] == h && n[j + 1]->op == GGML_OP_MUL && n[j + 1]->src[0] == t &&
+                        n[j + 1]->src[1]->op == GGML_OP_NONE) {
+                    pj[np++] = j;
+                    ++j;
+                    continue;
+                }
+                // nothing in between may write h in place
+                ok = !(t->view_src == h && !ggml_cuda_is_view_or_noop(t));
+            }
+            // every consumer of a moved pair must sit within the 32 nodes behind its old place (so norm_q8_1_match sees the
+            // same consumers there as with the hub off) and within GGML_CUDA_NORM_HUB_WINDOW of its new place
+            for (int p = 0; ok && p < np; ++p) {
+                const ggml_tensor * mul = n[pj[p] + 1];
+                for (int k = pj[p] + 2; ok && k < cgraph->n_nodes; ++k) {
+                    const ggml_tensor * t = n[k];
+                    const ggml_tensor * s1 = t->src[1];
+                    while (s1 != nullptr && s1->view_src != nullptr) {
+                        s1 = s1->view_src;
+                    }
+                    bool uses = s1 == mul;
+                    for (int q = 0; q < GGML_MAX_SRC && !uses; ++q) {
+                        const ggml_tensor * s = t->src[q];
+                        while (s != nullptr && s->view_src != nullptr) {
+                            s = s->view_src;
+                        }
+                        uses = s == mul;
+                    }
+                    if (uses) {
+                        ok = k < pj[p] + 32 && k < i + 4 + 2*p + GGML_CUDA_NORM_HUB_WINDOW;
+                    }
+                }
+            }
+            if (!ok || np != 2) {
+                continue;
+            }
+            // rotate pair 0 to i + 4, then pair 1 to i + 6
+            std::rotate(n + i + 4, n + pj[0], n + pj[0] + 2);
+            std::rotate(n + i + 6, n + pj[1], n + pj[1] + 2);
+            // GGML_CUDA_FUSE_NORM_HUB_CENSUS=1: the structural pass that lets the hub match at all (INFO, so `-lv 4`).
+            // A run whose ORDER lines are absent but whose FUSE lines are present would be a hub that does not depend on
+            // the reorder, which is not what was measured.
+            static const bool census_hub = [] { const char * e = getenv("GGML_CUDA_FUSE_NORM_HUB_CENSUS"); return e != nullptr && atoi(e) != 0; }();
+            if (census_hub) {
+                GGML_LOG_INFO("NORM_HUB ORDER %s from=%d to=%d\n", h->name, pj[0], i + 4);
+            }
+            i += 7;
         }
 
         // TQ1_0 / TQ2_0, 1-token graphs, attention without a Q norm (Llama, BitNet): the model graph runs the Q projection and
@@ -8359,10 +8504,26 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
+            if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
+                continue;
+                if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[j + 1]->op == GGML_OP_MUL_MAT_ID) {
+                    break;
+                }
+                if (cgraph->nodes[j]->op != GGML_OP_MUL_MAT || !ggml_cuda_match_shared_expert(cgraph, i, j)) {
+                    continue;
+                }
+                // Group both outputs before allocation so the shared result cannot alias intervening nodes.
+                std::rotate(cgraph->nodes + i + 3, cgraph->nodes + j, cgraph->nodes + j + 3);
                 ggml_tensor * up = cgraph->nodes[i + 2]->src[1];
+                params->add_alloc_dep(params->user_data, up->src[1], cgraph->nodes[i + 5]);
+                params->add_alloc_dep(params->user_data, up->src[2], cgraph->nodes[i + 5]);
+        }
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
                 ggml_tensor * glu  = cgraph->nodes[i + 2];
                 ggml_tensor * gate = glu->src[0];
                 ggml_tensor * up   = glu->src[1];
+                const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
                 if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
                     add_alloc_deps(i, i + 2);
             }
@@ -8414,15 +8575,22 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             ggml_moe_weighted_reduction_match match;
             if (ggml_match_moe_weighted_reduction(cgraph, i, match)) {
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
                 if (match.expert_scale != nullptr) {
                     params->add_alloc_dep(
                         params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
                 }
                 i += match.node_count - 1;
             }
+
+            if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
+                    cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
                 ggml_cuda_topk_moe_args args;
+                const bool              can_fuse = ggml_cuda_topk_moe_fusion(cgraph, i, args);
                 std::vector<ggml_op>    ops;
                 ops.reserve(13);  // max ops; avoids gcc -Wstringop-overflow false positive
+
+                const ggml_tensor * node = cgraph->nodes[i];
 
                     ggml_tensor *       weights = nullptr;
                     ggml_tensor *       ids     = nullptr;
@@ -8439,9 +8607,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         } else {
                             out_nodes[0] = i_probs + 3;
                         }
+                        ids = cgraph->nodes[out_nodes[0]];
+
                         if (args.norm) {
                                                     args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP, GGML_OP_DIV,
                         if (args.scale) {
+
+                        weights      = cgraph->nodes[i + ops.size() - 1];
                         out_nodes[1] = i + ops.size() - 1;
 
                         if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&

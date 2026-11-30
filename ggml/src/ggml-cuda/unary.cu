@@ -595,6 +595,7 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
     const int64_t row_len = mm->src[1]->ne[0]; // the matmul's quantize row (flat per channel)
     if (norm) {
+        // other_src = MUL(RMS_NORM(xn), w), not computed (ggml_cuda_gdn_norm_gate_skip)
         const ggml_tensor * xn = norm->src[0];
         const ggml_tensor * w  = other_src->src[1];
         float eps;
@@ -698,6 +699,9 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (!src1) {
             src0_p += swapped ? nc : 0;
             src1_p += swapped ? 0 : nc;
+        }
+
+        // GLU -> Q8_1 (GGML_CUDA_FUSE_GLU_Q8_1): ggml_cuda_try_fuse marked this GLU, whose consumer mm is a verify-band
         // mmvq matmul; also write the Q8_1 blocks mm would quantize, keyed like its own quantize
         const ggml_tensor * mm = ctx.glu_q8_1_node == dst ? ctx.glu_q8_1_mm : nullptr;
         ctx.glu_q8_1_node = nullptr;

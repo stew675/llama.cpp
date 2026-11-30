@@ -2170,8 +2170,10 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
         // the rotation blocks of the inputs of ffn_down, attn_output and ssm_out would straddle the device slices,
         // and the sign vectors and the grouped GDN head order of ssm_out have no tensor split state.
+        // #33080): `-sm relaxed-tensor` (block 0300) places the weights exactly as `-sm tensor` does, so a strict
         // equality would let the relaxed mode through to the meta backend's
         // GGML_ASSERT(split_state.ne[j] % div == 0) -- the abort this gate exists to prevent.  See
+            throw std::runtime_error("tensor parallel split modes are not supported for models with Hadamard-folded weights (prism.hadamard), use -sm layer");
         }
 
         if ((hadamard_version == 2) != hdmd.tied_output) {

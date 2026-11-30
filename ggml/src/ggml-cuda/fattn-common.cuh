@@ -3010,6 +3010,7 @@ void launch_fattn(
         block_q8_1 * q8 = nullptr;
         float * had_dst = nullptr;
         const int64_t q8_ne10 = KQV->ne[0]*KQV->ne[1];
+        // the attention output's Hadamard rotation offered by the fusion dispatcher (ggml_cuda_fa_had_try_fuse checked the
         // pattern: rotation input = this output, 64 wide, its RESHAPE feeds an mmvq projection over unpadded rows)
         const ggml_tensor * had = ggml_cuda_fa_had.had;
         if (had != nullptr && DV % 64 == 0 && ggml_cuda_info().devices[ctx.device].warp_size == 32 &&

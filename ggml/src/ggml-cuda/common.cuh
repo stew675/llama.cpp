@@ -2023,6 +2023,8 @@ struct ggml_backend_cuda_context {
     const ggml_cgraph * qk_pend_graph = nullptr;
     int                 qk_pend_i     = -1;
     int                 qk_pend_j     = -1;
+    // gemma4's plain V norm between the two chains, folded into the pair's V row write (ggml_cuda_qk_pair_vnorm_ok)
+    const ggml_tensor * qk_pend_vnorm = nullptr;
     // (expert slot, 32-row group) counters of the fused MoE gate/up -> Q8_1 publish (mul_mat_vec_q_moe); self-resetting
     int * moe_red_counters() {
         if (moe_red_cnt == nullptr) {
@@ -2056,6 +2058,8 @@ struct ggml_backend_cuda_context {
         }
         return hc_down_done + curr_stream_no*GGML_CUDA_HC_DOWN_DONE;
     }
+
+    // GLU -> Q8_1 (verify band): ggml_cuda_try_fuse sets these for the GLU node it is about to leave to the regular
     // matmul's Q8_1 activation into the quantize cache.  Reset on every try_fuse call, so they never outlive the node.
     const ggml_tensor * glu_q8_1_node = nullptr;
     // GDN output norm (RMS_NORM + MUL) skipped at its node; the gate -> Q8_1 kernel computes it (ggml_cuda_gdn_norm_gate_*)

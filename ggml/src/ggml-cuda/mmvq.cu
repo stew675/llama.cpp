@@ -2896,6 +2896,7 @@ bool ggml_cuda_mul_mat_id_weighted_rdna3_5_ok(
     const ggml_tensor * y   = experts->src[1];
     const ggml_tensor * ids = experts->src[2];
     const int64_t n_used = ids->ne[0];
+    // RDNA3_5: see ggml_cuda_rdna3_5_dense_glu_disabled (ggml-cuda.cu).  This weighted-down
     // tail is single-token-only too, so keep it opt-in on that arch as well - otherwise a
     // 1-token decode and an n-token verify of the same MoE layer are not bit-identical.
     static const bool enable = [] {
@@ -3002,6 +3003,7 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
         return 0;
     }
     ggml_tensor * mm_a = cgraph->nodes[i];
+    if (!(mm_a->flags & GGML_TENSOR_FLAG_COMPUTE) || !ggml_cuda_should_fuse_mul_mat_vec_q(mm_a)) {
         return 0;
     }
     for (int j = i + 1; j < std::min(cgraph->n_nodes, i + 8); ++j) {
@@ -3013,6 +3015,8 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
                 mid->src[1] != mm_a->src[1] || mid->ne[0] != mm_a->ne[0] ||
                 mid->ne[1] != mm_a->ne[1] || mid->ne[2] != mm_a->ne[2] ||
                 mid->src[0] == mm_a->src[0] || mid->src[0]->type != mm_a->src[0]->type ||
+                !ggml_cuda_should_fuse_mul_mat_vec_q(mid)) {
+            break;
         }
         ggml_cuda_mm_fusion_args_host fusion_data{};
         fusion_data.gate     = mid->src[0];
@@ -3181,6 +3185,8 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
                (!same || t->src[0]->nb[1] == node->src[0]->nb[1]) && ggml_is_matrix(t->src[0]) && t->src[0]->buffer != nullptr &&
                ggml_backend_buffer_get_usage(t->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t) &&
+               ggml_cuda_should_fuse_mul_mat_vec_q(t);
+    };
     if (!ok(node)) {
         return 0;
     }
@@ -3374,6 +3380,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
                 weights->ne[0] == 1 && weights->ne[1] == mm_node->ne[1] &&
                 weights->ne[2] == mm_node->ne[2] &&
                 ggml_are_same_shape(mm_node, mul_node) &&
+                ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
             ggml_cuda_mm_fusion_args_host fusion_data{};
             fusion_data.x_scale             = weights;
             fusion_data.x_scale_channel_dst = true;
@@ -3634,6 +3641,7 @@ bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, in
 int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID || !ctx.stream_context().concurrent_events.empty() ||
             !ggml_cuda_match_shared_expert(cgraph, i, i + 3) ||
+            !ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
         return 0;
     }
     const int outputs[] = { i + 2, i + 5 };
@@ -3699,6 +3707,7 @@ void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph 
         a_root = a_root->view_src;
     }
     if (a_root == node && ggml_is_contiguous(a) && a->ne[0] % QK8_1 == 0 && ggml_nelements(a) == ggml_nelements(node) &&
+            a->ne[1] >= 2 && ggml_is_quantized(mm->src[0]->type) && ggml_cuda_should_fuse_mul_mat_vec_q(mm, true)) {
         ctx.glu_q8_1_node = node;
         ctx.glu_q8_1_mm   = mm;
     }

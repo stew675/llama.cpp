@@ -429,6 +429,8 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     const float * s_d   = (const float *) src_state->data;
     float *       dst_d = (float *) dst->data;
+
+    // the state's GET_ROWS was deferred by the graph loop (ggml_cuda_gdn_state_gather_deferrable): read the
     // cache rows it would have copied.  Decode/verify band only (checked there), so the sequential kernel runs.
     const int32_t * s_ids        = nullptr;
     int64_t         s_row_stride = 0;

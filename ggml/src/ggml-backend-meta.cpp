@@ -1675,6 +1675,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
         // upstream dc8e7ebf5: a source may be a WHOLE tensor on one device (a TP assignment).  Then every
         // The exception is this tree's sentinel: a source that is NOT in a meta buffer has always come back
+        // as SPLIT_AXIS_NONE with ne[] all ZERO (a CPU-offloaded layer's weights on the meta backend, issue
         // #170).  That is "not split", not "all on device j", so it is skipped here and the op switch below
         // device and every accessor would copy nothing.
         auto names_device = [&](const ggml_backend_meta_split_state & s) {
@@ -3701,6 +3702,8 @@ static float ggml_backend_meta_stage_h2d_gbps(ggml_backend_t backend) {
     }
     return bw;
 }
+
+// The fused per-device kernels (see ggml_cuda_try_fuse) must not write into a
 // source they still read. The scheduler allocates the graph's tensors before
 // the Meta backend dispatches the per-device subgraphs, so the CUDA-side
 // graph_optimize (which registers the alloc deps against the scheduler's
