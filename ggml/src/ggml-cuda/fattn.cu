@@ -358,6 +358,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // The group split.  On Volta and on RDNA (except the split-aware cases above, where
     // `tensor_parallel` is true) it is preferable to minimize wasted compute vs. duplicate I/O for the
     // mask, so ncols2 is the largest power of two that DIVIDES the group; everywhere else it is the
+    // smallest power of two above the ratio, which is what the delivery's former chain of >4/>2/>1
     // tests computed.  Both are capped by head size (upstream 786da8594).
     const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {

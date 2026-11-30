@@ -282,6 +282,15 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
             return "on";
         default:
             GGML_ABORT("invalid lazy mode");
+}
+
+static const char * host_experts_mode_str(llama_host_experts_mode mode) {
+    switch (mode) {
+        case LLAMA_HOST_EXPERTS_MODE_AUTO:   return "auto";
+        case LLAMA_HOST_EXPERTS_MODE_PINNED: return "pinned";
+        case LLAMA_HOST_EXPERTS_MODE_MMAP:   return "mmap";
+        case LLAMA_HOST_EXPERTS_MODE_POOL:   return "pool";
+        default: GGML_ABORT("invalid host experts mode");
     }
 }
 

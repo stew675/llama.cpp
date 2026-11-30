@@ -68,43 +68,139 @@ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, co
 // becomes the pool budget rather than the whole set -- which is what lets a model whose expert set does
 // not fit in RAM run at all (the page cache is reclaimable; the pool is the only pinned tier).
 ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev_t dev, const std::string & name) const {
+    if (dev == nullptr) {
+        return nullptr;
     }
+    static const bool pin_master = getenv("LLAMA_HOST_MASTER_PINNED") != nullptr;
+    // wip/host-expert-tier: with a `-lme` plan the decision is per TENSOR.  A hole keeps the read-only model
+    // mapping (pageable, served through the bounded pool or the per-table bounce ring); everything else gets
+    // the pinned master, which for a table IS the region: expert `e` lives at `base + e * host_bytes`, so a
+    // fully pinned tensor is byte-for-byte today's `pinned` master and keeps the single-launch staging
+    // branch, the in-place cold read and the UVA alias.
+    const bool want_mapping = host_experts_plan_done ? host_expert_is_hole(name)
+                                                     : host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL;
+    if (want_mapping && host_expert_master_mapped() && !pin_master) {
+        ggml_backend_buffer_type_t master = ggml_backend_dev_moe_host_master_buft(dev);
+        if (master != nullptr) {
+            return master;
         }
     }
+    return ggml_backend_dev_host_buffer_type(dev);
 }
 
+// ---------------------------------------------------------------------------------------------
+// wip/host-expert-tier: the `-lme, --limit-host-experts` budget, spent on WHOLE host-expert tensors
+// in descending hotness order.  See `plan_host_expert_placement` in the header for the policy.
 //
+// Why per tensor and not per expert: a pinned master is addressed by expert index (stride `nb[2]`), so a
+// partial one would need holes inside the region and a changed cold-read encoding (the `id - n_res_slots`
+// -> slot encoding is shared with the KV/arena paths).  Whole tensors keep the geometry, so a pinned tensor
+// is byte-for-byte today's `pinned` master and its table keeps the single-launch staging branch and the
+// in-place cold read.  Per-expert residency inside a table remains the pool's job (the fallback below).
+// ---------------------------------------------------------------------------------------------
 
+// MemAvailable, not MemFree: the pinned tier is allowed to sit on reclaimable page cache, and the kernel
+// hands page cache over on demand.  Falls back to the CPU device's free memory on a platform without
+// /proc/meminfo.  Returns 0 when nothing can be measured (the caller then refuses to guess).
 size_t host_experts_available_bytes() {
+    size_t out = 0;
+#if !defined(_WIN32)
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f != nullptr) {
+        char line[256];
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            long long kib = -1;
+            if (sscanf(line, "MemAvailable: %lld kB", &kib) == 1 && kib > 0) {
+                out = (size_t) kib * 1024;
+                break;
             }
         }
+        fclose(f);
     }
+#endif
+    if (out == 0) {
+        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        size_t total = 0;
+        if (cpu != nullptr) {
+            ggml_backend_dev_memory(cpu, &out, &total);
         }
     }
+    return out;
 }
 
+// `blk.12.ffn_gate_exps.weight` -> 12, or -1.
 int host_expert_layer_of(const std::string & name) {
+    int layer = -1;
+    if (sscanf(name.c_str(), "blk.%d.", &layer) != 1) {
+        return -1;
     }
+    return layer;
 }
 
+// The placement the loader will actually make for `name` on layer `layer`: the `-ncmoe` tail rule, or an
+// explicit caller pattern (`--cpu-moe`, `--override-tensor exps=CPU`, `-ncmoe` in the forward placement).
+// Mirrors the `create_tensor` override logic, minus the exclusions that can only make it MORE conservative
+// (an excluded tensor that this says is hosted simply keeps the pageable master).
 void llama_model_loader::set_host_experts_umem(bool on) {
+    if (!on || host_experts_umem) {
         return;
     }
+    host_experts_umem = true;
+    // One message, and only when something actually asked for host experts: the placement is
+    // deliberately NOT a silent clamp, because on a shared pool the user's `-ncmoe N` is refused rather
+    // than half-honoured, and the run then uses the device's own memory (the whole pool).
+    if (n_cpu_moe_from_end > 0 || tensor_buft_overrides != nullptr) {
+        // wip/apu-expert-gtt P2: `-lme` is NOT ignored on such a device any more -- it is the size of the
+        // registered GTT expert store.  `MOE_EXPERT_GTT=0` prints the pre-P2 sentence instead, byte for byte.
+        static const bool gtt_on = [] {
+            const char * e = getenv("MOE_EXPERT_GTT");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (gtt_on) {
+            LLAMA_LOG_WARN("%s: this device's memory is a SHARED host/device pool (an integrated GPU), so "
+                           "host-resident MoE experts are refused: the weights and host RAM are one pool, and the "
+                           "expert staging tier is not available there (it would read a page the GPU cannot "
+                           "address).  All expert weights stay on their layer's device; `-ncmoe`/`-cmoe` and "
+                           "a CPU `--override-tensor` for `*_exps.*` are ignored on such a device.  `-lme` is "
+                           "not: it sizes the registered GTT EXPERT STORE (registered host memory the GPU reads "
+                           "in place, spent on the hottest expert tables), and MOE_EXPERT_GTT=0 disables it.\n",
+                           __func__);
         } else {
+            LLAMA_LOG_WARN("%s: this device's memory is a SHARED host/device pool (an integrated GPU), so "
+                           "host-resident MoE experts are refused: the weights and host RAM are one pool, and the "
+                           "expert staging tier is not available there (it would read a page the GPU cannot "
+                           "address).  All expert weights stay on their layer's device; `-ncmoe`/`-cmoe`/`-lme` and "
+                           "a CPU `--override-tensor` for `*_exps.*` are ignored on such a device.\n", __func__);
         }
     }
+    // drop the placement outright, so no `blk.<i>` tail patterns are even built
+    n_cpu_moe_from_end = 0;
 }
 
 bool llama_model_loader::host_expert_selected(const std::string & name, int layer, int n_layer_trunk) const {
     if (host_experts_umem) {
+        return false;   // a shared host/device pool: nothing is hosted (see set_host_experts_umem)
     }
+    if (layer < 0) {
+        return false;
     }
+    if (n_cpu_moe_from_end > 0) {
+        return layer >= n_layer_trunk - n_cpu_moe_from_end && layer < n_layer_trunk;
     }
+    if (tensor_buft_overrides == nullptr) {
+        return false;
     }
+    std::string tensor_name = name;
+    for (const auto * o = tensor_buft_overrides; o->pattern != nullptr; ++o) {
+        if (o->buft != ggml_backend_cpu_buffer_type()) {
             continue;
         }
+        std::regex pattern(o->pattern);
+        if (std::regex_search(tensor_name, pattern)) {
+            return true;
         }
     }
+    return false;
 }
 
 void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
