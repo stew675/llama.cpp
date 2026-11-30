@@ -36,6 +36,7 @@ bool   ggml_cuda_slab_active    (int device);
 // `cudaMalloc`.  When neither endpoint lies in a slab or VMM region, plain memory peer copies stage inside
 // the driver and return true.
 // false => stage the copy through pinned host memory.
+bool   ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes);
 size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device);
 // The slab declined because `work estimate + cache floor` does not fit.  The expert cache must then stream
 // the experts from the host instead of building an arena a wide prefill would have to evict wholesale.

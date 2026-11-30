@@ -162,9 +162,10 @@ struct ggml_cuda_concurrent_event {
                 continue;
             }
 
-            // concurrent streams begin from 1
-            write_ranges[stream - 1].emplace_back(t_start, t_end);
             // concurrent streams live in the reserved branch range
+            GGML_ASSERT(stream >= GGML_CUDA_STREAM_BRANCH_BASE &&
+                        stream <  GGML_CUDA_STREAM_BRANCH_BASE + n_streams);
+            write_ranges[stream - GGML_CUDA_STREAM_BRANCH_BASE].emplace_back(t_start, t_end);
         }
 
         for (int i = 0; i < n_streams; ++i) {
@@ -187,7 +188,7 @@ struct ggml_cuda_concurrent_event {
             // check if this buffer's write data overlaps with another stream's
             std::pair<int64_t, int64_t> data_range = std::make_pair(t_start, t_end);
             for (int i = 0; i < n_streams; ++i) {
-                if (i == stream - 1) {
+                if (i == stream - GGML_CUDA_STREAM_BRANCH_BASE) {
                     continue;
                 }
                 auto it = std::lower_bound(write_ranges[i].begin(), write_ranges[i].end(), data_range);
