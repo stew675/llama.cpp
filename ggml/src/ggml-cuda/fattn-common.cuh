@@ -127,6 +127,17 @@ static __device__ __forceinline__ float fattn_normalize(float value, float rowsu
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
 }
 
+// wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.2/§2.5): what the launcher hands the kernel
+// for this launch's overlapped KV stage, resolved by `ggml_cuda_kv_stage_resolve`.  `n_rows` is already
+// clamped to the launched extent, to the stage allocation and to the SMALLER of the two operands' leads --
+// the spill boundary is per tensor, and a row is only ever staged for both operands or for neither.
+// Empty (nullptr / 0) on every launch with no stage, which is the whole default set.
+struct fattn_kv_stage_t {
+    const char * K = nullptr;
+    const char * V = nullptr;
+    int n_rows = 0;
+};
+
 using fattn_kernel_t = void (*)(
         const float2 * __restrict__ Q,
         const char   * __restrict__ Q_h2,
@@ -162,6 +173,10 @@ using fattn_kernel_t = void (*)(
         // the kernel reads the raw cache itself (V4 / the block-15 amendment).  Always NONE for the
         // tile and vec kernels, which stage whichever type they were compiled for.
         const int kv_native_K, const int kv_native_V,
+        // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the overlapped KV stage -- the device-resident
+        // prefix of each operand the kernel should read instead of the region's own VA (see fattn_kv_row).
+        // Empty on every launch that has no stage; the tile and vec kernels never receive one.
+        const fattn_kv_stage_t kv_stage,
         // wip/fa-stage-chunking (TODO #114): per-row PARTIAL contract.  Non-null = every block
         // publishes its own rows as (unnormalized numerator, max, rowsum) instead of a final value:
         // the no-seam (whole-tile-in-one-block) case writes its meta here, element-major, and the
@@ -280,7 +295,58 @@ struct fattn_kv_native_t {
     int stride_V;
     int type_K;     // fattn_kv_native_type
     int type_V;
+    // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.2/§2.5): the STAGED prefix of the SAME
+    // operand, laid out with the tensor's own strides and rebased by the same (sequence, head) terms as
+    // K/V.  Rows `[0, n_stage)` are a byte copy of the region's spilled leading cells, held on the device
+    // by the launcher's ring; everything else is still read from the region, which is why the bytes -- and
+    // therefore the result -- are identical.  nullptr / 0 is every launch with no stage (the whole default
+    // set) and is exactly the pre-change row arithmetic.
+    const char * K_stage  = nullptr;
+    const char * V_stage  = nullptr;
+    int          n_stage  = 0;
 };
+
+// The one row-fetch indirection the stage adds, used at every KV row fetch the native loaders do.  `i_KV`
+// below `n_stage` is a staged row; the rest read the region's own VA, i.e. today's path.  `n_stage == 0`
+// (every default run) keeps the base unchanged -- one predictable compare, against a 1-2 KiB row read.
+static __device__ __forceinline__ const char * fattn_kv_row(
+        const char * const __restrict__ base, const char * const __restrict__ stage,
+        const int n_stage, const int64_t i_KV) {
+    return (n_stage > 0 && i_KV < n_stage) ? stage : base;
+}
+
+// The per-block stage bases: the same (sequence, head) rebase the native K/V bases take in the MMA kernel,
+// plus the rule that a V which is a VIEW of K shares K's stage (the launcher gives it no ring of its own).
+// Called once per block, never per row.
+static __device__ __forceinline__ fattn_kv_stage_t fattn_kv_stage_rebase(
+        const fattn_kv_stage_t & st, const bool v_is_k_view, const int64_t k_off, const int64_t v_off) {
+    fattn_kv_stage_t out;
+    out.n_rows = st.n_rows;
+    out.K = st.K != nullptr ? st.K + k_off : nullptr;
+    out.V = v_is_k_view ? out.K : (st.V != nullptr ? st.V + v_off : nullptr);
+    return out;
+}
+
+// wip/adaptive-kv-stream-comparison S3: the PREFILL half of the stage, a kill switch of its own.  `LLAMA_KV_STAGE=0`
+// disables the whole stage (S2 decode + S3 prefill), which cannot separate the two arms: this variable exists so a
+// prefill change is measured with the decode stage still on.  Default ON (the delivery's default-on policy).
+static inline bool kv_stage_prefill_on() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_KV_STAGE_PREFILL");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// wip/adaptive-kv-stream-comparison S3: how many leading ROWS of operand `t` the device stage holds, 0 when it
+// holds none.  The ring stages one stream's prefix (the region declines a multi-stream cache, DESIGN §9.3), so a
+// tensor with more than one sequence stream takes the whole-range convert, exactly as before this change.
+static inline int64_t kv_stage_ns(const ggml_tensor * t, const char * stage, int64_t n_rows) {
+    if (stage == nullptr || t == nullptr || t->ne[3] != 1 || n_rows <= 0) {
+        return 0;
+    }
+    return std::min<int64_t>(n_rows, t->ne[1]);
+}
 
 // Dequantize the GGML_CUDA_FA_Q8_CHUNK elements starting at element `el` of a q8_0 row into
 // GGML_CUDA_FA_Q8_CHUNK/2 half2.  `el` must be a multiple of GGML_CUDA_FA_Q8_CHUNK so the chunk
@@ -2564,6 +2630,27 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
+    // wip/adaptive-kv-stream-comparison S3 (DESIGN §4 S3): PREFILL reads the stage too.
+    //
+    // At prefill neither operand is native (`native_width` is false above the 8-row band), so the launcher converts
+    // the whole K/V prefix into the F16 arena -- and that convert reads the region's own VA, i.e. the spill, over
+    // PCIe, unhidden, from a kernel.  The stage already holds a byte copy of the region's spilled PREFIX (filled
+    // from the pinned mirror by the copy engine, one KV layer ahead), and it is laid out with the tensor's own
+    // strides, so it is a drop-in source for rows [0, n_stage) and the convert is two calls per plane with
+    // adjusted ne[1] -- no new kernel, no new layout.
+    //
+    // `begin` is called HERE rather than just before the launch because the convert below READS the slot: the wait
+    // it enqueues must precede the convert, not just the kernel.  The overlap is unchanged -- the slot's fill was
+    // issued at the previous FA layer's `end` -- so the wait is normally already satisfied.  A launch that reads
+    // an operand NATIVELY keeps its `begin` at the launch (below), where the wait belongs.
+    fattn_kv_stage_t kv_stage;
+    bool kv_staged = false;
+    const bool stage_prefill = !chunk && (stage_K || stage_V) && kv_stage_prefill_on();
+    if (stage_prefill) {
+        kv_staged = ggml_cuda_kv_stage_begin(ctx, K->data, V_is_K_view ? K->data : V->data,
+                                             n_kv_cols, &kv_stage.K, &kv_stage.V, &kv_stage.n_rows);
+    }
+
     if (need_f16_K && K->type != GGML_TYPE_F16 && !use_native_K && !chunk) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
@@ -2575,7 +2662,7 @@ void launch_fattn(
             GGML_ASSERT(f16_extra.K != 0);
             K_f16 = (half *) f16_extra.K;
         }
-        if (ggml_is_contiguously_allocated(K)) {
+        if (ggml_is_contiguously_allocated(K) && kv_stage_ns(K, kv_staged ? kv_stage.K : nullptr, kv_stage.n_rows) == 0) {
             to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
             to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
 
@@ -2583,12 +2670,35 @@ void launch_fattn(
             nb12 = nb12*bs*sizeof(half)/ts;
             nb13 = nb13*bs*sizeof(half)/ts;
         } else {
+            // Per (head, stream) PLANE, and within a plane one call per span: rows [0, n_stage) from the device
+            // stage, rows [n_stage, ne1) from the region.  The stage holds the region's bytes verbatim for the
+            // staged prefix (the copy engine copies `lead_rows * nb1` per stream), so both spans take the SAME
+            // source strides and only the base and the row count differ.  The arena is dense, so a plane's rows
+            // start at `y`, and the second span starts `n_stage` rows in.
             GGML_ASSERT(K->nb[0] == ts);
             to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
+            GGML_ASSERT(to_fp16 != nullptr);
             const int64_t s01 = nb11 / ts;
             const int64_t s02 = nb12 / ts;
             const int64_t s03 = nb13 / ts;
-            to_fp16(K_data, K_f16, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
+            const int64_t ns  = kv_stage_ns(K, kv_staged ? kv_stage.K : nullptr, kv_stage.n_rows);
+            const int64_t ne0 = K->ne[0], ne1 = K->ne[1], ne2 = K->ne[2], ne3 = K->ne[3];
+            for (int64_t i3 = 0; i3 < ne3; ++i3) {
+                for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                    half * y = K_f16 + (size_t) ((i3*ne2 + i2)*ne1*ne0);
+                    const char * xr = (const char *) K->data + i3*K->nb[3] + i2*K->nb[2];
+                    if (ns > 0) {
+                        // the staged prefix: same offsets inside the row, so the plane base is the stage base
+                        // plus the head's offset within the row (`nb2`), which stays inside the staged span
+                        const char * xs = kv_stage.K + i3*K->nb[3] + i2*K->nb[2];
+                        to_fp16(xs, y, ne0, ns, 1, 1, s01, s02, s03, main_stream);
+                    }
+                    if (ns < ne1) {
+                        to_fp16(xr + (size_t) ns*K->nb[1], y + (size_t) ns*ne0, ne0, ne1 - ns, 1, 1,
+                                s01, s02, s03, main_stream);
+                    }
+                }
+            }
 
             nb11 = K->ne[0] * sizeof(half);
             nb12 = K->ne[1] * nb11;
@@ -2614,7 +2724,7 @@ void launch_fattn(
                 GGML_ASSERT(f16_extra.V != 0);
                 V_f16 = (half *) f16_extra.V;
             }
-            if (ggml_is_contiguously_allocated(V)) {
+            if (ggml_is_contiguously_allocated(V) && kv_stage_ns(V, kv_staged ? kv_stage.V : nullptr, kv_stage.n_rows) == 0) {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                 to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
                 V_data = (char *) V_f16;
@@ -2623,12 +2733,29 @@ void launch_fattn(
                 nb22 = nb22*bs*sizeof(half)/ts;
                 nb23 = nb23*bs*sizeof(half)/ts;
             } else {
+                // Same two-span split as K above (S3): [0, n_stage) from the stage, [n_stage, ne1) from the region.
                 GGML_ASSERT(V->nb[0] == ts);
                 to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
+                GGML_ASSERT(to_fp16 != nullptr);
                 const int64_t s01 = nb21 / ts;
                 const int64_t s02 = nb22 / ts;
                 const int64_t s03 = nb23 / ts;
-                to_fp16(V_data, V_f16, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
+                const int64_t ns  = kv_stage_ns(V, kv_staged ? kv_stage.V : nullptr, kv_stage.n_rows);
+                const int64_t ne0 = V->ne[0], ne1 = V->ne[1], ne2 = V->ne[2], ne3 = V->ne[3];
+                for (int64_t i3 = 0; i3 < ne3; ++i3) {
+                    for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                        half * y = V_f16 + (size_t) ((i3*ne2 + i2)*ne1*ne0);
+                        const char * xr = (const char *) V->data + i3*V->nb[3] + i2*V->nb[2];
+                        if (ns > 0) {
+                            const char * xs = kv_stage.V + i3*V->nb[3] + i2*V->nb[2];
+                            to_fp16(xs, y, ne0, ns, 1, 1, s01, s02, s03, main_stream);
+                        }
+                        if (ns < ne1) {
+                            to_fp16(xr + (size_t) ns*V->nb[1], y + (size_t) ns*ne0, ne0, ne1 - ns, 1, 1,
+                                    s01, s02, s03, main_stream);
+                        }
+                    }
+                }
 
                 nb21 = V->ne[0] * sizeof(half);
                 nb22 = V->ne[1] * nb21;
@@ -3192,6 +3319,9 @@ void launch_fattn(
                 tok_lo   ? ((const int *) tok_lo  ->data) : nullptr,
                 tok_hi   ? ((const int *) tok_hi  ->data) : nullptr,
                 FATTN_KV_NATIVE_NONE, FATTN_KV_NATIVE_NONE,
+                // A chunked launch reads its own F16 slot ring (K_slot/V_slot above), so it carries no
+                // overlapped stage -- the operands it reads are not the region's rows.
+                fattn_kv_stage_t{},
                 part_meta, (int) k0,
                 // wip/fa-stage-chunking is MMA-prefill only and an indexed-bias op is dispatched to the
                 // tile or vec kernel (fused bias the MMA kernel does not implement), so a chunked launch
@@ -3213,6 +3343,59 @@ void launch_fattn(
         ggml_cuda_kernel_launch(flash_attn_chunk_finalize, lp_fin, fbuf[0], mbuf[0], (float *) KQV->data, DV_q);
         CUDA_CHECK(cudaGetLastError());
         return;
+    }
+
+    // wip/adaptive-kv-stream-comparison S3 (a DIAGNOSTIC, default off): the launch side of the stage's engagement
+    // question -- every input the predicate below reads, so a launch that does not engage can be explained instead
+    // of guessed.  `GGML_CUDA_FA_STAGE_PROBE=1`, capped, and it changes no decision.
+    static const bool stage_probe_on = getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr;
+    if (stage_probe_on) {
+        // One line per DISTINCT decision shape (not per launch): a prefill graph is ~48 identical launches, so a
+        // count-based cap shows only the reserve graphs.  A new (n_q, n_kv, sparse, native, need_f16, stage_ok)
+        // tuple is the only thing worth a line.
+        static int64_t keys[24][6] = {};
+        static int n_keys = 0;
+        const int64_t key[6] = { Q->ne[1], n_kv_cols, (int64_t) use_sparse, (int64_t) native_width,
+                                 (int64_t) need_f16_K, (int64_t) stage_ok };
+        bool fresh = true;
+        for (int k = 0; k < n_keys; ++k) {
+            if (memcmp(keys[k], key, sizeof(key)) == 0) { fresh = false; break; }
+        }
+        if (fresh && n_keys < 24) {
+            memcpy(keys[n_keys++], key, sizeof(key));
+            {
+            GGML_LOG_INFO("%s: fa-probe launch n_q=%lld n_kv_cols=%lld sparse=%d native_width=%d need_f16=%d/%d "
+                          "kv_native=%d/%d cap=%d/%d stage_ok=%d stage_cap=%d/%d use_native=%d/%d "
+                          "-> engage=%d\n", __func__,
+                          (long long) Q->ne[1], (long long) n_kv_cols, (int) use_sparse, (int) native_width,
+                          (int) need_f16_K, (int) need_f16_V, kv_native_K, kv_native_V,
+                          kv_native_cap_K, kv_native_cap_V, (int) stage_ok, (int) stage_cap_K, (int) stage_cap_V,
+                          (int) use_native_K, (int) use_native_V,
+                          (int) (kv_native_kernel_K != FATTN_KV_NATIVE_NONE || kv_native_kernel_V != FATTN_KV_NATIVE_NONE));
+            }
+        }
+    }
+
+    // wip/adaptive-kv-stream-comparison (DESIGN §2.2/§2.5): the overlapped KV stage.  `begin` is deliberately
+    // the LAST host work before the launch: it enqueues the compute stream's wait for this slot's fill, and
+    // anything enqueued between that wait and the kernel would be ordered behind the fill too.  It declines --
+    // empty, n_stage 0 -- on every launch that has no stage (every default run), on an operand the launcher
+    // staged into the F16 arena (an arena read has no region rows to stage), and on any refusal inside.
+    // Two launches can read a stage, and they read it in different places:
+    //   * NATIVE (the <= 8-row decode/verify band): the KERNEL reads the staged rows through `fattn_kv_row`, so
+    //     `begin` belongs here, last before the launch.
+    //   * F16-STAGED (prefill): the LAUNCHER's whole-prefix convert reads the staged rows, so `begin` was called
+    //     above, before the convert (S3).  Filling a ring for such a launch used to be pure PCIe traffic -- that is
+    //     why it was declined from S2 until S3 taught the convert to read the stage -- and it is now the whole
+    //     point: the convert's host reads become copy-engine fills that overlap with the previous layer's compute.
+    // The stage was already begun ABOVE when this launch F16-stages (prefill, S3), because the convert reads it.
+    // Only a launch that reads an operand NATIVELY begins here, which is where the wait belongs: it must be the
+    // last host work before the launch, or anything enqueued between the wait and the kernel queues behind the
+    // fill.  The two cases are mutually exclusive (`use_native_*` and `stage_*` cannot both be true).
+    if (!stage_prefill) {
+        kv_staged = (kv_native_kernel_K != FATTN_KV_NATIVE_NONE || kv_native_kernel_V != FATTN_KV_NATIVE_NONE) &&
+            ggml_cuda_kv_stage_begin(ctx, K->data, V_is_K_view ? K->data : V->data,
+                                     n_kv_cols, &kv_stage.K, &kv_stage.V, &kv_stage.n_rows);
     }
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
@@ -3242,6 +3425,7 @@ void launch_fattn(
         tok_lo   ? (const int *) tok_lo  ->data : nullptr,
         tok_hi   ? (const int *) tok_hi  ->data : nullptr,
         kv_native_kernel_K, kv_native_kernel_V,
+        kv_stage,
         // wip/fa-stage-chunking: the whole-prefix launch keeps the shipping (final, normalized)
         // contract; only the chunk loop above uses the partial one.
         nullptr, 0,
@@ -3252,6 +3436,13 @@ void launch_fattn(
                            has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0}
     );
     CUDA_CHECK(cudaGetLastError());
+
+    // The slot is read as of NOW: mark it consumed and issue the fill for the NEXT KV layer, so it has the
+    // whole gap between two FA layers to land (DESIGN §2.2 step 4).  Nothing waits on the copy engine from
+    // inside a kernel, so there is no cycle.
+    if (kv_staged) {
+        ggml_cuda_kv_stage_end(ctx);
+    }
 
     if (stream_k) {
         const int nblocks_launched = (int)(blocks_num.x * blocks_num.y); // 2-D only in the band

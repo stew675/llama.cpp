@@ -420,6 +420,35 @@ llama_kv_region_grow_fn llama_kv_region_grow_hook() {
     return fn;
 }
 
+// wip/adaptive-kv-stream-comparison (DESIGN §2.5): the overlapped KV stage's declare hook, resolved exactly like
+// the grow hook above.  It is null on a build whose backend does not export it, and on a cache that is not
+// windowed the caller never asks (llama_memory_context_i::kv_stage_active).
+llama_kv_stage_declare_fn llama_kv_stage_declare_hook() {
+    static llama_kv_stage_declare_fn fn = nullptr;
+    static bool done = false;
+    if (!done) {
+        done = true;
+        if (llama_kv_region_enabled()) {
+            for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+                ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+                fn = (llama_kv_stage_declare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_stage_declare");
+                if (fn != nullptr) {
+                    break;
+                }
+            }
+        }
+    }
+    return fn;
+}
+
+bool llama_kv_cache::kv_stage_active() const {
+    // The overlapped stage needs a window that actually SPILLS: `kv_region` is set only where the per-layer region
+    // buft was taken (a refused buft, `-nkvo` and `GGML_HIP_NO_VMM=0` all leave it false) and `kv_resident_cells`
+    // is the window itself.  The attendance POOL is not covered -- its fills are indexed-page DMAs inside a resolve
+    // node, not a prefix (DESIGN §9.5) -- and under a tensor split the backend declines at the declare hook.
+    return kv_region && kv_resident_cells != 0 && !has_kv_pool();
+}
+
 // TODO #123: the attendance pool's pinned host mirror grows with the cell watermark too.
 llama_kv_pool_grow_fn llama_kv_pool_mirror_grow_hook() {
     static llama_kv_pool_grow_fn fn = nullptr;
@@ -950,6 +979,11 @@ void llama_kv_cache::grow_regions(uint32_t n_kv, uint32_t n_kv_used) const {
 
 bool llama_kv_cache_context::is_streaming(uint32_t n_kv_asked) const {
     return kv->is_streaming(n_kv_asked);
+}
+
+
+bool llama_kv_cache_context::kv_stage_active() const {
+    return kv->kv_stage_active();
 }
 
 

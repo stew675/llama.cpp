@@ -215,6 +215,11 @@ public:
     // sparse QSA decode, a resident one the dense arm; wip/kv-residency/B1-STRATA-PLAN.md §3.2).
     bool is_streaming(uint32_t n_kv) const;
 
+    // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): this cache is WINDOWED, so a spilled
+    // prefix can be prefetched into a device staging ring.  False for every cache that is not windowed (and for
+    // an active attendance pool), so the graph's declare hook is unreachable on a default run.
+    bool kv_stage_active() const;
+
     // wip/kv-residency (TODO #118) B-A: the ATTENDANCE POOL.
     //
     // The attention KV is kept twice: the MIRROR (`layers[].k`/`v`, pinned host memory, authoritative and
@@ -635,6 +640,9 @@ public:
 
     // wip/kv-residency (TODO #118) B2: see llama_kv_cache::is_streaming
     bool is_streaming(uint32_t n_kv_asked) const;
+
+    // wip/adaptive-kv-stream-comparison: this cache is windowed, so its spill can be staged (§2.5)
+    bool kv_stage_active() const override;
 
     // wip/kv-residency (TODO #118) B-A: see llama_kv_cache::has_kv_pool
     bool has_kv_pool() const;

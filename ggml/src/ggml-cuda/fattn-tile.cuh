@@ -1134,6 +1134,8 @@ static __global__ void flash_attn_tile(
                             // per-cell visibility state, read instead of the packed mask when present.
                             const int * cell_pos_ptr, const int * tok_lo_ptr, const int * tok_hi_ptr,
                             const int, const int,
+                            // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.
+                            const fattn_kv_stage_t,
                             // wip/fa-stage-chunking (TODO #114): the per-row partial contract is
                             // MMA-prefill only; the tile kernel keeps its single whole-prefix launch.
                             float2 *, const int,

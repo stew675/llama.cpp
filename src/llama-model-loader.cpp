@@ -15,6 +15,68 @@
 #include <future>
 #include <regex>
 #include <unordered_set>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+#include <cerrno>
+
+// wip/adaptive-kv-stream-comparison S3.8 -- EXPERIMENT, default OFF (HANDOVER-LOADMODE.md §4).
+//
+// The maintainer's proposal, as an arm: a non-mmap load mode (`none`, `dio`, `mlock`) should read the weights
+// into buffers WE own -- anonymous `mmap` + `MADV_HUGEPAGE` + `mlock`, page-aligned (which `O_DIRECT` needs
+// anyway) -- instead of the two shapes it uses today: a per-tensor `malloc`'d staging buffer from
+// `ggml_backend_cpu_buffer_type()` (the `dio`/sync path), and the driver's `hipHostMalloc` upload ring (the
+// `none` async-upload path).  `-lm mmap` keeps doing what it does: a file mapping of the GGUF.
+//
+// Why it is worth an arm and not a fix: the load-mode A/B's loss is a *copy-overlap* defect (PROGRESS.md
+// §S3.8), and its two cheapest explanations are already excluded -- the model buffers' placement
+// (`LLAMA_DEVICE_INPUT=1` leaves no host model buffer in either mode and the split survives) and the process's
+// page fingerprint (RSS/VmLck/VmPin/THP/GTT/VRAM equal to the kilobyte).  What remains is the HISTORY of the
+// host pages the loader touched, which is exactly what this arm changes.
+//
+// ONE confound, stated up front: with the arm on the async-upload ring is not built (it needs a
+// device-accessible pinned buffer, i.e. the driver's pool, which is what we are avoiding), so the arm also gives
+// up the load-time overlap.  That is a load-time cost, not a decode-time one; if the arm moves the decode rate,
+// the follow-up is to give the ring the same treatment through `hipHostRegister`.
+static bool llama_load_anon_mlock() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_LOAD_ANON_MLOCK");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static void * llama_load_anon_alloc(size_t n) {
+#if defined(__linux__)
+    void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        return nullptr;
+    }
+    (void) madvise(p, n, MADV_HUGEPAGE);   // best effort
+    if (mlock(p, n) != 0) {
+        // not fatal: the buffer is still readable and writable, it is just reclaimable
+        LLAMA_LOG_WARN("%s: could not mlock the %.2f MiB anon staging buffer (%s); the arm continues with an "
+                       "unlocked buffer\n", __func__, (double) n / 1048576.0, strerror(errno));
+    }
+    return p;
+#else
+    (void) n;
+    return nullptr;
+#endif
+}
+
+static void llama_load_anon_free(void * p, size_t n) {
+    if (p == nullptr) {
+        return;
+    }
+#if defined(__linux__)
+    (void) munlock(p, n);
+    (void) munmap(p, n);
+#else
+    (void) n;
+    (void) p;
+#endif
+}
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -2137,6 +2199,11 @@ bool llama_model_loader::load_all_data(
         if (use_mmap || check_tensors) {
             return nullptr;
         }
+        if (llama_load_anon_mlock()) {
+            LLAMA_LOG_DEBUG("%s: LLAMA_LOAD_ANON_MLOCK: the staging path is used and the async upload ring is not "
+                            "built (it needs the driver's pinned pool, which is what this arm avoids)\n", func);
+            return nullptr;
+        }
         // When not using mmaped io use async uploads from pinned memory to GPU memory.
         // First determine if the backend supports the necessary features for async uploads.
         auto * buf = bufs.empty() ? nullptr : bufs[0];
@@ -2265,6 +2332,8 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+    // LLAMA_LOAD_ANON_MLOCK's staging block (declared here so it outlives the tensor loop)
+    struct { void * p = nullptr; size_t n = 0; } anon_stage;
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -2454,16 +2523,32 @@ bool llama_model_loader::load_all_data(
                     const size_t buf_size       = read_size + align - 1;
 
                     // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
-                    const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
-                    if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
-                        // free the old buffer first, so only one is alive
-                        read_buf.reset();
-                        read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
-                        if (!read_buf) {
-                            throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+                    void * stage_base = nullptr;
+                    if (llama_load_anon_mlock()) {
+                        // LLAMA_LOAD_ANON_MLOCK: OUR anon+THP+mlock buffer, page-aligned (what O_DIRECT needs)
+                        if (anon_stage.n < buf_size || anon_stage.n > 2*buf_size) {
+                            llama_load_anon_free(anon_stage.p, anon_stage.n);
+                            anon_stage.p = llama_load_anon_alloc(buf_size);
+                            anon_stage.n = buf_size;
+                            if (anon_stage.p == nullptr) {
+                                throw std::runtime_error(format("failed to allocate a %zu-byte anon staging buffer",
+                                                                buf_size));
+                            }
                         }
+                        stage_base = anon_stage.p;
+                    } else {
+                        const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+                        if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
+                            // free the old buffer first, so only one is alive
+                            read_buf.reset();
+                            read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+                            if (!read_buf) {
+                                throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+                            }
+                        }
+                        stage_base = ggml_backend_buffer_get_base(read_buf.get());
                     }
-                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
+                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) stage_base, align);
                     file->seek(aligned_offset, SEEK_SET);
                     file->read_raw_unsafe(read_dst, read_size);
 
@@ -2501,6 +2586,8 @@ bool llama_model_loader::load_all_data(
 
         size_done += n_size;
     }
+
+    llama_load_anon_free(anon_stage.p, anon_stage.n);
 
     // free temporary resources used for async uploads
     for (auto * event : events) {

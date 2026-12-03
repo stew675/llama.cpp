@@ -1270,9 +1270,52 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 thread_local ggml_cuda_fa_had_req ggml_cuda_fa_had;
 
+// wip/adaptive-kv-stream-comparison S3 (a DIAGNOSTIC, default off): why did the overlapped KV stage NOT engage
+// on this op?  `GGML_CUDA_FA_STAGE_PROBE=1` prints one line per FLASH_ATTN_EXT launch (capped) naming the chosen
+// kernel family and every operand that decides whether the launcher can read the cache natively -- which is the
+// precondition for the stage.  It measures and reports; it changes no decision.
+static const char * ggml_cuda_fa_probe_kernel_name(best_fattn_kernel k) {
+    switch (k) {
+        case BEST_FATTN_KERNEL_NONE:   return "NONE";
+        case BEST_FATTN_KERNEL_TILE:   return "TILE";
+        case BEST_FATTN_KERNEL_VEC:    return "VEC";
+        case BEST_FATTN_KERNEL_MMA_F16:return "MMA_F16";
+    }
+    return "?";
+}
+
+static void ggml_cuda_fa_stage_probe(const ggml_tensor * dst, best_fattn_kernel kernel) {
+    static const bool on = getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr;
+    if (!on) {
+        return;
+    }
+    static int64_t n = 0;
+    if (n++ >= 160) {
+        return;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    GGML_LOG_INFO("%s: fa-probe dispatch #%lld kernel=%s Qne=[%lld,%lld,%lld,%lld] Kne=[%lld,%lld,%lld,%lld] "
+                  "dstne=[%lld,%lld] dkq=%lld dv=%lld n_head=%lld n_head_kv=%lld "
+                  "gqa=%lld tK=%s tV=%s mask=%d derived=%d kv_rows=%d natK=%d natV=%d\n", __func__, (long long) n,
+                  ggml_cuda_fa_probe_kernel_name(kernel),
+                  (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3],
+                  (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], (long long) K->ne[3],
+                  (long long) dst->ne[0], (long long) dst->ne[1],
+                  (long long) Q->ne[0], (long long) V->ne[0], (long long) Q->ne[2], (long long) K->ne[2],
+                  K->ne[2] != 0 ? (long long) (Q->ne[2] / K->ne[2]) : 0,
+                  ggml_type_name(K->type), ggml_type_name(V->type),
+                  (int) (dst->src[3] != nullptr), (int) (dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] != nullptr),
+                  (int) (dst->src[5] != nullptr),
+                  ggml_cuda_fattn_kv_native_type(K), ggml_cuda_fattn_kv_native_type(V));
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+    const best_fattn_kernel probe_kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+    ggml_cuda_fa_stage_probe(dst, probe_kernel);
+    switch (probe_kernel) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:

@@ -48,6 +48,15 @@ llama_kv_spill_cost         llama_kv_region_spill_cost  (const llama_model & mod
 llama_kv_region_grow_fn     llama_kv_region_grow_hook        (void);
 llama_kv_pool_grow_fn       llama_kv_pool_mirror_grow_hook   (void);
 
+// wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): the overlapped KV stage's DECLARE hook.
+// `build_attn` calls it once per attention layer, right after the layer's K/V views are made, so the backend can
+// map those view pointers to the region tensors that back them and cycle a staging ring on the layer ordinal.
+// `cache` is the llama memory context (an opaque per-cache key); a provider that cannot stage simply does not
+// export the proc address, and the hook resolves to nullptr.
+typedef bool (*llama_kv_stage_declare_fn)(ggml_backend_buffer_t buf, const void * cache, int32_t il,
+        const void * k_data, const void * v_data);
+llama_kv_stage_declare_fn   llama_kv_stage_declare_hook      (void);
+
 // The region PROBE (`llama_kv_region_set_probe`): true while the provider is being asked whether a device can
 // host a window, so the cache can print what it found instead of silently falling back.  Shared state, one
 // process (the provider is one per process).
