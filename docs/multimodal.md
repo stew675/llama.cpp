@@ -16,6 +16,8 @@ To enable it, you can use one of the 2 methods below:
 
 By default, multimodal projector will be offloaded to GPU. To disable this, add `--no-mmproj-offload`
 
+To save VRAM without encoding on the CPU, add `--mmproj-host-weights`: the projector's weights stay in system memory and are uploaded while the GPU encodes. This helps with large projectors; with a small one the extra buffers can cost more VRAM than the weights.
+
 For example:
 
 ```sh

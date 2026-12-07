@@ -122,12 +122,21 @@ static bool expect_context_not_null(const enum handcrafted_file_type hft) {
 
 typedef std::pair<enum ggml_type, std::array<int64_t, GGML_MAX_DIMS>> tensor_config_t;
 
+// GGML_TYPE_Q4_K_STRIPS exists in memory only and the GGUF loader refuses it (delivery r730).
+static enum ggml_type random_gguf_type(std::mt19937 & rng) {
+    enum ggml_type t = ggml_type(rng() % GGML_TYPE_COUNT);
+    while (t == GGML_TYPE_Q4_K_STRIPS) {
+        t = ggml_type(rng() % GGML_TYPE_COUNT);
+    }
+    return t;
+}
+
 static std::vector<tensor_config_t> get_tensor_configs(std::mt19937 & rng) {
     std::vector<tensor_config_t> tensor_configs;
     tensor_configs.reserve(100);
 
     for (int i = 0; i < 100; ++i) {
-        const enum ggml_type type = ggml_type(rng() % GGML_TYPE_COUNT);
+        const enum ggml_type type = random_gguf_type(rng);
         if (ggml_type_size(type) == 0) {
             continue;
         }
@@ -1006,7 +1015,7 @@ static struct random_gguf_context_result get_random_gguf_context(ggml_backend_t 
 
     for (int i = 0; i < 256; ++i) {
         const std::string name = "my_tensor_" + std::to_string(i);
-        const enum ggml_type type = ggml_type(rng() % GGML_TYPE_COUNT);
+        const enum ggml_type type = random_gguf_type(rng);
         const size_t type_size = ggml_type_size(type);
 
         if (type_size == 0) {
