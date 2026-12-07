@@ -193,7 +193,11 @@ llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")
 # Phase 1 Pageable-RAM AVX2/scalar CPU-miss expert pool planner, exact kernels, and concurrency
 # tests (MOE_CPU_MISS_POOL, opt-in default OFF; PR #645): CPU-only, Release-active, no model/GPU needed.
 llama_build_and_test(test-moe-cpu-pool.cpp LABEL "main behavior")
+llama_build_and_test(test-moe-cpu-pool-oracle.cpp LABEL "main behavior")
+target_include_directories(test-moe-cpu-pool-oracle PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
+llama_build_and_test(test-moe-event-lifetime.cpp LABEL "main behavior")
+llama_build_and_test(test-moe-cpu-ids-init.cpp LABEL "main behavior")
 # draft-aware -sm layer fit balance helper (PR #627): CPU-only, no model/GPU needed.
 llama_build_and_test(test-fit-draft-balance.cpp LABEL "main behavior")
 # scheduler prefill MoE up+gate split-merge decision table (PR #622, default ON with
@@ -202,6 +206,8 @@ llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
 # MTP draft device h ping-pong / exact greedy argmax helpers + graph-cache LRU policy
 # (PR #623): CPU-only, no model/GPU needed.
 llama_build_and_test(test-mtp-helpers.cpp LABEL "main behavior")
+# multi-stream QSA query stripping policy + non-contiguous view stride oracle: CPU-only, no GPU needed.
+llama_build_and_test(test-qsa-multistream-strip.cpp LABEL "main behavior")
 # RDNA4 exact INT8-WMMA Q5_0 / Q8_0 routed-expert unpacking and dot/SwiGLU oracle: CPU-only, no model/GPU needed.
 llama_build_and_test(test-moe-kq-i8-q50-q80.cpp LABEL "main behavior")
 # RDNA4 GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN admission & block partitioning plan:
@@ -376,9 +382,11 @@ llama_test_cmd(python3
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
+llama_build_and_test(test-model-scan.cpp     LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 # debug tool for chat template differential analysis (not registered as a test, run it manually)
 llama_build(test-chat-analysis.cpp)
 llama_build_and_test(test-log.cpp  LABEL behavior)
+llama_build_and_test(test-server-utf8-token-obs.cpp LABEL "main behavior")
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp
@@ -450,6 +458,8 @@ llama_build(test-backend-ops/main.cpp
 llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
 unset(LLAMA_TEST_NAME)
 llama_build(test-backend-allreduce.cpp LINK ggml)
+# op-level oracle for the in-memory Q4_K strips weight type (run by gate-q4k-strips.sh; self-skips off RDNA3_0)
+llama_build(test-q4k-strips.cpp LINK ggml)
 
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
@@ -525,6 +535,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
     llama_build_and_test(test-backend-meta-plan.cpp LINK ggml)
     llama_build_and_test(test-sched-nosplit.cpp LINK ggml)
+    llama_build_and_test(test-sched-step3-gather.cpp LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

@@ -72,12 +72,12 @@ static bool diffusion_step_callback(int32_t             step,
     return true;
 }
 
-static std::string format_input_text(const std::string & prompt, const std::string & system_prompt, bool use_chat_template, llama_model * model) {
+static std::string format_input_text(const std::string & prompt, const std::string & system_prompt, bool use_chat_template, llama_model * model, const common_chat_scan_params & scan) {
     if (!use_chat_template) {
         return prompt;
     }
 
-    auto chat_templates = common_chat_templates_init(model, "");
+    auto chat_templates = common_chat_templates_init(model, "", "", "", scan);
     common_chat_templates_inputs inputs;
     common_chat_msg system_msg;
 
@@ -152,7 +152,7 @@ int main(int argc, char ** argv) {
 
     const llama_vocab * vocab            = llama_model_get_vocab(model);
 
-    std::string         formatted_prompt = format_input_text(params.prompt, params.system_prompt, params.enable_chat_template, model);
+    std::string         formatted_prompt = format_input_text(params.prompt, params.system_prompt, params.enable_chat_template, model, common_chat_scan_params_from(params));
 
     std::vector<llama_token> input_tokens = common_tokenize(vocab,
                                                             formatted_prompt,
