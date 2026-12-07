@@ -57,6 +57,8 @@ bool cb_same(const ggml_tensor * a, const ggml_tensor * b) {
 // byte span touched by a (possibly strided) view
 void cb_span(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
     lo = (uintptr_t) t->data;
+    size_t last = 0;
+    for (int k = 0; k < 4; ++k) last += (size_t) (t->ne[k] - 1) * t->nb[k];
     hi = lo + last + ggml_type_size(t->type);
 }
 

@@ -59,8 +59,18 @@ void ggml_backend_cuda_stage_release(ggml_backend_t backend, int slot) {
     cuda_ctx->h2d_stage_release(slot);
 }
 
+void * ggml_backend_cuda_stage_buffer(ggml_backend_t backend, int slot, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
+    return cuda_ctx->h2d_stage_buffer(slot, size);
+}
+
+// MoE expert cache: whole-table staging from the cache arena.  Fills the ring slot from the immutable
+// prefill residency snapshot (an arena slot for a resident expert, the pinned host master for the rest),
+// so only the non-resident experts cross PCIe; declines (false) when the table is not
+// cache-managed/usable, so the caller falls back to the plain upload.  Kill switch
+// `GGML_MOE_CACHE_STAGE=0`.  The deferred (in-place) read of the r36 design is not used: `defer` is
+// ignored and the destination is always filled.
 static bool ggml_backend_cuda_stage_from_cache(ggml_backend_cuda_context * cuda_ctx, const void * src, size_t offset,
         size_t width, size_t stride_src, size_t n_copies, void * dst, ggml_backend_event_t ev, bool defer) {
     GGML_UNUSED(defer);
@@ -92,7 +102,9 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
     // filling the slot from the arena + the pinned host pool -- so a pooled table is staged without a
     // pageable transfer.  The plain fallback below (a 1-D pageable H2D) stays for a table the cache does
     // not manage; it is legal, only slower.
+    if (ggml_backend_cuda_stage_from_cache(cuda_ctx, data, 0, size, size, 1, dst, ev, /*defer =*/ true)) {
         return;
+    }
     cudaStream_t s = cuda_ctx->copy_stream();
     // wip/host-expert-master-drop (TODO #55): a POOL-BACKED host expert master is PAGEABLE, and a pageable
     // `cudaMemcpyAsync` is staged through a shared internal bounce (back-to-back copies tear -- measured as
@@ -104,8 +116,15 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
         CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
         return;
     }
+    if (ops->source_pageable != nullptr && ops->source_pageable(data)) {
         static bool warned = false;
+        if (!warned) {
             warned = true;
+            GGML_LOG_WARN("%s: a pool-backed host expert master is being uploaded with a PAGEABLE copy "
+                          "(%zu bytes); this is slow and may tear -- please report\n", __func__, size);
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(dst, data, size, cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
 }
 
@@ -130,6 +149,7 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
     if (src_pinned && ops->source_pageable != nullptr && ops->source_pageable(src)) {
         src_pinned = false;
     }
+    const size_t total = width * n_copies;                 // the device's compacted slice
     void * dst = cuda_ctx->h2d_stage_buffer(slot, total);
     if (dst == nullptr) {
         return false;
@@ -162,12 +182,15 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
         }
         // the pinned slot may still be read by the copy that last targeted this ring slot
         CUDA_CHECK(cudaEventSynchronize(cuda_ctx->h2d_pin_ev[slot]));
+        for (size_t i = 0; i < n_copies; ++i) {
             memcpy((char *) pin + i*width, (const char *) src + offset + i*stride_src, width);
+        }
         CUDA_CHECK(cudaMemcpyAsync(dst, pin, total, cudaMemcpyHostToDevice, s));
         CUDA_CHECK(cudaEventRecord(cuda_ctx->h2d_pin_ev[slot], s));
     } else {
         // stage the whole contiguous range, then pick this device's `width`-byte block out of every
         // `stride_src` (the F2D compaction runs on the copy stream, so it hides with the H2D)
+        const size_t whole = stride_src * n_copies;
         void * scratch = cuda_ctx->h2d_scratch(whole);
         if (scratch == nullptr) {
             return false;
@@ -185,8 +208,14 @@ void ggml_backend_cuda_stage_wait(ggml_backend_t backend, ggml_backend_event_t e
     CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->copy_stream(), (cudaEvent_t) ev->context, 0));
 }
 
+void ggml_backend_cuda_stage_d2d(ggml_backend_t backend, void * dst, const void * src, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
+    CUDA_CHECK(cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+}
+
+// The per-device H2D calibration cache.  File scope (not function statics) so the read-only peek below can share
+// it: a link-dependent policy asks "what does THIS device's link measure" without ever forcing the 512 MiB probe.
 static float g_h2d_bw[GGML_CUDA_MAX_DEVICES];
 static bool  g_h2d_done[GGML_CUDA_MAX_DEVICES] = {};
 
@@ -206,6 +235,7 @@ static float cuda_h2d_gbps(int dev) {
     done[dev] = true;
     bw[dev] = 0.0f;
 
+    const size_t sz = 512u << 20;
     void * h = malloc(sz);
     void * d = nullptr;
     // wip/slab-transient-absorption: a ONE-OFF 512 MiB probe run at load, AFTER the slab exists.  Serving
@@ -283,6 +313,8 @@ float ggml_cuda_device_h2d_gbps(int device) {
 // the scheduler's lazy 512 MiB calibration.  The buffers are allocated and released inside the call: 4 MiB of
 // transient VRAM, no slab interaction (there is no slab yet), no retained allocation.
 static float g_h2d_fill_bw[GGML_CUDA_MAX_DEVICES];
+static size_t g_h2d_fill_piece[GGML_CUDA_MAX_DEVICES] = {};
+
 float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return 0.0f;
@@ -377,6 +409,7 @@ bool ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_ten
 
 // B2: device-side host-weight expert gather for an offloaded `MUL_MAT_ID` prefill (see the iface comment).
 bool ggml_backend_cuda_moe_cache_register(ggml_backend_t backend, const struct ggml_tensor * weight,
+        const struct ggml_tensor * weight_cpy, size_t slice_off, int split_axis,
         const struct ggml_backend_moe_slice * slices, int n_slices) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);   // issue #294: the scheduler leaves another split's device current
@@ -437,6 +470,7 @@ size_t ggml_backend_cuda_fattn_stage_bound(ggml_backend_t backend, int type_k, i
     if (ops->fattn_kv_pair_native_host(cc, (ggml_type) type_k, (ggml_type) type_v)) {
         return 0;   // nothing is ever converted, so the arena stays empty
     }
+    const size_t cap = ggml_cuda_fattn_stage_max_bytes();
     if (cap == 0) {
         return SIZE_MAX;
     }

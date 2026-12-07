@@ -72,6 +72,10 @@ static bool norm_rows_debug() {
 // The byte extent a tensor's elements actually span.  ggml_nbytes() is the DENSE size and understates a
 // padded view, which is a real shape here: x is frequently a strided reshape of a projection output.
 static size_t norm_rows_span(const ggml_tensor * t) {
+    size_t span = ggml_type_size(t->type);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        span += (size_t) (t->ne[d] - 1) * t->nb[d];
+    }
     return span;
 }
 

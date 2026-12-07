@@ -40,6 +40,8 @@ static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne
     ggml_cuda_pdl_sync();
     cpy_1(cx + x_offset, cdst + dst_offset);
 }
+
+// Vectorised strided row copy -- the fallback for the 2-D memcpy path when `ggml_cuda_cpy_as_memcpy_2d`'s
 // conservative guard refuses it (a padded block copy the driver would reject).  One thread copies one 16-byte
 // unit, and the row index comes from the grid, so there is no integer division at all; `cpy_scalar` above does
 // three divisions and three modulos per ELEMENT.  Bit-identical (same type, whole F32 elements per unit).
@@ -78,9 +80,12 @@ void ggml_cuda_cpy_2d_rows(char * dst, const char * src, size_t width, size_t he
         return;
     }
     // grid.y is 16-bit, so the rows are walked in chunks
+    constexpr size_t rows_max = 65535;
     const bool vec16 = width % 16 == 0 && spitch % 16 == 0 && dpitch % 16 == 0 &&
                        (uintptr_t) src % 16 == 0 && (uintptr_t) dst % 16 == 0 &&
                        (width/16 + 31)/32 <= 65535;
+    for (size_t r0 = 0; r0 < height; r0 += rows_max) {
+        const size_t n = std::min(rows_max, height - r0);
         const char * s = src + r0*spitch;
         char *       d = dst + r0*dpitch;
         if (vec16) {
@@ -90,8 +95,10 @@ void ggml_cuda_cpy_2d_rows(char * dst, const char * src, size_t width, size_t he
                     (int64_t) (width/16), (int64_t) n, (int64_t) spitch, (int64_t) dpitch);
         } else {
             const dim3 cpy_block(256, 1, 1);
+            const dim3 cpy_grid((unsigned) std::min<size_t>(65535, (width + 255)/256), (unsigned) n, 1);
             cpy_2d_rows_bytes<<<cpy_grid, cpy_block, 0, stream>>>(s, d, (int64_t) width, (int64_t) spitch, (int64_t) dpitch);
         }
+    }
 }
 
 template <typename T>
@@ -447,7 +454,7 @@ static void ggml_cpy_f32_iq4_nl_cuda(
 // that case from "not a 2-D copy at all", and a flat (self-overlapping) geometry must
 // NOT reach a row-per-row copy.
 static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
-        size_t & width, size_t & height, size_t & spitch, size_t & dpitch) {
+        size_t & width, size_t & height, size_t & spitch, size_t & dpitch, bool & guard_refused) {
     guard_refused = false;
     // require matching shape: a reshaped copy maps elements by flat order, which the
     // prefix walk below does not handle
@@ -482,7 +489,6 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     spitch = src0->nb[d];
     dpitch = src1->nb[d];
 
-    return spitch >= width && dpitch >= width;
     if (spitch < width || dpitch < width) {
         return false;   // the rows overlap: a flat element mapping, not a block copy
     }

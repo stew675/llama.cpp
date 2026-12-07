@@ -1784,6 +1784,8 @@ static struct ggml_object * ggml_new_object(struct ggml_context * ctx, enum ggml
     if (cur_end + size_needed + GGML_OBJECT_SIZE > ctx->mem_size) {
         GGML_LOG_WARN("%s: not enough space in the context's memory pool (needed %zu, available %zu)\n",
                 __func__, cur_end + size_needed + GGML_OBJECT_SIZE, ctx->mem_size);
+        GGML_LOG_WARN("%s: ctx %p: requested object type %d size %zu, mem_size = %zu, n_objects = %d, used = %zu\n",
+                __func__, (void *) ctx, (int) type, size, ctx->mem_size, ctx->n_objects, cur_end);
 #ifndef NDEBUG
         GGML_ABORT("not enough space in the context's memory pool");
 #endif
@@ -2117,6 +2119,8 @@ struct ggml_tensor * ggml_dup_inplace(
         struct ggml_tensor  * a) {
     return ggml_dup_impl(ctx, a, true);
 }
+
+// ggml_all_gather
 
 struct ggml_tensor * ggml_all_gather(
         struct ggml_context * ctx,
@@ -5854,7 +5858,8 @@ struct ggml_tensor * ggml_flash_attn_qsa(
     GGML_ASSERT(idx->ne[3] == q->ne[3]);   // n_stream
 
     // the mask is optional: when the compact visibility keys are given, the kernel derives the
-    // per-cell value from them instead (cell_vis[cell] in [0, q_vis[token]] means visible)
+    // per-cell value from them instead (cell_vis[cell, col, stream] in [0, q_vis[token]] means
+    // visible; `col` is the token's sequence column, see ggml_flash_attn_qsa_set_vis_col)
     GGML_ASSERT(mask != NULL || (cell_vis != NULL && q_vis != NULL));
 
     if (mask != NULL) {
@@ -5872,7 +5877,9 @@ struct ggml_tensor * ggml_flash_attn_qsa(
     if (cell_vis != NULL) {
         GGML_ASSERT(q_vis != NULL);
         GGML_ASSERT(cell_vis->type == GGML_TYPE_I32 && q_vis->type == GGML_TYPE_I32);
-        GGML_ASSERT(cell_vis->ne[0] > 0 && cell_vis->ne[1] == q->ne[3]);
+        // [n_kv, n_col, n_stream]: n_col is the number of distinct sequences of the ubatch (issue #445;
+        // 1 for the single-sequence case, where the layout is the pre-#445 [n_kv, n_stream])
+        GGML_ASSERT(cell_vis->ne[0] > 0 && cell_vis->ne[1] >= 1 && cell_vis->ne[2] == q->ne[3]);
         GGML_ASSERT(q_vis->ne[0]    == q->ne[1] && q_vis->ne[1]    == q->ne[3]);
     }
 
@@ -5925,6 +5932,24 @@ void ggml_flash_attn_qsa_set_packed(
 
     a->src[7] = packed_keys;
     a->src[8] = packed_values;
+}
+
+// issue #445: the per-token cell column of the derived visibility (cell_vis is [n_kv, n_col, n_stream])
+void ggml_flash_attn_qsa_set_vis_col(
+        struct ggml_tensor * a,
+        struct ggml_tensor * q_vis_col) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_QSA);
+    if (q_vis_col == NULL) {
+        a->src[10] = NULL;
+        return;
+    }
+    const struct ggml_tensor * q   = a->src[0];
+    const struct ggml_tensor * cv  = a->src[5];
+    GGML_ASSERT(cv != NULL);
+    GGML_ASSERT(q_vis_col->type == GGML_TYPE_I32);
+    GGML_ASSERT(q_vis_col->ne[0] == q->ne[1] && q_vis_col->ne[1] == q->ne[3]);
+    GGML_ASSERT(cv->ne[1] > 1);   // a one-sequence batch is column 0 and passes NULL
+    a->src[10] = q_vis_col;
 }
 
 void ggml_flash_attn_qsa_set_kv_idx(
@@ -6069,7 +6094,8 @@ struct ggml_tensor * ggml_indexer_top_k(
     if (cell_pos != NULL) {
         GGML_ASSERT(q_pos != NULL && cell_pos->type == GGML_TYPE_I32 && q_pos->type == GGML_TYPE_I32);
         GGML_ASSERT(cell_pos->ne[0] == cell_blk->ne[0]);
-        GGML_ASSERT(cell_pos->ne[1] == cell_blk->ne[1]);
+        // [n_kv, n_col, n_stream]: one cell column per distinct sequence of the ubatch (issue #445)
+        GGML_ASSERT(cell_pos->ne[2] == cell_blk->ne[1]);
         GGML_ASSERT(q_pos->ne[0] == score->ne[1]);
         GGML_ASSERT(q_pos->ne[1] == score->ne[2]);
     }
@@ -6104,6 +6130,21 @@ struct ggml_tensor * ggml_indexer_top_k(
     ggml_set_op_params_i32(result, 0, k);
 
     return result;
+}
+
+// issue #445: the per-token cell_pos column of a batch with more than one sequence
+void ggml_indexer_top_k_set_vis_col(
+        struct ggml_tensor * a,
+        struct ggml_tensor * q_col) {
+    GGML_ASSERT(a->op == GGML_OP_INDEXER_TOPK);
+    if (q_col == NULL) {
+        a->src[8] = NULL;
+        return;
+    }
+    GGML_ASSERT(a->src[3] != NULL);
+    GGML_ASSERT(q_col->type == GGML_TYPE_I32);
+    GGML_ASSERT(q_col->ne[0] == a->src[0]->ne[1] && q_col->ne[1] == a->src[0]->ne[2]);
+    a->src[8] = q_col;
 }
 
 // ggml_indexer_score
@@ -6157,6 +6198,7 @@ struct ggml_tensor * ggml_indexer_score(
     GGML_ASSERT(k->ne[0] == w->ne[0]);
     GGML_ASSERT(q->ne[0] == k->ne[0]);
     GGML_ASSERT(n_dims <= k->ne[0] && n_dims % 2 == 0);
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_IMROPE);   // the fused kernel's rope path
     GGML_ASSERT(blk_pos->ne[0] == 4 * (blk_cells->ne[0] / r) * k->ne[2]);
     GGML_ASSERT(bias->ne[0] == blk_cells->ne[0] / r);
     GGML_ASSERT(q->ne[1] <= 8);                   // mmvf F32 oracle bound
@@ -6236,6 +6278,7 @@ struct ggml_tensor * ggml_indexer_fill(
     GGML_ASSERT(blk_cells->ne[0] % r == 0);
     GGML_ASSERT(k->ne[0] == w->ne[0]);
     GGML_ASSERT(n_dims <= k->ne[0] && n_dims % 2 == 0);
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_IMROPE);   // the fused kernel's rope path
     GGML_ASSERT(blk_pos->ne[0] == 4 * (blk_cells->ne[0] / r) * k->ne[2]);
     GGML_ASSERT(rng->ne[0] == 2 * k->ne[2]);      // [from_s..., lim_s...]
     GGML_ASSERT(pool->ne[0] == k->ne[0] && pool->ne[2] == k->ne[2]);

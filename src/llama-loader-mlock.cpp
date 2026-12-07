@@ -30,6 +30,7 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
         return;
     }
 
+    const size_t gran = llama_mlock::granularity();
     if (gran == 0) {
         LLAMA_LOG_WARN("%s: page size is unknown, cannot pin the tables\n", __func__);
         return;
@@ -44,13 +45,18 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
     // exactly the `--lazy-mode auto` behaviour, which is the safe arm when the residency cannot be afforded.
     // `LLAMA_LAZY_MLOCK_RESERVE_MIB` (default 1024) is what the populate keeps free.
     {
+        size_t want = 0;
         for (const auto & it : pin) {
             for (const auto & r : it.second) {
                 want += r.second > r.first ? r.second - r.first : 0;
             }
         }
+        static const size_t reserve = [] {
             const char * e = getenv("LLAMA_LAZY_MLOCK_RESERVE_MIB");
             const long long v = e == nullptr ? 1024 : atoll(e);
+            return (size_t) (v > 0 ? v : 0) * 1024 * 1024;
+        }();
+        const size_t avail = host_experts_available_bytes();
         if (avail > 0 && want + reserve > avail) {
             LLAMA_LOG_WARN("%s: --lazy-mode %s DECLINED: the marked tables are %.1f MiB and only %.1f MiB is "
                     "available (%.1f MiB kept back, LLAMA_LAZY_MLOCK_RESERVE_MIB).  Populating them now would "
@@ -64,14 +70,23 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
         }
     }
 
+    size_t n_pinned  = 0;
+    size_t sz_pinned = 0;
+
     for (const auto & it : pin) {
         const uint32_t idx = it.first;
 
+        if (idx >= mappings.size() || mappings[idx] == nullptr) {
             LLAMA_LOG_WARN("%s: no mapping for file %u, its tables are left on the page-cache path\n", __func__, idx);
             continue;
+        }
 
         auto * const base     = (uint8_t *) mappings[idx]->addr();
+        const size_t map_size = (mappings[idx]->size() + gran - 1) & ~(gran - 1);
+
         for (const auto & r : it.second) {
+            const size_t first = r.first & ~(gran - 1);
+            const size_t last  = std::min((r.second + gran - 1) & ~(gran - 1), map_size);
             if (last <= first) {
                 continue;
             }
@@ -86,6 +101,7 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
             lock->init(base + first);
             lock->grow_to(last - first);
 
+            const size_t locked = lock->size();
             if (locked < last - first) {
                 LLAMA_LOG_WARN("%s: could not pin the %zu MiB table at file %u offset %zu (%zu MiB locked): "
                         "it stays on the on-demand page-cache path and may be reclaimed.  "
@@ -110,6 +126,11 @@ void llama_model_loader::lazy_read::mlock_ranges(const llama_mmaps & mappings) {
     // 76.1 GiB); `mlockr` 1250-1286 t/s flat, every rep.  `-lzm off` is the other stable arm (1263-1296).
     const bool release_pin = mode == LLAMA_LAZY_MODE_MLOCKR;
     if (release_pin && !locks.empty()) {
+        size_t sz_released = 0;
+        for (auto & l : locks) {
+            sz_released += l->size();
+            l->release();
+        }
         locks.clear();
         GGML_UNUSED(sz_released);
         LLAMA_LOG_INFO("%s: released the pin on %zu MiB of populated tables (--lazy-mode mlockr); "

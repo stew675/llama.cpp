@@ -39,6 +39,7 @@
 static uint64_t fnv1a(const void * p, size_t n) {
     const uint8_t * b = (const uint8_t *) p;
     uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
     return h;
 }
 
@@ -112,10 +113,23 @@ int main(int argc, char ** argv) {
     if (!model) { fprintf(stderr, "model load failed\n"); return 1; }
     // wip/moe-verify-fusions: optionally arm the expert cache exactly like common.cpp does, so the
     // cache-band routed-expert path is exercised (the bare probe otherwise only streams host experts).
+    if (getenv("CACHE") != nullptr && atoi(getenv("CACHE")) != 0) {
         const char * am = getenv("AUX_MIB");
+        llama_model_moe_cache_preflight(model, (size_t) (am ? atoll(am) : 4096) * 1024 * 1024);
+    }
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     std::string text;
+    { FILE * f = fopen(text_path, "rb"); if (!f) { perror("text"); return 1; }
+      char buf[65536]; size_t r; while ((r = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, r); fclose(f); }
+
+    // Size the token buffer from the tokenizer (llama_tokenize returns the required count, negated, when
+    // the buffer is too small) rather than from a fixed 8192: a probe whose prompt is a long corpus has to
+    // be runnable, and the shipped in-domain KLD corpora are 25k+ tokens -- the natural prompt for an arm
+    // is often the model's own corpus.  A too-small buffer used to fail with `tokenize failed (need N)`.
+    const int n_needed = -llama_tokenize(vocab, text.data(), (int) text.size(), nullptr, 0, false, false);
+    std::vector<llama_token> toks((size_t) (n_needed > 0 ? n_needed : 1) + 8);
+    int n = llama_tokenize(vocab, text.data(), (int) text.size(), toks.data(), (int) toks.size(), false, false);
     if (n < 0) { fprintf(stderr, "tokenize failed (need %d)\n", -n); return 1; }
     if (n < P + NW) { fprintf(stderr, "text too short: %d tokens, need %d\n", n, P + NW); return 1; }
 
@@ -204,18 +218,23 @@ int main(int argc, char ** argv) {
             for (int j = 0; j < W; ++j) {
                 const std::vector<float> & a = rows[W - 1][j];
                 const std::vector<float> & b = rows[NW - 1][j];
+                for (size_t k = 0; k < a.size(); ++k) {
                     const float d = std::fabs(a[k] - b[k]);
                     if (d > wmax) { wmax = d; }
+                }
             }
             if (wmax != 0.0f) bad++;
             if (wmax > worst) worst = wmax;
             // hash the float bytes of every row, not the std::vector objects
             uint64_t h = 1469598103934665603ULL;
+            for (int j = 0; j < W; ++j) h ^= fnv1a(rows[W - 1][j].data(), (size_t) n_vocab * sizeof(float));
             printf("arm=%s P=%d W=%d rows=%d hash=%016llx maxdiff_vs_W8=%.6g%s\n",
                    label, P_arm, W, W, (unsigned long long) h, wmax, wmax == 0.0f ? "" : "   <-- DIFFERS");
         }
         printf("arm=%s P=%d row0_row1_hashes: ", label, P_arm);
         for (int W = 1; W <= NW; ++W) {
+            uint64_t h0 = fnv1a(rows[W - 1][0].data(), (size_t) n_vocab * sizeof(float));
+            uint64_t h1 = W >= 2 ? fnv1a(rows[W - 1][1].data(), (size_t) n_vocab * sizeof(float)) : 0;
             printf("%d:%016llx/%016llx ", W, (unsigned long long) h0, (unsigned long long) h1);
         }
         printf("\narm=%s width_purity=%s (worst maxdiff %.6g)\n", label, bad ? "FAIL" : "PASS", worst);

@@ -25,6 +25,7 @@ size_t ggml_backend_cuda_buffer_type_get_compute_margin_pct(ggml_backend_buffer_
             margin_pct = 0;
         }
     }
+    return (size_t) margin_pct;
 #else
     return 0;
 #endif
@@ -37,7 +38,15 @@ size_t ggml_backend_cuda_buffer_type_get_compute_margin_pct(ggml_backend_buffer_
 size_t ggml_backend_cuda_buffer_type_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
 #if defined(GGML_USE_HIP)
+    static size_t chunk_mib = SIZE_MAX;
+    if (chunk_mib == SIZE_MAX) {
         const char * env = getenv("GGML_COMPUTE_BUFFER_CHUNK_MIB");
+        chunk_mib = env != NULL ? (size_t) atoll(env) : 256;
+    }
+    // Chunk-quantizing the compute buffer (`(ceil(need/C)+1)*C`) exists to keep the SLAB's work region in
+    // whole units, so it makes sense only when the slab is in use.  With no slab (a dense model) it just
+    // inflates small buffers -- a 178 MiB layout becomes 512 MiB -- so fall back to the percentage margin,
+    // which is the pre-slab behaviour.  This is what removes the dense +739 MiB of issue #120.
     if (!ggml_cuda_slab_enabled() || ggml_cuda_slab_compute_plain()) {
         return 0;
     }

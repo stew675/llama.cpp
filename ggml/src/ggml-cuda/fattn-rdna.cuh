@@ -92,7 +92,9 @@ static inline bool ggml_cuda_fattn_kv_native_supported(const ggml_tensor * t) {
     if (t->ne[0] % GGML_CUDA_FA_Q8_CHUNK != 0) {
         return false;
     }
+    if (t->nb[0] != (size_t) ggml_type_size(GGML_TYPE_Q8_0)) {
         return false;
+    }
     return true;
 #else
     GGML_UNUSED(t);
@@ -120,7 +122,9 @@ static inline bool ggml_cuda_fattn_kv_q4_0_supported(const ggml_tensor * t) {
     if (t->ne[0] % GGML_CUDA_FA_Q8_CHUNK != 0) {
         return false;
     }
+    if (t->nb[0] != (size_t) ggml_type_size(GGML_TYPE_Q4_0)) {
         return false;
+    }
     return true;
 #else
     GGML_UNUSED(t);
@@ -137,11 +141,16 @@ static inline bool ggml_cuda_fattn_tile_kv_native_q4_0(const ggml_tensor * K, co
 // requirement: an 8-element staged chunk must not straddle a block, and every one of them has a
 // 32-element block, so 8 divides it and the chunk grid (which advances by 8) always lands inside one
 // low- or one high-nibble half.
+static inline bool ggml_cuda_fattn_kv_layout_ok(const ggml_tensor * t, const ggml_type type) {
     return t != nullptr && t->type == type &&
         t->ne[0] % GGML_CUDA_FA_Q8_CHUNK == 0 &&
+        t->nb[0] == (size_t) ggml_type_size(type);
+}
+
 #define GGML_CUDA_FATTN_KV_NATIVE_ARM(NAME, TYPE)                                                       \
     static inline bool ggml_cuda_fattn_kv_##NAME##_supported(const ggml_tensor * t) {                    \
         if (!ggml_cuda_fattn_kv_native_q4_enabled()) { return false; }                                   \
+        return ggml_cuda_fattn_kv_layout_ok(t, TYPE);                                                     \
     }                                                                                                    \
     static inline bool ggml_cuda_fattn_tile_kv_native_##NAME(const ggml_tensor * K, const ggml_tensor * V) { \
         return ggml_cuda_fattn_kv_##NAME##_supported(K) && ggml_cuda_fattn_kv_##NAME##_supported(V);      \
@@ -192,7 +201,9 @@ static inline bool ggml_cuda_fattn_kv_bf16_supported(const ggml_tensor * t) {
     if (t->ne[0] % GGML_CUDA_FA_Q8_CHUNK != 0) {
         return false;
     }
+    if (t->nb[0] != (size_t) ggml_type_size(GGML_TYPE_BF16)) {
         return false;
+    }
     return true;
 #else
     GGML_UNUSED(t);
@@ -203,6 +214,7 @@ static inline bool ggml_cuda_fattn_kv_bf16_supported(const ggml_tensor * t) {
 // The staging source of one K/V operand, as the launcher and the kernel agree on it: either the
 // launcher staged an F16 copy in the node's scratch, or the kernel reads the raw cache itself.
 enum fattn_kv_native_type : int {
+    FATTN_KV_NATIVE_NONE = 0, // F16-staged data (the usual path)
     FATTN_KV_NATIVE_Q8_0 = 1, // raw q8_0 rows, dequantized while staging the tiles (V4, default)
     FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
     FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)
@@ -642,10 +654,12 @@ static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_te
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
         }
+        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
             if (t->nb[i] % 16 != 0) {
                 gqa_opt = false;
                 break;
             }
+        }
     }
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];

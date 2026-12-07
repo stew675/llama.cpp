@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <map>
 #include <algorithm>
@@ -601,6 +602,8 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
 
+    bool drop_compute_buffers = true;
+
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation
@@ -617,6 +620,12 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    // `--kv-attendance-pool` (the `--kv-region-pool` spelling is kept as an alias): the ATTENDANCE POOL --
+    // the attention KV as an AUTHORITATIVE pinned host MIRROR plus a compact device pool of indexer pages
+    // that the sparse QSA decode arm resolves through.  0 = off, non-zero = on.  Only a qwen4exp trunk cache
+    // can take it (its decode read is the sparse QSA arm).  The pool's SIZE is derived from the model (one
+    // decode band of the indexer working set, `indexer_top_k x QSA_DECODE_BAND`), so a legacy numeric value
+    // is accepted for compatibility and ignored -- the size is not a user knob (TODO #313, closed r247).
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
@@ -1113,6 +1122,10 @@ struct common_memory {
 
     // llama_memory_seq_park() on the target context (synchronized first).  The draft context is left as it is: the draft
     // does not decide the output, and a draft with a sliding window (DFlash2) has a small cache that reuses its cells
+    bool seq_park(llama_seq_id seq_id, bool park) const;
+
+    // llama_memory_can_park() of the target context
+    bool can_park() const;
 };
 
 //
@@ -1228,6 +1241,15 @@ std::vector<llama_token> common_tokenize(
                         bool   add_special,
                         bool   parse_special = false);
 
+// tokenizes a string with the given byte spans [first, second) kept as ordinary text: no special token is matched
+// inside a span, whatever parse_special says (see llama_tokenize_text_spans)
+std::vector<llama_token> common_tokenize(
+    const struct llama_vocab * vocab,
+           const std::string & text,
+                        bool   add_special,
+                        bool   parse_special,
+     const std::vector<std::pair<size_t, size_t>> & text_only);
+
 // tokenizes a token into a piece, optionally renders special/control tokens
 // should work similar to Python's `tokenizer.id_to_piece`
 std::string common_token_to_piece(
@@ -1315,6 +1337,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
 inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
     // keep strings alive and avoid leaking memory by storing them in a static list
     static std::list<std::string> buft_override_strings;
+    // The forward `blk.0..n-1` patterns.  When `llama_model_params.n_cpu_moe_from_end` is set (the
+    // default for `-ncmoe`), the model loader ignores these and hosts the LAST n trunk layers instead.
     for (int i = 0; i < n; ++i) {
         buft_override_strings.push_back(llm_ffn_block_regex(i, ffn_regex));
         overrides.push_back({buft_override_strings.back().c_str(), ggml_backend_cpu_buffer_type()});

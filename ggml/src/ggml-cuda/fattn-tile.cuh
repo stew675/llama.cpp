@@ -481,7 +481,10 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
                         // above (including why i_c may be -1); the dequantized tail values are
                         // discarded by the k_VKQ_sup guards.
                         const int i_c = (!oob_check || i < i_sup) ? i : i_sup - 1;
+                        const char * const __restrict__ row = KV + (size_t) i_c*stride_KV;
+#else
                     if (!oob_check || i < i_sup) {
+                        const char * const __restrict__ row = KV + (size_t) i*stride_KV;
 #endif // defined(RDNA2)
                         const int el = el_off + 2*j;
                         if constexpr (type_KV == GGML_TYPE_Q8_0) {
@@ -521,6 +524,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
 // arithmetic arm is the one whose BOTH operands are BF16; a mixed pair stages both operands into
 // F16 tiles, which is what the delivery's single-type kernel did when its two operands disagreed
 // (they never did: the launcher chose one type for both).
+template <ggml_type type_K, ggml_type type_V>
 static constexpr __host__ __device__ bool ggml_cuda_fattn_tile_use_bf16() {
 #ifdef V_DOT2_F32_BF16_AVAILABLE
     return type_K == GGML_TYPE_BF16 && type_V == GGML_TYPE_BF16;
@@ -569,8 +573,8 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 #endif // GGML_USE_HIP
 
 // Function that performs a single iteration in for the KQ matrix multiplication:
-template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
-    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
+template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
+    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, bool use_kv_rows, ggml_type type_K, ggml_type type_V, typename T_Q, typename T_K, typename T_tile>
 static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         const half2 * __restrict__ Qg_base, // Q as half2 in global memory (see launch_fattn), or nullptr
         const int   * __restrict__ q_row,   // per Q column of this warp: row index into Qg_base
@@ -713,6 +717,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
             }
         }
     }
+#endif // FAST_FP16_AVAILABLE
 
     if (k_KQ_0 + nbatch_K < DKQ) {
         __syncthreads(); // Sync not needed on last iteration.
@@ -721,7 +726,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 
 // Function that performs a single iteration of the main loop over up to nbatch_fa tokens.
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
-    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_KQ, typename T_acc, typename T_K, typename T_V>
+    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, bool use_kv_rows, ggml_type type_K, ggml_type type_V, typename T_Q, typename T_K, typename T_V, typename T_KQ, typename T_acc, typename T_tile>
 static __device__ __forceinline__ void flash_attn_tile_iter(
         const half2 * __restrict__ Qg_base,
         const int   * __restrict__ q_row,
@@ -1132,8 +1137,6 @@ static __global__ void flash_attn_tile(
                             // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.
         const fattn_bias_indexed bias) {
 #ifdef FLASH_ATTN_AVAILABLE
-    using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
-    using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
     using T_K = std::conditional_t<type_K == GGML_TYPE_BF16, nv_bfloat162, half2>;
     using T_V = std::conditional_t<type_V == GGML_TYPE_BF16, nv_bfloat162, half2>;
 

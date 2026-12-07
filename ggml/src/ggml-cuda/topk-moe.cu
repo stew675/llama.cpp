@@ -694,8 +694,11 @@ static void topk_moe_trace(const bool router, const ggml_tensor * logits, const 
 static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
     float norm_bias = 0.0f;
     if (denom) {
+        if (denom->op == GGML_OP_SCALE) {
             norm_bias = ggml_get_op_params_f32(denom, 1);
+        } else {
             clamp_val = ggml_get_op_params_f32(denom, 0);
+        }
     }
 
     topk_moe_config config;

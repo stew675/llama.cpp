@@ -126,7 +126,9 @@ static inline bool ggml_match_moe_weighted_reduction(
             continue;
         }
 
+        if (candidate->op != GGML_OP_ADD || views.size() < 2 || n_adds + 1 >= (int) views.size()) {
             return false;
+        }
         const ggml_tensor * lhs = n_adds == 0 ? views[0] : previous;
         const ggml_tensor * rhs = views[n_adds + 1];
         if (candidate->src[0] != lhs || candidate->src[1] != rhs || candidate->type != GGML_TYPE_F32) {

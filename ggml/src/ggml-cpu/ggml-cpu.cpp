@@ -301,10 +301,13 @@ static int ggml_backend_cpu_graph_n_threads(const struct ggml_cgraph * cgraph, i
     // gather on a CPU split) never qualifies; the split graphs this targets are 1-7 nodes
     // of a few hundred KiB each
     constexpr int    max_nodes = 32;
+    constexpr size_t max_bytes = 16ull*1024*1024;
+
     if (cgraph->n_nodes > max_nodes) {
         return n_threads;
     }
 
+    size_t total_bytes = 0;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const struct ggml_tensor * node = cgraph->nodes[i];
         if (!ggml_is_view(node)) {

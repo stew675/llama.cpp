@@ -64,6 +64,10 @@ static __global__ void mul_mat_vec_f(
     const T_y     * GGML_CUDA_RESTRICT y   = y_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     float         * GGML_CUDA_RESTRICT dst = gb_beta ? fusion.gb_dst2 : dst_ptr;
+    if ((int) blockIdx.x >= (sig_mul_add ? fusion.sma_nblk : nrows)) {
+        return;   // the padding block of a HIP launch moved off a stalling grid size (see the launch)
+    }
+    // sig_mul_add: one weight row, computed by every block (the same code, so the same bits)
     const int row         = sig_mul_add ? 0 : (gb_beta ? (int) blockIdx.x - fusion.gb_nrows : (int) blockIdx.x);
     // for MUL_MAT_ID - blockIdx.y = n_expert_used, blockIdx.z = ncols_dst (tokens)
     const int channel_dst = blockIdx.y;

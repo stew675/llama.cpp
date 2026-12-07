@@ -212,15 +212,41 @@ extern "C" {
         LLAMA_LOAD_MODE_MLOCK      =  2, // force system to keep model in RAM rather than swapping or compressing
         LLAMA_LOAD_MODE_MMAP_MLOCK =  3, // mmap + force system to keep model in RAM rather than swapping or compressing
         LLAMA_LOAD_MODE_DIRECT_IO  =  4, // use direct I/O if available
+        LLAMA_LOAD_MODE_BUFFERED   =  5, // mapped master, but every host read is a BUFFERED read: one
+                                         //   `pread` of the expert through the OS page cache instead of a
+                                         //   demand fault per 4 KiB page out of the mapping (rdna-boosts:
+                                         //   the mapping collapses under memory pressure, a buffered read
+                                         //   degrades gracefully -- see ENVIRONMENT.md)
     };
 
     LLAMA_API const char * llama_load_mode_name(enum llama_load_mode load_mode);
     LLAMA_API enum llama_load_mode llama_load_mode_from_str(const char * str);
 
     enum llama_lazy_mode {
-        LLAMA_LAZY_MODE_OFF  = 0, // always read the whole tensor up front
-        LLAMA_LAZY_MODE_AUTO = 1, // lazy only for marked tensors larger than 4 GiB (requires mmap)
-        LLAMA_LAZY_MODE_ON   = 2, // read the rows of tensors marked by the arch on demand (requires mmap)
+        LLAMA_LAZY_MODE_AUTO  = 1, // lazy only for marked tensors larger than 4 GiB (requires mmap)
+        LLAMA_LAZY_MODE_ON    = 2, // read the rows of tensors marked by the arch on demand (requires mmap)
+        LLAMA_LAZY_MODE_MLOCK = 3, // like ON, and every marked table is populated and pinned in the
+                                   // page cache at load (mlock); the lock is released at process exit
+        LLAMA_LAZY_MODE_MLOCKR = 4, // like MLOCK, but the pin is RELEASED as soon as loading is done: the
+                                    // tables are pulled in (and squeeze everything else out of RAM while
+                                    // they arrive) and then stay hot in the page cache as ordinary
+                                    // reclaimable pages.  Intended for a box where a full expert arena
+                                    // auto-sizes into every free byte: an unevictable multi-GiB lazy table
+                                    // then leaves the model mapping as the only reclaimable memory, and its
+                                    // misses start coming from disk (see `llama_mlock::release`)
+    };
+
+    // how host-resident MoE expert weights (the `-ncmoe`/`-cmoe` GGML_OP_MUL_MAT_ID tables) are backed
+    enum llama_host_experts_mode {
+        LLAMA_HOST_EXPERTS_MODE_AUTO   = -1, // pinned (the pageable mmap mode was removed; issue #116)
+        LLAMA_HOST_EXPERTS_MODE_PINNED =  0, // keep them in the device's pinned host buffer (ROCm_Host) - fast path
+        LLAMA_HOST_EXPERTS_MODE_MMAP   =  1, // REMOVED: pageable masters fault on no-XNACK GPUs (issue #116)
+        LLAMA_HOST_EXPERTS_MODE_POOL   =  2, // NO full pinned master: the tensors live in the read-only model
+                                             // mapping and every GPU read is served through the bounded
+                                             // pinned host pool (MOE_HOST_POOL_MIB/FRAC).  Costs some prefill
+                                             // bandwidth, bounds the non-swappable footprint to the pool, and
+                                             // lets a host expert set larger than RAM run by streaming from
+                                             // disk.  Requires a mapped load (the default).
     };
 
     enum llama_context_type {
@@ -341,9 +367,31 @@ extern "C" {
 
         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
 
+        // how the host-resident expert weights (`-ncmoe`/`-cmoe`) are backed; see llama_host_experts_mode
+        enum llama_host_experts_mode host_experts_mode;
+
+        // `-lme, --limit-host-experts`: the budget for the NON-SWAPPABLE (pinned) host expert tier.
+        //   -1 (default): no explicit budget -- resolve from `host_experts_mode` (PINNED = the whole set).
+        //    0: AUTO -- pin the whole host expert set when it fits MOE_HOST_LIMIT_FRAC % of MemAvailable,
+        //       otherwise leave every host expert in the read-only model mapping and serve the reads through
+        //       the bounded pinned host pool (MOE_HOST_POOL_MIB/_FRAC).
+        //   >0: that many GiB, spent on whole host-expert tensors in descending hotness order (the rest stays
+        //       in the model mapping).  The loader logs the resolved policy once.
+        //   -2: MIRROR -- the whole host expert set, explicitly, whatever this box's free memory is.  An
+        //       explicit request is honoured exactly (it is the operator's call, not a memory guess), so
+        //       neither MOE_HOST_LIMIT_FRAC nor MOE_HOST_POOL_RAM_PCT touches it.
+        int64_t host_experts_limit_gib;
+
         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
         int32_t main_gpu;
 
+        // `-ncmoe N` placement.  0 (default): host the FIRST N trunk layers (historical).  N > 0: host the
+        // LAST N trunk layers `[n_layer - N, n_layer)` instead -- the tail carries the colder expert
+        // routing and has preceding resident compute to overlap the expert upload with, so it measures
+        // better on both prefill and (with the expert cache) decode.  The loader synthesizes the tail
+        // CPU overrides from this count and ignores the caller's forward `blk.<i>` `-ncmoe` patterns.
+        // `LLAMA_HOST_EXPERTS_FROM_END=0` is the kill switch that restores the forward placement.
+        int32_t n_cpu_moe_from_end;
 
         // proportion of the model (layers or rows) to offload to each GPU, size: llama_max_devices()
         const float * tensor_split;
@@ -366,6 +414,10 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool allow_nextn_cpu_offload; // let a CPU expert override match an appended nextn/MTP layer
+                                      // (the SPECULATIVE head).  Default false: the main model's
+                                      // -ncmoe/-cmoe never offloads the head.  A separately loaded MTP
+                                      // draft model sets this so its own --spec-draft-n-cpu-moe works.
     };
 
     struct llama_sampler_seq_config {
@@ -385,6 +437,7 @@ extern "C" {
         uint32_t n_outputs_max_per_seq; // max outputs per sequence (0 = n_outputs_max)
         int32_t  n_threads;             // number of threads to use for generation
         int32_t  n_threads_batch;       // number of threads to use for batch processing
+        int32_t  mtp_draft_vocab;       // MTP contexts only: draft over token ids < N plus control tokens (0 = full vocabulary) [EXPERIMENTAL]
 
         enum llama_context_type      ctx_type;          // set the context type (e.g. MTP)
         enum llama_rope_scaling_type rope_scaling_type; // RoPE scaling type, from `enum llama_rope_scaling_type`
@@ -427,6 +480,16 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool drop_compute_buffers; // release the wide-prefill compute layout at the prefill->decode
+                                   // transition so the MoE expert-cache arena can be larger.  Safe for a
+                                   // single-wide-prefill workload (llama-cli); a server that can receive
+                                   // another wide prefill must leave it off (see common/common.h).
+        bool pos_2d;      // 2-D (M-RoPE) positions can be submitted to this context, e.g. when a multimodal
+                          // projector feeds it.  The compute reserve then also covers the packed KQ mask,
+                          // which is what a non-degenerate (x, y) position needs.  Leave it false for text
+                          // input: an M-RoPE model's text positions are degenerate, so the much smaller
+                          // derived mask serves every batch.  A 2-D batch that arrives anyway forces one
+                          // mid-run re-reserve instead (see llama_context::decode).
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -437,6 +500,29 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // --- the delivery's KV-placement options (block 15; all three are also command-line flags, and all
+        // three DEFAULT TO OFF: a placement that changes decode cannot be a default) ---
+        int32_t spec_draft_kv_window;  // MTP draft context only (`--spec-draft-kv-window`): its KV window in
+                                       // CELLS per sequence (-1 = auto policy, 0 = a full `n_ctx` cache,
+                                       // N = N cells; DEFAULT 0 since r247).  A window DROPS the drafter's
+                                       // oldest cells; the target verifies every drafted token, so a truncated
+                                       // draft can only be slower, never wrong.  Measured: -9.7 % of MTP
+                                       // decode on a tensor split at 105k tokens past a 65536-cell window
+                                       // [EXPERIMENTAL]
+        int32_t kv_region_pool;        // the ATTENDANCE POOL (`--kv-attendance-pool`, alias
+                                       // `--kv-region-pool`): 0 = off (default), non-zero = on.  The
+                                       // attention KV becomes an authoritative pinned host MIRROR plus a
+                                       // compact device pool of indexer pages the sparse QSA decode resolves
+                                       // through.  Only a qwen4exp trunk cache can take it, and it is the
+                                       // alternative to the resident window, never a layer on top of it.  The
+                                       // pool's SIZE is derived from the model and is not a knob [EXPERIMENTAL]
+        int32_t kv_resident_cells;     // `--kv-window`: the RESIDENT WINDOW, the newest N CELLS of the
+                                       // attention KV that stay in VRAM with the older ones spilled to pinned
+                                       // host RAM (lossless; a model-agnostic placement).  -1 = auto (`--fit`
+                                       // sizes it), 0 = off (default), N = N cells.  The legacy env var
+                                       // `LLAMA_KV_RESIDENT_CELLS` is honoured as this option's deprecated alias
+                                       // [EXPERIMENTAL]
     };
 
     struct llama_model_tensor_override {
@@ -585,6 +671,10 @@ extern "C" {
     //       ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     LLAMA_API uint32_t llama_n_ctx      (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ctx_seq  (const struct llama_context * ctx);
+
+    // WIP r42 (TODO #42): release the context's grow-only compute buffers so the next graph re-reserves
+    // them from that graph.  Used to make the MTP draft context reserve lazily (after the target's
+    // first prefill).
     LLAMA_API void llama_context_drop_compute_buffers(struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
@@ -601,10 +691,42 @@ extern "C" {
     // enable/floor decision once the target context is created and before an auxiliary (MTP draft)
     // context exists, so a "disabled" cache cannot leave the draft sized for it.  No-op when no
     // host-resident expert weights are present or the backend has no cache.
+    LLAMA_API void llama_model_moe_cache_preflight(const struct llama_model * model, size_t aux_reserve_bytes);
 
     // r143: the inverse of the preflight -- the model that registered host-resident expert tables is going
     // away, so drop those tables before its host masters are freed.  Without it the cache's deferred arena
     // sizing reads a freed master (a host memcpy SIGSEGV); called by `llama_model_free`.
+    LLAMA_API void llama_model_moe_cache_forget(const struct llama_model * model);
+
+    // WIP r42: aggregate the MoE expert cache arena's cumulative hit/miss counters for per-turn logging
+    // (a before/after delta gives the turn's decode hit rate).  Returns false when no cache is active.
+    LLAMA_API bool llama_moe_cache_stats(const struct llama_model * model, int64_t * hits, int64_t * misses, int64_t * arena_bytes);
+
+    // TODO #59: the MoE expert cache's decode/verify band, in tokens, for this model (0 when the cache is
+    // not active, i.e. there is no band to respect).  The arena serves a routed `MUL_MAT_ID` from VRAM up
+    // to this many tokens; a wider batch leaves the arena and streams its experts from the host master.
+    // A speculative verify batch is `n_draft + 1` rows, so a draft longer than `band - 1` takes the
+    // expensive path on every stepped verify.  `common` clamps the draftless (n-gram) speculators to it.
+    // Only a model with HOST-RESIDENT experts has a band: a dense or fully device-resident model answers 0
+    // (TODO #117), and so does a host-expert model whose arena is not active (the slab declined, or the
+    // arena was released to satisfy an allocation).
+    LLAMA_API int llama_model_moe_cache_band(const struct llama_model * model);
+
+    // Host-resident MoE expert bytes on the model's device `dev_index` (same order as
+    // llama_model_get_device).  0 when no expert weight is host-resident on that device.
+    LLAMA_API size_t llama_model_moe_host_expert_bytes(const struct llama_model * model, uint32_t dev_index);
+
+    // wip/moe-cache-autosize: default auxiliary-context memory reserve subtracted from the cache's
+    // arena projection and added to the movable-boundary slab's creation reserve (MiB).
+    //
+    // wip/slab-transient-absorption (2026-10-17): LOWERED 4096 -> 3584.  The old value was the
+    // pre-narrow-2 measurement.  Since the MTP draft's COMPUTE buffer is pinned into the slab's narrow-2
+    // region, the draft's post-slab cost is measured at ~3447 MiB (weights 2647 + KV 288 + narrow-2 512),
+    // so 4096 left ~650 MiB of the reserve permanently unmapped and outside the arena.  3584 keeps a
+    // ~137 MiB margin; a larger draft (or a DFlash one) spills into the slab headroom, which is the
+    // budget that exists for exactly that.  Measured on the field GSQ config: +512 MiB of arena at the
+    // same headroom.
+    #define LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT 3584
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 
     LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);
@@ -612,6 +734,12 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
+    // The number of layers that carry their own weights, i.e. the count `n_gpu_layers` and `tensor_split`
+    // divide (the output layer is placed after them).  Equal to `llama_model_n_layer` for every model that
+    // visits each layer once; a model that repeats a set of layers over shared weights (inkling2_loop,
+    // nanbeige, metis16) has more cache slots than this, and the layer split places each slot with the
+    // weights it reads (issue #420).
+    LLAMA_API int32_t llama_model_n_layer_weights(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
@@ -1203,6 +1331,17 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // MTP draft vocabulary subset (--spec-draft-mtp-vocab): full = true makes this context's draft graphs score with the
+    // full LM head, false with the subset again.  Returns non-zero when the context has a subset (the flip applies), 0
+    // when it has none (the call then does nothing).  The MTP drafter uses it to fall back per request on text the
+    // subset cannot draft, and switches back with full = false for a new request.
+    LLAMA_API int32_t llama_set_mtp_draft_full(struct llama_context * ctx, bool full);
+
+    // Whether this context's MTP draft vocabulary subset carries a head row for token `id` (false when it has no
+    // subset).  This is the subset's real membership: on a d2t-trimmed head the requested N is a ROW COUNT, so the ids
+    // it covers are the file's mapped ones, not `id < N`.
+    LLAMA_API bool llama_mtp_draft_vocab_contains(const struct llama_context * ctx, llama_token id);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 
@@ -1599,6 +1738,26 @@ extern "C" {
                                float   penalty_repeat,   // must be > 0.0, 1.0 = disabled
                                float   penalty_freq,     // must be finite, 0.0 = disabled
                                float   penalty_present); // must be finite, 0.0 = disabled
+
+    /// Read a penalties sampler's parameters.  Returns false when `smpl` is not a penalties sampler (a disabled one is
+    /// created as an empty sampler, so it is not one).  A caller that has to reproduce the sampler's effect itself --
+    /// the exact top-k fast path in common/sampling.cpp -- reads the parameters and the window instead of duplicating
+    /// the state machine.  Any output pointer may be NULL.
+    LLAMA_API bool llama_sampler_penalties_get_params(
+              const struct llama_sampler * smpl,
+                                    int32_t * penalty_last_n,
+                                      float * penalty_repeat,
+                                      float * penalty_freq,
+                                      float * penalty_present);
+
+    /// The (token, count) entries of a penalties sampler's last-n window.  Returns the number of distinct tokens in
+    /// the window (0 when `smpl` is not a penalties sampler); when `tokens` and `counts` are both non-NULL, the first
+    /// min(n, return) entries are written.  The order is unspecified.
+    LLAMA_API int32_t llama_sampler_penalties_get_window(
+              const struct llama_sampler * smpl,
+                                 llama_token * tokens,
+                                    int32_t  * counts,
+                                    int32_t    n);
 
     /// maximum number of distinct DRY sequence breakers, duplicates not counted
     /// processing each breaker scans the entire vocabulary, so the init cost is O(num_breakers x n_vocab)

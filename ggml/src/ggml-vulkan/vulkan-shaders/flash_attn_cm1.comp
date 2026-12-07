@@ -603,6 +603,7 @@ void main() {
         // A tile that applied a mask can contain fully masked columns (no live query
         // row, col_live == 0). Those columns must not read V (see the stage_v comment).
         // The test is workgroup-uniform and only runs for tiles that may have masked
+        // cells, so fully-live tiles keep the direct path untouched.
         bool tile_has_dead = false;
         if (MASK_ENABLE && (!USE_MASK_OPT || (mask_opt_bits != MASK_OPT_ALL_ZERO && mask_opt_bits != MASK_OPT_ALL_NEG_INF))) {
             if (tid < Bc && col_live[tid] == 0) {

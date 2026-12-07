@@ -931,6 +931,9 @@ int ggml_cuda_try_ssm_scan_cache_fusion(
     }
 
     const int64_t n_written = std::min<int64_t>(n_tok, K);
+    const size_t  tail_off  = ggml_row_size(GGML_TYPE_F32, ggml_nelements(x));
+
+    // snapshot cpy is the first real node after the scan (skip views/no-ops)
     const ggml_tensor * cpy  = nullptr;
     int                 skip = 0;
     for (int j = node_idx + 1; j < cgraph->n_nodes && cpy == nullptr; ++j) {

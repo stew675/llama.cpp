@@ -8,6 +8,9 @@ struct ggml_cuda_ple_conv_match {
     const ggml_tensor * w = nullptr;
     ggml_tensor * out = nullptr;           // silu output [C, T]
     int64_t C = 0, T = 0, H = 0, K = 0, dil = 0, tail_from = 0;
+    // the graph's conv-state update overwrites `state` before the first tap: the tail writer fills the whole concat and
+    // the conv reads its window from the concat (the same values)
+    bool from_concat = false;
     int starts[8] = {0};
 };
 bool ggml_cuda_ple_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv_match & m);

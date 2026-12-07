@@ -42,6 +42,7 @@ static constexpr __device__ int ggml_cuda_fattn_qsa_get_nthreads_device() {
     return QSA_MAX_HEADS*WARP_SIZE;
 }
 
+template<int D, ggml_type type_KV, bool use_logit_softcap> // D == head size
 __launch_bounds__(ggml_cuda_fattn_qsa_get_nthreads_device(), 1)
 static __global__ void flash_attn_qsa(
         const char * Q_ptr,
@@ -52,8 +53,11 @@ static __global__ void flash_attn_qsa(
         const char * mask_ptr,
         const int  * cell_vis_ptr,
         const int  * q_vis_ptr,
+        const int  * q_vis_col_ptr,
         const int    nb_cv1,
+        const int    nb_cv2,
         const int    nb_qv1,
+        const int    nb_qc1,
         float      * dst_ptr,
         float      * parts_ptr,
         float2     * meta_ptr,
@@ -130,8 +134,14 @@ static __global__ void flash_attn_qsa(
     // the per-cell visibility: derived from the compact keys when they are present (cell_vis is
     // the cell's compaction key, -1 for an empty or foreign cell; q_vis is the query's key), else
     // gathered from the mask.  Same values, and the same fp16 constants the mask holds.
-    const int * cell_vis = cell_vis_ptr != nullptr ? cell_vis_ptr + sequence*nb_cv1 : nullptr;
-    const int   q_vis_r  = q_vis_ptr    != nullptr ? q_vis_ptr[col + sequence*nb_qv1] : 0;
+    // cell_vis is [n_kv, n_col, n_stream] and n_col is the number of DISTINCT SEQUENCES of the
+    // ubatch: a unified cache (`--kv-unified`) puts every sequence of the batch in ONE stream, so
+    // the cells of a token's own sequence are only expressible per SEQUENCE, not per stream.  The
+    // token's column is q_vis_col (null when the batch has one sequence, i.e. the common case).
+    const int * cell_vis_s = cell_vis_ptr != nullptr ? cell_vis_ptr + sequence*nb_cv2 : nullptr;
+    const int   q_vis_r    = q_vis_ptr    != nullptr ? q_vis_ptr[col + sequence*nb_qv1] : 0;
+    const int   q_col      = q_vis_col_ptr != nullptr ? q_vis_col_ptr[col + sequence*nb_qc1] : 0;
+    const int * cell_vis   = cell_vis_s != nullptr ? cell_vis_s + q_col*nb_cv1 : nullptr;
 
     // the K/V position of a selected cell: the pool slot when a page table is in play, else the cell
     auto qsa_kv_pos = [&](int sel) -> int {
@@ -521,6 +531,8 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     const ggml_tensor * mask = dst->src[4];
     const ggml_tensor * cell_vis = dst->src[5];
     const ggml_tensor * q_vis    = dst->src[6];
+    // the per-sequence cell column of this token (null when the batch holds one sequence)
+    const ggml_tensor * q_vis_col = dst->src[10];
     // wip/kv-residency (TODO #118) B-A: the K/V position list when the KV is a compact page pool
     const ggml_tensor * kvidx    = dst->src[9];
 
@@ -565,6 +577,8 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     ggml_cuda_pool_alloc<float2> meta(pool);
     float * dst_data = (float *) dst->data;
     if (n_slices > 1) {
+        parts.alloc((size_t) n_slices * ggml_nelements(dst));
+        meta.alloc((size_t) n_slices * ggml_nrows(dst));
         dst_data = parts.ptr;
     }
 
@@ -615,8 +629,11 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
                 mask != nullptr ? (const char *) mask->data : nullptr,
                 cell_vis != nullptr ? (const int *) cell_vis->data : nullptr,
                 q_vis    != nullptr ? (const int *) q_vis->data    : nullptr,
+                q_vis_col != nullptr ? (const int *) q_vis_col->data : nullptr,
                 cell_vis != nullptr ? (int) (cell_vis->nb[1]/sizeof(int)) : 0,
+                cell_vis != nullptr ? (int) (cell_vis->nb[2]/sizeof(int)) : 0,
                 q_vis    != nullptr ? (int) (q_vis->nb[1]/sizeof(int))    : 0,
+                q_vis_col != nullptr ? (int) (q_vis_col->nb[1]/sizeof(int)) : 0,
                 (float *) dst->data,
                 dst_data, meta.ptr, n_slices, n_slice_cells,
                 scale, logit_softcap, identity, head_base,
@@ -638,8 +655,11 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
                 mask != nullptr ? (const char *) mask->data : nullptr,
                 cell_vis != nullptr ? (const int *) cell_vis->data : nullptr,
                 q_vis    != nullptr ? (const int *) q_vis->data    : nullptr,
+                q_vis_col != nullptr ? (const int *) q_vis_col->data : nullptr,
                 cell_vis != nullptr ? (int) (cell_vis->nb[1]/sizeof(int)) : 0,
+                cell_vis != nullptr ? (int) (cell_vis->nb[2]/sizeof(int)) : 0,
                 q_vis    != nullptr ? (int) (q_vis->nb[1]/sizeof(int))    : 0,
+                q_vis_col != nullptr ? (int) (q_vis_col->nb[1]/sizeof(int)) : 0,
                 (float *) dst->data,
                 dst_data, meta.ptr, n_slices, n_slice_cells,
                 scale, logit_softcap, identity, head_base,
@@ -656,6 +676,7 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     if (n_slices > 1) {
         const dim3 block_dim_combine(D, 1, 1);
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
+        const size_t nbytes_shared_combine = n_slices*sizeof(float2);
         const ggml_cuda_kernel_launch_params launch_params_combine(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         ggml_cuda_kernel_launch(flash_attn_combine_results<D>, launch_params_combine,
             parts.ptr, meta.ptr, (float *) dst->data, n_slices, (block_q8_1 *) nullptr, (float *) nullptr);

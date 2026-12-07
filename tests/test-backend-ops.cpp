@@ -1589,8 +1589,14 @@ struct test_case {
                 }
             }
 
+            if (getenv("GDN_DBG_SAVE") != nullptr && (int64_t) f1.size() > 100000) {
                 FILE * ff = fopen("/tmp/gdn_dev.bin", "wb");
+                if (ff) { fwrite(f1.data(), sizeof(float), f1.size(), ff); fclose(ff); }
+            }
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+            // LLAMA_TEST_OP_NMSE=1 prints the error magnitude of every case, not just the failures:
+            // a kernel-family switch has to be judged by how far each arm is from the CPU reference,
+            // which the pass/fail verdict at a fixed threshold cannot express.
             if (getenv("LLAMA_TEST_OP_NMSE") != nullptr) {
                 printf("[NMSE] %-22s %s err=%.9g max=%.9g\n", ggml_op_desc(t1), ud->tc->vars().c_str(),
                        err, ud->tc->max_err(ud->backend1));
@@ -1602,6 +1608,7 @@ struct test_case {
                     // find the 16 largest |diff| elements and print them with indices
                     struct dg { int idx; float d; } top[16];
                     for (int i = 0; i < 16; ++i) top[i].d = -1.0f;
+                    for (int i = 0; i < (int) f1.size(); ++i) {
                         const float d = fabsf(f1[i] - f2[i]);
                         for (int j = 0; j < 16; ++j) {
                             if (d > top[j].d) {
@@ -1610,10 +1617,13 @@ struct test_case {
                                 break;
                             }
                         }
+                    }
+                    printf("\n  largest diffs (attn size %d):", (int) f1.size() / 2);
                     for (int j = 0; j < 16; ++j)
                         printf("\n  [%d] dev=%.6f cpu=%.6f", top[j].idx, f1[top[j].idx], f2[top[j].idx]);
                     if (getenv("GDN_DBG_DUMP") != nullptr) {
                         // top attn diffs (first half of the tensor)
+                        const int64_t nattn2 = (int64_t) f1.size() / 2;
                         struct dg2 { int64_t idx; float d; } top2[8];
                         for (int i = 0; i < 8; ++i) top2[i].d = -1.0f;
                         for (int64_t i = 0; i < nattn2; ++i) {
@@ -1630,13 +1640,16 @@ struct test_case {
                             printf("\n  [%lld] dev=%.6f cpu=%.6f", (long long) top2[j].idx, f1[top2[j].idx], f2[top2[j].idx]);
                     }
                     // attn vs state stats: max |dev|, max |cpu| per part
+                    const int64_t nattn = (int64_t) f1.size() / 2;
                     float ma_dev_a = 0, ma_cpu_a = 0, ma_dev_s = 0, ma_cpu_s = 0;
                     for (int64_t i = 0; i < nattn; ++i) {
                         ma_dev_a = fmaxf(ma_dev_a, fabsf(f1[i]));
                         ma_cpu_a = fmaxf(ma_cpu_a, fabsf(f2[i]));
                     }
+                    for (int64_t i = nattn; i < (int64_t) f1.size(); ++i) {
                         ma_dev_s = fmaxf(ma_dev_s, fabsf(f1[i]));
                         ma_cpu_s = fmaxf(ma_cpu_s, fabsf(f2[i]));
+                    }
                     printf("\n  attn: max|dev|=%.4f max|cpu|=%.4f | state: max|dev|=%.4f max|cpu|=%.4f\n",
                            ma_dev_a, ma_cpu_a, ma_dev_s, ma_cpu_s);
                     printf("\n");
@@ -6243,6 +6256,14 @@ struct test_gated_delta_net : public test_case {
         return is_htp_backend(backend) ? max_nmse_err() : test_case::max_nmse_err(backend);
     }
 
+    double max_nmse_err() override {
+        // The bf16/WMMA chunked path is the DEFAULT for S_v == 128 prefill on RDNA3/RDNA4
+        // (opt out: GGML_CUDA_GDN_CHUNKED_BF16=0). It is not bit-exact (bf16 operands, fp32
+        // accumulation) -- ~1.3e-5 op NMSE with realistic gates -- so only the cases the bf16
+        // kernel actually runs get the relaxed gate (S_v == 128, non-KDA, K == 1, prefill);
+        // the sequential/keep-rs/KDA cases stay tight (they run the fp32 kernels).
+        // The gates are realistic (-0.5 .. -1e-4); the old -20 .. range decayed the state to
+        // zero and hid the n_seqs > 1 `A_sc` aliasing bug fixed in r30.
         if (head_size == 128 && !kda && K == 1 && n_seq_tokens > 1) {
             const char * env  = getenv("GGML_CUDA_GDN_CHUNKED");
             const char * envb = getenv("GGML_CUDA_GDN_CHUNKED_BF16");
@@ -6308,6 +6329,7 @@ struct test_gated_delta_net : public test_case {
             k_permuted = ggml_permute(ctx, k_permuted, 0, 2, 1, 3);
             k = ggml_cpy(ctx, k, k_permuted);
         }
+        ggml_tensor * out   = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
         if (K > 1 && n_seq_tokens > K) {
             // n_tokens > K: only slot 0 is guaranteed, so keep the scores and slot 0
             out = ggml_view_2d(ctx, out, out->ne[0], out->ne[1] - (K - 1) * head_size * n_seqs, out->nb[1], 0);
@@ -6364,6 +6386,10 @@ struct test_gated_delta_net_replay : public test_case {
         // this oracle (the plain chunked cases in this file have always run it and pass narrowly).
         // Replaying a pending state first moves these cases from ~2e-7 to 2e-6..1.4e-5, so bound them by
         // the kernel's documented accuracy instead of the fp32 oracle's.
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "ROCm") == 0 && !kda && head_size == 128 &&
+                n_seq_tokens > 16 && !keep) {
+            return std::max(test_case::max_nmse_err(backend), 1e-4);
         }
         return test_case::max_nmse_err(backend);
     }
@@ -6484,7 +6510,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     ggml_tensor * attn_out_node = nullptr;
 
     std::string vars() override {
-        std::string s = VARS_TO_STR5(type, head_count, head_size, n_seq_tokens, n_seqs);
+        std::string s = VARS_TO_STR6(type, head_count, head_size, n_seq_tokens, n_seqs, K);
         if (kda) {
             s += "," + VAR_TO_STR(kda);
         }
@@ -6498,15 +6524,14 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 64) {
             return 2e-2;
         }
-        return is_htp_backend(backend) ? 1e-4 : test_case::max_nmse_err(backend);
+        // the no-arg override below keeps the delivery's bf16-chunked relaxation for every other backend
         return is_htp_backend(backend) ? 1e-4 : max_nmse_err();
     }
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0)
+            int64_t K = 2, bool kda = false, int64_t n_slots = 0)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots) {}
           K(K), kda(kda), n_slots(n_slots) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -6546,7 +6571,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         q = ggml_l2_norm(ctx, q, 1e-6f);
         k = ggml_l2_norm(ctx, k, 1e-6f);
 
-        ggml_tensor * gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
         ggml_set_name(gdn_out, "gdn_out");
 
         // attn scores view (first part of the gdn output)
@@ -6557,23 +6582,17 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                 ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens), 0);
         ggml_set_name(attn, "attn");
 
-        // state tail view [D, n_seqs]
+        // snapshot tail view [D, n_seqs, n_written]
         const int64_t attn_score_elems = S_v * H_v * n_seq_tokens * n_seqs;
-        ggml_tensor * src = ggml_view_2d(ctx, gdn_out,
-                D, n_seqs,
+        ggml_tensor * src = ggml_view_3d(ctx, gdn_out,
                 D, n_seqs, n_written,
                 ggml_row_size(gdn_out->type, D),
                 ggml_row_size(gdn_out->type, D * n_seqs),
                 ggml_row_size(gdn_out->type, attn_score_elems));
 
-        // recurrent cache view [D, n_seqs]
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, n_seqs);
         // recurrent cache view [D, n_seqs, n_written]
         ggml_tensor * cache = ggml_new_tensor_3d(ctx, type, D, n_seqs, n_written);
         ggml_set_name(cache, "cache");
-        ggml_tensor * dst = ggml_view_2d(ctx, cache,
-                D, n_seqs,
-                ggml_row_size(cache->type, D), 0);
         ggml_tensor * dst = ggml_view_3d(ctx, cache,
                 D, n_seqs, n_written,
                 ggml_row_size(cache->type, D),
@@ -9328,6 +9347,10 @@ struct test_indexer_topk_block : public test_case {
     const int64_t n_kv;
     const int64_t n_tps;
     const int64_t n_stream;
+    // issue #445: the cell_pos COLUMN axis -- one column per DISTINCT SEQUENCE of the ubatch, because
+    // a unified KV cache holds every sequence of the batch in one stream.  n_col == 1 passes no
+    // q_col tensor at all (column 0, the pre-#445 form).
+    const int64_t n_col;
     const int     r;
     const int     k;
     const int     offset;
@@ -9346,6 +9369,7 @@ struct test_indexer_topk_block : public test_case {
     ggml_tensor * blk_idx_t {};
     ggml_tensor * blk_tail_t {};
     ggml_tensor * blk_cells_t {};
+    ggml_tensor * q_col_t {};
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -9354,7 +9378,8 @@ struct test_indexer_topk_block : public test_case {
 
     std::string vars() override {
         return VARS_TO_STR7(n_blocks, n_kv, n_tps, n_stream, r, k, offset) + ",derived_bias=" + std::to_string(derived_bias)
-             + ",q=" + std::to_string(q_override) + ",neg=" + std::to_string(neg_every);
+             + ",q=" + std::to_string(q_override) + ",neg=" + std::to_string(neg_every)
+             + ",n_col=" + std::to_string(n_col);
     }
 
     // derived_bias = false is the plain-decode form: the score already carries the per-block bias
@@ -9362,8 +9387,9 @@ struct test_indexer_topk_block : public test_case {
     // visibility remains.  TODO #125: this is the combination that lets the block radix path run at
     // n_tokens == 1, and the CPU reference above is its oracle.
     test_indexer_topk_block(int64_t n_blocks = 2048, int64_t n_kv = 8192, int64_t n_tps = 1,
-            int64_t n_stream = 1, int r = 4, int k = 512, int offset = 7, bool derived_bias = true)
-        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), r(r), k(k), offset(offset),
+            int64_t n_stream = 1, int r = 4, int k = 512, int offset = 7, bool derived_bias = true,
+            int64_t n_col = 1)
+        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), n_col(n_col), r(r), k(k), offset(offset),
           derived_bias(derived_bias) {}
 
     double max_err() override { return 0.0; }
@@ -9372,8 +9398,11 @@ struct test_indexer_topk_block : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         score_t     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, n_stream);
         cell_blk_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
-        cell_pos_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
+        cell_pos_t  = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, n_kv, n_col, n_stream);
         q_pos_t     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tps, n_stream);
+        if (n_col > 1) {
+            q_col_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tps, n_stream);
+        }
         if (derived_bias) {
             blk_idx_t   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blocks, n_stream);
             blk_tail_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tps, n_stream);
@@ -9382,19 +9411,26 @@ struct test_indexer_topk_block : public test_case {
 
         out = ggml_indexer_top_k(ctx, score_t, cell_blk_t, nullptr, cell_pos_t, q_pos_t,
                 blk_idx_t, blk_tail_t, blk_cells_t, k);
+        if (q_col_t != nullptr) {
+            ggml_indexer_top_k_set_vis_col(out, q_col_t);
+        }
         ggml_set_name(out, "out");
         return out;
     }
 
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->op != GGML_OP_NONE) {
                 continue;
             }
+            if (t == score_t) {
                 std::vector<float> data(ggml_nelements(t));
                 for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
                     // distinct per-block scores; cells of one block tie by construction
                     data[i] = (float) ((uint32_t) (i * 2654435761u) % 1000003u) / 1000.0f;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (t == cell_blk_t) {
                 std::vector<int32_t> data(ggml_nelements(t));
                 for (int64_t s = 0; s < n_stream; ++s) {
                     for (int64_t c = 0; c < n_kv; ++c) {
@@ -9403,13 +9439,33 @@ struct test_indexer_topk_block : public test_case {
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == cell_pos_t) {
+                // a column is a whole cell array: column k holds the positions of sequence k's cells
+                // and -1 for every cell that sequence does not own, so the columns of one cell must
+                // describe different owners (issue #445)
                 std::vector<int32_t> data(ggml_nelements(t));
-                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
-                    data[i] = (int32_t) (i % n_kv);
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t k = 0; k < n_col; ++k) {
+                        for (int64_t c = 0; c < n_kv; ++c) {
+                            const bool own = n_col == 1 || ((c / 2) % n_col) == k;
+                            data[c + k*n_kv + s*n_kv*n_col] = own ? (int32_t) (c % n_kv) : -1;
+                        }
+                    }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == q_col_t) {
+                // the token's own column; every token of a (tps, stream) row takes its row's
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t i = 0; i < n_tps; ++i) {
+                        data[i + s*n_tps] = (int32_t) ((i + s) % n_col);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == q_pos_t) {
                 std::vector<int32_t> data(ggml_nelements(t), (int32_t) (q_override >= 0 ? q_override : n_kv));
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == blk_idx_t) {
                 std::vector<int32_t> data(ggml_nelements(t));
                 for (int64_t s = 0; s < n_stream; ++s) {
                     for (int64_t b = 0; b < n_blocks; ++b) {
@@ -9417,9 +9473,26 @@ struct test_indexer_topk_block : public test_case {
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == blk_tail_t) {
                 std::vector<int32_t> data(ggml_nelements(t), (int32_t) n_blocks);
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == blk_cells_t) {
                 std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
+                    data[i] = (int32_t) (i % r);   // the block path only reads ne[0]
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    // top-k output order is unspecified; compare as a set of indices
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<int32_t> ia(n), ib(n);
+        double diff = 0.0;
+        for (size_t i = 0; i < n; ++i) {
             ia[i] = (int32_t) a[i];
             ib[i] = (int32_t) b[i];
             diff += std::fabs(a[i] - ia[i]) + std::fabs(b[i] - ib[i]);
@@ -11002,6 +11075,9 @@ struct test_flash_attn_ext : public test_case {
     const bool mask_padded;
 
     const bool derived; // V3: derive the mask in the kernel from cell_pos/tok_lo/tok_hi instead of a mask tensor
+    const bool derived_hole; // V3 derived + a contiguous interior block of never-visible cells (the mask-skip path)
+    const bool mask_hole; // packed mask with a contiguous interior -INF block (the packed mask-skip path)
+
     std::string vars() override {
         return VARS_TO_STR18(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max, q_head_padding) + VAR_TO_STR(derived) + VAR_TO_STR(derived_hole) + VAR_TO_STR(mask_hole) + ",mask_heads=" + std::to_string(mask_heads) + ",mask_padded=" + std::to_string(mask_padded);
     }
@@ -11133,24 +11209,29 @@ struct test_flash_attn_ext : public test_case {
                     init_tensor_kq_mask_sparse(t, n_kv_max);
                 } else {
                     init_tensor_kq_mask(t);
+                    if (mask_hole) {
                         // Packed-mask counterpart of derived_hole: a contiguous fully-masked interior
                         // KV block so the packed skip (issue #48) has a whole group to remove.
                         // Read/modify/write through the backend API: the tensor lives in the
                         // backend buffer and direct `t->data` access is only valid where the
                         // allocation happens to be CPU-mapped (fails on Windows, issue #53).
                         std::vector<ggml_fp16_t> rows(ggml_nelements(t));
+                        ggml_backend_tensor_get(t, rows.data(), 0, rows.size()*sizeof(ggml_fp16_t));
                         const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
                         for (int64_t row = 0; row < ggml_nrows(t); ++row) {
                             for (int64_t i = 1024; i < 1280 && i < t->ne[0]; ++i) {
                                 rows[row*t->ne[0] + i] = neg_inf;
                             }
                         }
+                        ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(ggml_fp16_t));
+                    }
                 }
             } else if (strcmp(t->name, "cell_pos") == 0) {
                 // V3 derived kq mask: the cell's position, with every 16th cell "empty" (INT32_MIN).
                 // derived_hole additionally makes cells [1024, 1280) a contiguous never-visible run,
                 // so the kernel's fully-masked-group skip (issue #48) has a run to skip.  Set through
                 // the backend API - the tensor lives in the backend buffer (issue #53).
+                std::vector<int32_t> data((size_t) t->ne[0]);
                 for (int64_t j = 0; j < t->ne[0]; ++j) {
                     if (derived_hole && j >= 1024 && j < 1280) {
                         data[j] = INT32_MIN;
@@ -11165,6 +11246,7 @@ struct test_flash_attn_ext : public test_case {
                 // uses the full window so only the hole (and the every-16th cells) is masked.  Set
                 // through the backend API - the tensor lives in the backend buffer (issue #53).
                 const bool is_lo = strcmp(t->name, "tok_lo") == 0;
+                std::vector<int32_t> data((size_t) t->ne[0]);
                 for (int64_t i = 0; i < t->ne[0]; ++i) {
                     data[i] = derived_hole ? (int32_t) (is_lo ? 0 : kv - 1)
                                            : (int32_t) (is_lo ? (2*i*kv)/(2*nb) : ((i + 1)*kv)/nb);
@@ -11320,12 +11402,15 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
 // GGML_OP_FLASH_ATTN_QSA
 struct test_flash_attn_qsa : public test_case {
+    const int64_t hsk; // head size (== D, one of 64/128/256)
     const int64_t nh; // num heads (Q)
     const int64_t nh_kv; // num heads (K/V) -> grouped-query attention
     const int64_t n_kv; // number of KV cache cells
     const int64_t n_tps; // query tokens (the decode/verify width)
     const int64_t n_top_k; // cells the indexer selects (the top-k list length)
     const ggml_type type_KV; // K and V share the cache type
+    const bool qsa3; // also attach the natural F16 packed views -> exercises the packed-block WMMA path
+
     std::string vars() override {
         return VARS_TO_STR8(hsk, nh, nh_kv, n_kv, n_tps, n_top_k, type_KV, qsa3);
     }
@@ -11404,6 +11489,9 @@ struct test_flash_attn_qsa : public test_case {
         return out;
     }
 
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "idx") == 0) {
                 // the kernel and the reference both index the mask/K/V through this list, so every
                 // entry must be a valid cell; a cyclic walk with a per-column offset repeats cells
                 // (a real indexer's top-k list is not a permutation) and, being consecutive over
@@ -11411,22 +11499,34 @@ struct test_flash_attn_qsa : public test_case {
                 // The qsa3 union builder reads the list as a SET, so its rows must be unique
                 // (still unsorted, which exercises the rows-kernel sort).  Set through the backend
                 // API - the tensor lives in the backend buffer (issue #53).
+                std::vector<int32_t> data((size_t) ggml_nelements(t));
                 for (int64_t c = 0; c < t->ne[0]; ++c) {
                     for (int64_t i = 0; i < t->ne[1]; ++i) {
                         data[c + i*t->ne[0]] = qsa3 ? (int32_t) ((c + 37*i) % n_kv) : (int32_t) ((37*i + c) % n_kv);
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
                 // 0 for a visible cell, -INF for a masked one.  Every (token, column) list walks
                 // >= 16 consecutive cells, so it always contains a visible one, while 1 in 5 cells
                 // is masked so the masked path is exercised as well.  Set through the backend API -
                 // the tensor lives in the backend buffer (issue #53).
+                std::vector<ggml_fp16_t> data((size_t) ggml_nelements(t));
                 for (int64_t c = 0; c < t->ne[0]; ++c) {
                     const ggml_fp16_t v = ggml_fp32_to_fp16(c % 5 == 4 ? -INFINITY : 0.0f);
                     for (int64_t i = 0; i < t->ne[1]; ++i) {
                         data[c + i*t->ne[0]] = v;
                     }
                 }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    bool grad_precise() override {
+        return true;
     }
 };
 
@@ -15933,6 +16033,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 512));  // offset cells, one sequence
     test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 2, 2, 4, 512, 3));    // two streams (unified KV)
     test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 7, false)); // plain decode: null blk_idx/blk_tail
+    // issue #445: one cell_pos COLUMN per distinct sequence of the ubatch, and the token's own column.
+    // Two columns in one stream is the shape a `--kv-unified` multi-slot batch takes, and 2 sequences
+    // x 2 tokens is a 4-token batch whose tokens sit in 2 different columns of the same cell array.
+    test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 2, 1, 4, 512, 0, true, 2));
+    test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 2, 1, 4, 512, 0, false, 3));
     // (r302, PR #320) the regular-layout fast path: the cases above are the shapes a regular cache
     // reaches, and only the first one is a regular layout (the rest decline).  These are the rest of
     // the fast path's reachable state: partial visibility, a partial tail block, a trimmed cell range

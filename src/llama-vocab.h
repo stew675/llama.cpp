@@ -4,6 +4,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <memory>
 
@@ -190,10 +191,20 @@ struct llama_vocab {
                          bool   add_special,
                          bool   parse_special) const;
 
+    // byte spans [first, second) of a text that is ordinary text: no special token is matched inside them, whatever
+    // parse_special says (a match that overlaps a span is not a match).  Spans may not overlap each other.
+    using text_spans = std::vector<std::pair<size_t, size_t>>;
+
     std::vector<llama_token> tokenize(
             const std::string & raw_text,
                          bool   add_special,
                          bool   parse_special = false) const;
+
+    std::vector<llama_token> tokenize(
+            const std::string & raw_text,
+                         bool   add_special,
+                         bool   parse_special,
+             const text_spans &  text_only) const;
 
     // does not write null-terminator to buf
     int32_t token_to_piece(

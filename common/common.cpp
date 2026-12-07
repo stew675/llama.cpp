@@ -1685,6 +1685,10 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
     }
 }
 
+bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
+}
+bool common_memory::can_park() const {
+}
 void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
     if (ctx_dft) {
@@ -1905,6 +1909,15 @@ std::vector<llama_token> common_tokenize(
         result.resize(n_tokens);
     }
     return result;
+}
+
+std::vector<llama_token> common_tokenize(
+    const struct llama_vocab * vocab,
+           const std::string & text,
+                        bool   add_special,
+                        bool   parse_special,
+     const std::vector<std::pair<size_t, size_t>> & text_only) {
+    return llama_tokenize_text_spans(vocab, text, add_special, parse_special, text_only);
 }
 
 std::string common_token_to_piece(const struct llama_context * ctx, llama_token token, bool special) {

@@ -611,7 +611,9 @@ bool ggml_cuda_mul_mat_tq_vec_ok(const ggml_tensor * mm) {
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
     return mm->op == GGML_OP_MUL_MAT && ggml_cuda_mul_mat_tq_supported(src0, src1, mm) && src1->ne[1] == 1 &&
+        (size_t) (src0->ne[0]/QK_K)*sizeof(block_q8_tq) <= TQ_VEC_SMEM;
 }
+
 template <ggml_type type, bool glu>
 static void ggml_cuda_mul_mat_tq_vec_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mm, const int n,
         const tq_vec_args & a) {

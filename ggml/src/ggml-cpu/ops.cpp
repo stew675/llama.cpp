@@ -9809,7 +9809,12 @@ static void ggml_compute_forward_flash_attn_qsa_f32(
     GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
     GGML_TENSOR_LOCALS(int64_t, nei, idx, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbi, idx, nb)
     GGML_TENSOR_LOCALS(int64_t, nem, mask, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbm, mask, nb)
+
+    GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
+
     const int ith = params->ith;
     const int nth = params->nth;
 
@@ -13316,6 +13321,8 @@ static void ggml_compute_forward_indexer_topk_impl(
     const ggml_tensor * blk_idx  = dst->src[5];
     const ggml_tensor * blk_tail = dst->src[6];
     const ggml_tensor * blk_cells = dst->src[7];
+    // issue #445: the per-token cell_pos COLUMN of a batch with more than one sequence
+    const ggml_tensor * q_col    = dst->src[8];
 
     GGML_ASSERT(score->type    == GGML_TYPE_F32);
     GGML_ASSERT(cell_blk->type == GGML_TYPE_I32);
@@ -13363,7 +13370,11 @@ static void ggml_compute_forward_indexer_topk_impl(
         if (cell_pos != nullptr) {
             const int    * pos_d = (const int *) cell_pos->data;
             const int    * q_d   = (const int *) q_pos->data;
-            const int cp = pos_d[c + s*n_kv];
+            // cell_pos is [n_kv, n_col, n_stream]: one cell column per distinct sequence of the
+            // ubatch, and the token names its own (q_col, null = one sequence, column 0)
+            const int64_t n_col = cell_pos->ne[1];
+            const int64_t col   = q_col != nullptr ? (int64_t) ((const int *) q_col->data)[t + s*n_tps] : 0;
+            const int cp = pos_d[c + col*n_kv + s*n_kv*n_col];
 
             return sc + (cp >= 0 && cp <= q_d[t + s*n_tps] ? 0.0f : -INFINITY);
         }

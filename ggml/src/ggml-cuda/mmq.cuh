@@ -1606,6 +1606,9 @@ static constexpr int mmq_rdna3_5_id_get_J(const ggml_type type, const int64_t ro
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ2_XXS: // Qwen3.8-Flash-Next GSQ-RCO gate/up (IQ2_XXS, IQ2_S) and down (Q2_0) experts
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_Q2_0:
+            // the bands came from the gfx1151 source of record, which keeps the plain path for these:
+            // RDNA4 measured the routed-compact path faster there (bit-identical), RDNA3_5 was not re-measured
             if (!rdna4) {
                 return 0;
             }
@@ -1631,6 +1634,9 @@ static constexpr bool mmq_rdna3_5_id_use_compact(const ggml_type type, const int
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_Q2_0:
+            // see mmq_rdna3_5_id_get_J: RDNA4-only enablement, gfx1151 keeps its measured plain path
             if (!rdna4) {
                 return false;
             }
@@ -1664,6 +1670,7 @@ static_assert(mmq_rdna3_5_id_get_J(GGML_TYPE_Q4_0,  16) ==   0);
 static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_Q8_0, 48));
 static_assert(!mmq_rdna3_5_id_use_compact(GGML_TYPE_Q8_0, 32));
 static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_Q6_K, 32));
+static_assert(!mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ2_XS, 48, false)); // gfx1151 keeps the plain path (source of record)
 static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ4_XS, MMQ_IQ_ID_J_MID));
 static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ4_NL, MMQ_IQ_ID_J_MID));
 
@@ -1921,6 +1928,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         return;
     }
 
+    GGML_ASSERT(!has_gate); // gate fusion is only implemented for the non-stream-k path
+
+    // For the stream-k kernel it is possible to run it with tiling by setting the number of CUDA blocks equal to the number of tiles.
+    // This is worthwhile if the efficiency of tiling is high and skipping the fixup kernel is more important.
     // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
     const int ntiles_dst = args.ntj * nti * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;

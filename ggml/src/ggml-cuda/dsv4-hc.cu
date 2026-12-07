@@ -184,6 +184,74 @@ static __global__ void dsv4_hc_pre_f32(
     }
 }
 
+// Vectorized float4 fast path for contiguous inner dimension (sx0=sw0=sd0=1, n_embd%4==0, 16-byte aligned).
+// Eliminates 64-bit integer div/mod per element and uses 128-bit coalesced loads/stores; mathematically bit-exact.
+template <bool gated>
+static __global__ void dsv4_hc_pre_f32_vec4(
+        const float * __restrict__ x,
+        const float * __restrict__ weights,
+        float * __restrict__ dst,
+        int n_embd4,
+        int hc,
+        int64_t sx1_4,
+        int64_t sx2_4,
+        int64_t sw0,
+        int64_t sw1_4,
+        int64_t sw2_4,
+        int64_t sd1_4,
+        float   scale,
+        uint16_t * __restrict__ dst16,
+        bool    store_f32) {
+    ggml_cuda_pdl_lc();
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n_embd4) {
+        return;
+    }
+    const int64_t it = blockIdx.y;
+    ggml_cuda_pdl_sync();
+
+    const float4 * x4 = (const float4 *) x + it * sx2_4 + i4;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if constexpr (gated) {
+        const float4 * w4 = (const float4 *) weights + it * sw2_4 + i4;
+        for (int ih = 0; ih < hc; ++ih) {
+            const float4 xv = x4[ih * sx1_4];
+            const float4 wr = w4[ih * sw1_4];
+            s0 += xv.x * (1.0f / (1.0f + expf(-wr.x)));
+            s1 += xv.y * (1.0f / (1.0f + expf(-wr.y)));
+            s2 += xv.z * (1.0f / (1.0f + expf(-wr.z)));
+            s3 += xv.w * (1.0f / (1.0f + expf(-wr.w)));
+        }
+    } else {
+        for (int ih = 0; ih < hc; ++ih) {
+            const float4 xv = x4[ih * sx1_4];
+            const float wv = weights[ih * sw0 + it * sw1_4];
+            s0 += xv.x * wv;
+            s1 += xv.y * wv;
+            s2 += xv.z * wv;
+            s3 += xv.w * wv;
+        }
+    }
+    const float v0 = scale * s0;
+    const float v1 = scale * s1;
+    const float v2 = scale * s2;
+    const float v3 = scale * s3;
+    if (store_f32) {
+        float * dp = (float *) ((float4 *) dst + it * sd1_4 + i4);
+        GGML_CUDA_NT_STORE(v0, dp + 0);
+        GGML_CUDA_NT_STORE(v1, dp + 1);
+        GGML_CUDA_NT_STORE(v2, dp + 2);
+        GGML_CUDA_NT_STORE(v3, dp + 3);
+    }
+    if (dst16 != nullptr) {
+        uint16_t * hp = dst16 + (it * sd1_4 + i4) * 4;
+        GGML_CUDA_NT_STORE(dsv4_f2bf(v0), hp + 0);
+        GGML_CUDA_NT_STORE(dsv4_f2bf(v1), hp + 1);
+        GGML_CUDA_NT_STORE(dsv4_f2bf(v2), hp + 2);
+        GGML_CUDA_NT_STORE(dsv4_f2bf(v3), hp + 3);
+    }
+}
+
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
 template <bool has_comb, bool gated>
 static __global__ void dsv4_hc_post_f32(
@@ -334,11 +402,42 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // output is still written, so every other consumer is unaffected (bit-identical).
     uint16_t * dst16 = nullptr;
     bool store_f32 = true;
+    if (ggml_cuda_mmb_is_bf16_only(dst)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
         store_f32 = false;
+    } else if (ggml_cuda_mmb_wants_bf16_copy(dst)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
+    }
+    // no MMB copy: leave the mixed stream's BF16 copy for the cuBLAS BF16 GEMMs that read it (router, indexer, beta/alpha)
     if (dst16 == nullptr && store_f32 && ggml_cuda_bf16_producer_mode() != 0 && ggml_cuda_bf16_src1_cache_on() &&
             dst->view_src == nullptr && ggml_is_contiguous(dst) && n_tokens >= 64 &&
             nbd0 == sizeof(float) && nbd1 == (size_t) n_embd*sizeof(float)) {
         dst16 = (uint16_t *) ctx.bf16_src1_cache_put(dst, ggml_nelements(dst));
+    }
+    const bool vec4_ok = !x16 && !w16 && n_embd > 0 && n_tokens > 0 && nbx0 == sizeof(float) && nbd0 == sizeof(float) &&
+        (n_embd % 4) == 0 && (nbx1 % 16) == 0 && (nbx2 % 16) == 0 && (nbd1 % 16) == 0 &&
+        (!gated || (nbw0 == sizeof(float) && (nbw1 % 16) == 0 && (nbw2 % 16) == 0)) &&
+        (((uintptr_t) xptr | (uintptr_t) dst->data) & 15) == 0 &&
+        (!gated || (((uintptr_t) wptr) & 15) == 0) &&
+        n_tokens <= 65535;
+    if (vec4_ok) {
+        const int n_embd4 = (int) (n_embd / 4);
+        const dim3 vgrid((n_embd4 + block_size - 1) / block_size, (unsigned int) n_tokens, 1);
+        const ggml_cuda_kernel_launch_params vlp = ggml_cuda_kernel_launch_params(vgrid, block_dims, 0, ctx.stream());
+        if (gated) {
+            ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<true>, vlp,
+                xptr, wptr, (float *) dst->data, n_embd4, (int) hc,
+                (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
+                (int64_t) (nbw0 / sizeof(float)), (int64_t) (nbw1 / 16), (int64_t) (nbw2 / 16),
+                (int64_t) (nbd1 / 16), scale, dst16, store_f32);
+        } else {
+            ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<false>, vlp,
+                xptr, wptr, (float *) dst->data, n_embd4, (int) hc,
+                (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
+                (int64_t) (nbw0 / sizeof(float)), (int64_t) (nbw1 / sizeof(float)), 0LL,
+                (int64_t) (nbd1 / 16), scale, dst16, store_f32);
+        }
+        return;
     }
     ggml_cuda_kernel_launch(kernel, launch_params,
             xptr, wptr, (float *) dst->data,

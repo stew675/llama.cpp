@@ -407,8 +407,12 @@ void mul_mat_vec_q_moe_launch(
     // too (without it the fused kernel would index the compact gate arena with a cold (host) expert id).
     void *  cold_base  = nullptr;
     int64_t n_res_cold = 0;
+    size_t  cold_channel_bytes = 0;
+    size_t  cold_row_bytes     = 0;
     void *  cold_gate_base     = nullptr;
     int64_t cold_gate_n_res    = 0;
+    size_t  cold_gate_channel_bytes = 0;
+    size_t  cold_gate_row_bytes     = 0;
     if (moe_cache_enabled()) {
         (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
         if (cold_base != nullptr && fusion.gate != nullptr) {
@@ -417,6 +421,7 @@ void mul_mat_vec_q_moe_launch(
         }
     }
     // The kernel indexes in type-block units; the cold geometry is reported in bytes.
+    const size_t   ts = ggml_type_size(type);
     const uint32_t cold_channel_stride      = cold_channel_bytes      > 0 ? (uint32_t) (cold_channel_bytes      / ts) : 0;
     const uint32_t cold_row_stride          = cold_row_bytes          > 0 ? (uint32_t) (cold_row_bytes          / ts) : 0;
     const uint32_t cold_gate_channel_stride = cold_gate_channel_bytes > 0 ? (uint32_t) (cold_gate_channel_bytes / ts) : 0;

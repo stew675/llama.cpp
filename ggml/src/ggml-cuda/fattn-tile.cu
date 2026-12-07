@@ -67,8 +67,16 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
 // the same host-side choice now selects a template argument.  That is why the launcher's need_f16_K /
 // need_f16_V and the allocator's scratch sizing can keep asking ggml_cuda_fattn_tile_type: it is still
 // the one function that says which type BOTH operands are converted to, so the instance it names is
-// always a DIAGONAL pair <type, type>.  (The instance set carries the whole 9x9 product -- the generator
-// family: the tile kernel reads one K/V type.  optional/0101 does the same.)
+// always a DIAGONAL pair <type, type>.
+//
+// r443: the instance set is now EXACTLY that diagonal set (7 types -> 6 here; f8_e4m3 has no native arm
+// and no BF16/F16 mapping in ggml_cuda_fattn_tile_type, so it is not selectable and its case is gone --
+// an f8_e4m3 cache stages both operands to F16 like any other unstaged pair).  The retired Q4_1 and Q5_0
+// arms went with their instantiations.  The 36 off-diagonal pairs the generator used to emit were
+// unreachable by construction: ggml_cuda_fattn_tile_kv_native_type requires BOTH operands to name the
+// same native type, so a mixed cache falls to F16 staging and never reaches a mixed instance.
+// optional/0101 (mixed K/V) is the exception and ships its own dedicated dkq256 TUs for the three mixed
+// pairs it reaches, so it does not use anything removed here.
 //
 // A pair with no compiled instance (a starved GGML_CUDA_FA_QUANTS) falls back to f16-f16 with the
 // launcher converting, exactly like the vec family.
@@ -91,13 +99,10 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     FATTN_TILE_CASE(F16)
     FATTN_TILE_CASE(Q4_0)
-    FATTN_TILE_CASE(Q4_1)
-    FATTN_TILE_CASE(Q5_0)
     FATTN_TILE_CASE(Q5_1)
     FATTN_TILE_CASE(Q8_0)
     FATTN_TILE_CASE(BF16)
     FATTN_TILE_CASE(IQ4_NL)
-    FATTN_TILE_CASE(F8_E4M3)
 
     if (tile_type != GGML_TYPE_F16) {
         static bool warned = false;

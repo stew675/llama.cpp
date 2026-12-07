@@ -174,6 +174,7 @@ static inline __device__ void bitonic_step(const float * x_row, int * dst_row, c
     if (ixj <= col) {
         return;
     }
+    // Break ties by index so the sort is deterministic (the CUB path is a stable radix
     // sort, and the fused MoE router's iterative argmax also breaks ties by the smaller
     // expert index; the plain bitonic network without this step is not stable, so an
     // address-dependent fusion decision used to change the routed top-k).

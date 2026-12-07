@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "gguf.h"
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-model-loader.h"
 
@@ -2204,7 +2205,8 @@ struct llama_vocab::impl {
 
     void init_tokenizer(enum llama_vocab_type type);
 
-    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const;
+    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special,
+                               const llama_vocab::text_spans & text_only) const;
 
     std::string token_to_piece_for_cache(
                   llama_token   token,
@@ -2214,7 +2216,8 @@ struct llama_vocab::impl {
     std::vector<llama_token> tokenize(
             const std::string & raw_text,
                          bool   add_special,
-                         bool   parse_special = false) const;
+                         bool   parse_special = false,
+             const text_spans &  text_only   = {}) const;
 
     int32_t tokenize(
                    const char * text,
@@ -3488,11 +3491,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         };
 
         std::string model_name;
-        std::string tokenizer_pre;
+        std::string tokenizer_pre_l;
         std::string general_arch;
 
         ml.get_key(LLM_KV_GENERAL_NAME,  model_name,    false);
-        ml.get_key(LLM_KV_TOKENIZER_PRE, tokenizer_pre, false);
+        ml.get_key(LLM_KV_TOKENIZER_PRE, tokenizer_pre_l, false);
         ml.get_key(LLM_KV_GENERAL_ARCHITECTURE, general_arch, false);
 
         // model name to lowercase
@@ -3504,7 +3507,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
 
         // set attributes by model/tokenizer/architecture name
         if (false
-                || _contains_any(tokenizer_pre, {"jina-v2-de", "jina-v2-es", "jina-v2-code", "mmbert"})
+                || _contains_any(tokenizer_pre_l, {"jina-v2-de", "jina-v2-es", "jina-v2-code", "mmbert"})
                 || _contains_any(general_arch, {"nomic-bert-moe", "jina-bert-v3"})
            ) {
             if (token_to_id.count("<mask>") == 0) {
@@ -3614,10 +3617,10 @@ llama_token_attr llama_vocab::impl::token_get_attr(llama_token id) const {
     return id_to_token.at(id).attr;
 }
 
-void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
-    LLAMA_LOG_DEBUG("%s: initializing tokenizer for type %d\n", __func__, type);
+void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type_l) {
+    LLAMA_LOG_DEBUG("%s: initializing tokenizer for type %d\n", __func__, type_l);
 
-    switch (type) {
+    switch (type_l) {
         case LLAMA_VOCAB_TYPE_SPM:
             tokenizer = std::make_unique<llm_tokenizer_spm>(vocab);
             break;
@@ -3653,7 +3656,18 @@ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
 
 // #define PRETOKENIZERDEBUG
 
-void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const {
+void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special,
+                                               const llama_vocab::text_spans & text_only) const {
+    // a match that overlaps a span kept as text is not a match: issuing it as a token is what the span forbids
+    const auto kept_as_text = [&text_only](size_t pos, size_t len) {
+        for (const auto & span : text_only) {
+            if (pos < span.second && span.first < pos + len) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     // for each special token
     for (const llama_token special_id : cache_special_tokens) {
         const auto & data = vocab.get_token_data(special_id);
@@ -3686,6 +3700,11 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
                     //  are still relative to the source full raw_text
                     //  string_view begins at pos 0 for the same reason
                     auto match = std::string_view(raw_text.data(), raw_text_base_offset + raw_text_base_length).find(text, raw_text_base_offset);
+
+                    // an occurrence inside a span kept as text is skipped, not matched, and the search goes on past it
+                    while (match != std::string::npos && !text_only.empty() && kept_as_text(match, text.size())) {
+                        match = std::string_view(raw_text.data(), raw_text_base_offset + raw_text_base_length).find(text, match + 1);
+                    }
 
                     // no occurrences found, stop processing this fragment for a given special token
                     if (match == std::string::npos) break;
@@ -3820,7 +3839,8 @@ static std::string llama_decode_text(const std::string & text) {
 std::vector<llama_token> llama_vocab::impl::tokenize(
         const std::string & raw_text,
         bool add_special,
-        bool parse_special) const {
+        bool parse_special,
+        const text_spans & text_only) const {
     GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
 
     std::vector<llama_token> output;
@@ -3828,7 +3848,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 
     if (!raw_text.empty()) {
         fragment_buffer.emplace_front(raw_text, 0, raw_text.length());
-        tokenizer_st_partition(fragment_buffer, parse_special);
+        tokenizer_st_partition(fragment_buffer, parse_special, text_only);
     }
 
     switch (get_type()) {
@@ -4090,19 +4110,19 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
 
     // copy piece chars to output text buffer
     // skip up to 'lstrip' leading spaces before copying
-    auto _try_copy = [=] (const char * token, size_t size) -> int32_t {
+    auto _try_copy = [=] (const char * token_str, size_t size) -> int32_t {
         if (size >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             GGML_ABORT("invalid token size: %zu exceeds int32_t limit", size);
         }
 
-        for (int32_t i = 0; i < lstrip && size && *token == ' '; ++i) {
-            token++;
+        for (int32_t i = 0; i < lstrip && size && *token_str == ' '; ++i) {
+            token_str++;
             size--;
         }
         if (length < (int32_t)size) {
             return -(int32_t) size;
         }
-        memcpy(buf, token, size);
+        memcpy(buf, token_str, size);
         return (int32_t) size;
     };
 
@@ -4683,6 +4703,24 @@ std::vector<llama_token> llama_vocab::tokenize(
         bool add_special,
         bool parse_special) const {
     return pimpl->tokenize(raw_text, add_special, parse_special);
+}
+
+std::vector<llama_token> llama_vocab::tokenize(
+        const std::string & raw_text,
+        bool add_special,
+        bool parse_special,
+        const text_spans & text_only) const {
+    return pimpl->tokenize(raw_text, add_special, parse_special, text_only);
+}
+
+std::vector<llama_token> llama_tokenize_text_spans(
+        const llama_vocab * vocab,
+        const std::string & text,
+        bool add_special,
+        bool parse_special,
+        const std::vector<std::pair<size_t, size_t>> & text_only) {
+    GGML_ASSERT(vocab != nullptr);
+    return vocab->tokenize(text, add_special, parse_special, text_only);
 }
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {

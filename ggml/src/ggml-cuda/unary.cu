@@ -143,8 +143,65 @@ static __global__ void unary_op_kernel(const T * x, T * dst, const int k, uint16
     }
 }
 
+template <float (*op)(float)>
+static __global__ void unary_op_kernel_f32_vec4(const float4 * __restrict__ x, float4 * __restrict__ dst, const int k4, uint16_t * __restrict__ dst16, bool store_f32) {
+    ggml_cuda_pdl_lc();
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+    if (i >= k4) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float4 xv = x[i];
+    const float4 rv = make_float4(op(xv.x), op(xv.y), op(xv.z), op(xv.w));
+    if (store_f32) {
+        dst[i] = rv;
+    }
+    if (dst16 != nullptr) {
+        uint16_t * hp = dst16 + i * 4;
+        hp[0] = unary_f2bf(rv.x);
+        hp[1] = unary_f2bf(rv.y);
+        hp[2] = unary_f2bf(rv.z);
+        hp[3] = unary_f2bf(rv.w);
+    }
+}
+
+template <float (*op)(float)>
+static __global__ void unary_op_kernel_strided_2d_f32_vec4(
+        const float * __restrict__ x, float * __restrict__ dst,
+        const int ne00_4, const int64_t sx1_4, const int64_t sd1_4,
+        uint16_t * __restrict__ dst16, bool store_f32) {
+    ggml_cuda_pdl_lc();
+    const int i4 = blockDim.x*blockIdx.x + threadIdx.x;
+    if (i4 >= ne00_4) {
+        return;
+    }
+    const int64_t r = blockIdx.y;
+    ggml_cuda_pdl_sync();
+    const float4 xv = ((const float4 *) x)[r * sx1_4 + i4];
+    const float4 rv = make_float4(op(xv.x), op(xv.y), op(xv.z), op(xv.w));
+    if (store_f32) {
+        ((float4 *) dst)[r * sd1_4 + i4] = rv;
+    }
+    if (dst16 != nullptr) {
+        uint16_t * hp = dst16 + (r * ne00_4 + i4) * 4;
+        hp[0] = unary_f2bf(rv.x);
+        hp[1] = unary_f2bf(rv.y);
+        hp[2] = unary_f2bf(rv.z);
+        hp[3] = unary_f2bf(rv.w);
+    }
+}
+
 template <float (*op)(float), typename T>
 static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream, uint16_t * dst16 = nullptr, bool store_f32 = true) {
+    if constexpr (std::is_same_v<T, float>) {
+        if (k > 0 && (k & 3) == 0 && ((((uintptr_t) x) | ((uintptr_t) dst)) & 15) == 0) {
+            const int k4 = k >> 2;
+            const int num_blocks = (k4 + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+            ggml_cuda_kernel_launch(unary_op_kernel_f32_vec4<op>, launch_params, (const float4 *) x, (float4 *) dst, k4, dst16, store_f32);
+            return;
+        }
+    }
     const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel<op, T>, launch_params, x, dst, k, dst16, store_f32);
@@ -256,10 +313,22 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
                 dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream, dst16_strided, store_f32);
         } else {
-            unary_cuda_strided<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0),
-                src0->ne[0], src0->ne[1], src0->ne[2],
-                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
-                dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream, dst16_strided, store_f32);
+            if (src0->ne[0] > 0 && src0->ne[1] > 0 && src0->ne[2] == 1 && src0->ne[3] == 1 && src0->ne[1] <= 65535 &&
+                    src0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+                    (src0->ne[0] & 3) == 0 && (src0->nb[1] & 15) == 0 && (dst->nb[1] & 15) == 0 &&
+                    ((((uintptr_t) src0_d) | ((uintptr_t) dst_d)) & 15) == 0) {
+                const int ne00_4 = (int) (src0->ne[0] >> 2);
+                const dim3 grid((ne00_4 + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE, (unsigned int) src0->ne[1], 1);
+                const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, CUDA_NEG_BLOCK_SIZE, 0, stream);
+                ggml_cuda_kernel_launch(unary_op_kernel_strided_2d_f32_vec4<op>, lp,
+                    (const float *) src0_d, (float *) dst_d, ne00_4,
+                    (int64_t) (src0->nb[1] >> 4), (int64_t) (dst->nb[1] >> 4), dst16_strided, store_f32);
+            } else {
+                unary_cuda_strided<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0),
+                    src0->ne[0], src0->ne[1], src0->ne[2],
+                    src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                    dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream, dst16_strided, store_f32);
+            }
         }
     }
 }
@@ -731,6 +800,7 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 a_key = a_key->view_src;
             }
             const int64_t ne10_padded = GGML_PAD(a->ne[0], MATRIX_ROW_PADDING);
+            const size_t q8_1_size = a->ne[3]*a->ne[2] * a->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
             bool cached = false;
             void * y = ctx.q8_1_cache_get(a_key, ctx.curr_stream_no, q8_1_size, a->ne[0], a->ne[1], a->ne[2], a->ne[3],
                                           a->nb[1]/sizeof(float), a->nb[2]/sizeof(float), a->nb[3]/sizeof(float), cached);
@@ -1116,7 +1186,12 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     // graph marked it BF16-only the F32 output is dead and is not written at all.
     uint16_t * dst16 = nullptr;
     bool store_f32 = true;
+    if (ggml_cuda_mmb_is_bf16_only(mul_node)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, mul_node, (size_t) ggml_nelements(mul_node));
         store_f32 = false;
+    } else if (ggml_cuda_mmb_wants_bf16_copy(mul_node)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, mul_node, (size_t) ggml_nelements(mul_node));
+    }
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
             ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node, dst16, store_f32);
@@ -1198,7 +1273,13 @@ void ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * sca
     // The F32 output is still written, so every other consumer is unaffected (bit-identical).
     uint16_t * dst16 = nullptr;
     bool store_f32 = true;
+    if (ggml_cuda_mmb_is_bf16_only(unary_node)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, unary_node, (size_t) ggml_nelements(unary_node));
         store_f32 = false;
+    } else if (ggml_cuda_mmb_wants_bf16_copy(unary_node)) {
+        dst16 = ggml_cuda_mmb_reserve_auto(ctx, unary_node, (size_t) ggml_nelements(unary_node));
+    }
+
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
             scale_unary_cuda<op_silu>((const float *) src->data, (float *) unary_node->data, scale, bias, k, stream, dst16, store_f32);

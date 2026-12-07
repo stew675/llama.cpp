@@ -84,6 +84,7 @@ __device__ __forceinline__ v8f mmb_wmma_f16(mmb_frag_t a, mmb_frag_t b, v8f c) {
 }
 
 __global__ void mmb_cvt_f32_bf16(const float * __restrict__ x, uint16_t * __restrict__ y, const size_t n) {
+    size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
     if (i + 8 <= n) {
         const float4 a = *(const float4 *)(x + i), b = *(const float4 *)(x + i + 4);
         uint4 o; o.x = mmb_pack2(a.x, a.y); o.y = mmb_pack2(a.z, a.w); o.z = mmb_pack2(b.x, b.y); o.w = mmb_pack2(b.z, b.w);
@@ -822,6 +823,7 @@ __device__ __forceinline__ void mmb_store_tile(const v8f & acc, float * __restri
     const int dr = drow(n_base + n);
     if (dr >= 0) {
         const float4 v0 = *(const float4 *)(stg + n * 16 + half * 8), v1 = *(const float4 *)(stg + n * 16 + half * 8 + 4);
+        const size_t base = (size_t)dr * M + m_base + half * 8;
         const bool full = m_base + 16 <= M;
         if (store_f32) {
             if (full && (M & 3) == 0) { *(float4 *)(D + base) = v0; *(float4 *)(D + base + 4) = v1; }
@@ -857,16 +859,33 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
 #pragma unroll
     for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; brow[i] = xrow(c >> 3); }
 
+    auto load_regs = [&](const int ks) {
 #pragma unroll
         for (int i = 0; i < A_ITEMS; ++i) {
             const int row = tid + i * MMB_NT;
             if (row < BM && row < a_rows) {
+                if constexpr (WTYPE == 0) { const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)ks * 36;
+                    a0[i] = *(const uint4 *)(p); a1[i] = *(const uint4 *)(p + 16); a2[i] = *(const uint32_t *)(p + 32); }
+                else if constexpr (WTYPE == 1) { const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)ks * 68;
+                    a0[i] = *(const uint4 *)(p); a1[i] = *(const uint4 *)(p + 16); a3[i] = *(const uint4 *)(p + 32); a4[i] = *(const uint4 *)(p + 48); a2[i] = *(const uint32_t *)(p + 64); }
+                else if constexpr (WTYPE == 3) { const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)(ks >> 2) * 144;
+                    a0[i] = *(const uint4 *)(p); a1[i] = *(const uint4 *)(p + 16 + (size_t)(ks & 3) * 32); a3[i] = *(const uint4 *)(p + 32 + (size_t)(ks & 3) * 32); }
+                else if constexpr (WTYPE == 4) { const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)ks * 48;
+                    a0[i] = *(const uint4 *)(p); a1[i] = *(const uint4 *)(p + 16); a3[i] = *(const uint4 *)(p + 32); }
+                else if constexpr (WTYPE == 15) { const uint8_t * p = Wbase + (size_t)row * wrow_bytes + (size_t)ks * 36;   // NVFP4: prefetched like WTYPE 0
+                    a0[i] = *(const uint4 *)(p); a1[i] = *(const uint4 *)(p + 16); a2[i] = *(const uint32_t *)(p + 32); }
                 else if constexpr (WTYPE == 5) { /* IQ3_S: fields non-contiguous, store_lds loads from Wbase */ }
                 else if constexpr (WTYPE >= 6) { /* K-quant / i-quant: store_lds loads from Wbase */ }
+                else { const uint4 * p = (const uint4 *)(Wbase + (size_t)row * wrow_bytes + (size_t)ks * 128);
+                    a0[i] = p[0]; a1[i] = p[1]; a3[i] = p[2]; a4[i] = p[3]; a5[i] = p[4]; a6[i] = p[5]; a7[i] = p[6]; a8[i] = p[7]; }
             } else { a0[i] = make_uint4(0,0,0,0); a1[i] = make_uint4(0,0,0,0); a3[i] = make_uint4(0,0,0,0); a4[i] = make_uint4(0,0,0,0); a5[i] = a6[i] = a7[i] = a8[i] = make_uint4(0,0,0,0); a2[i] = 0; }
         }
 #pragma unroll
+        for (int i = 0; i < B_ITEMS; ++i) {
             const int c = tid + i * MMB_NT; const int off = (c & 7) * 8;
+            bst[i] = (brow[i] >= 0) ? *(const uint4 *)(Xh + (size_t)brow[i] * K + ks * MMB_BK + off) : make_uint4(0,0,0,0);
+        }
+    };
     auto store_lds_a = [&](int ksh, const int abo) {
 #pragma unroll
         for (int i = 0; i < A_ITEMS; ++i) { const int row = SPLIT_A ? (tid % BM) : (tid + i * MMB_NT); if (row < BM) {
@@ -876,8 +895,25 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
             else if constexpr (WTYPE == 4) mmb_dq_row_q5_1(a0[i], a1[i], a3[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
             else if constexpr (SPLIT_A) {
                 constexpr int PARTS = MMB_NT / BM;
+                mmb_dq_row_iq3s_p<PARTS>(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 110, ksh & 3,
+                                         (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE), tid / BM);
             }
+            else if constexpr (WTYPE == 5) mmb_dq_row_iq3s(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 110, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 6) mmb_dq_row_q5k(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 176, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 7) mmb_dq_row_q6k(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 210, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 8) mmb_dq_row_iq4xs(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 136, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 9) mmb_dq_row_q3k(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 110, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 10) mmb_dq_row_iq3xxs(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 98, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 11) mmb_dq_row_q4_0(Wbase + (size_t)row * wrow_bytes + (size_t)ksh * 36, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 12) mmb_dq_row_q4_1(Wbase + (size_t)row * wrow_bytes + (size_t)ksh * 40, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 13) mmb_dq_row_q5_0(Wbase + (size_t)row * wrow_bytes + (size_t)ksh * 44, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 14) mmb_dq_row_mxfp4_perm(Wbase + (size_t)row * wrow_bytes + (size_t)ksh * 34, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 20) mmb_dq_row_mxfp4(Wbase + (size_t)row * wrow_bytes + (size_t)ksh * 34, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
             else if constexpr (WTYPE == 15) mmb_dq_regs_nvfp4(a0[i], a1[i], a2[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 19) mmb_dq_row_nvfp4(Wbase + (size_t)row * wrow_bytes + (size_t)ksh * 36, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE), false);
+            else if constexpr (WTYPE == 16) mmb_dq_row_iq2s(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 82, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 17) mmb_dq_row_iq2xs(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 74, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            else if constexpr (WTYPE == 18) mmb_dq_row_iq2xxs(Wbase + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 66, ksh & 3, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
             else { uint4 * d = (uint4 *)(As + (abo + row) * MMB_LDS_STRIDE); d[0] = a0[i]; d[1] = a1[i]; d[2] = a3[i]; d[3] = a4[i]; d[4] = a5[i]; d[5] = a6[i]; d[6] = a7[i]; d[7] = a8[i]; } } }
     };
     auto store_lds_b = [&](const int bbo) {
@@ -950,6 +986,26 @@ mmb_dense_kernel(const uint8_t * __restrict__ W, const uint16_t * __restrict__ X
     __shared__ __align__(16) uint16_t As[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
     __shared__ __align__(16) uint16_t Bs[(DBUF2 ? 2 : 1) * BN * MMB_LDS_STRIDE];
     const int m0 = blockIdx.x * BM, t0 = blockIdx.y * BN;
+    const size_t wrow_bytes = WTYPE == 2 ? (size_t) K * 2 :
+                              WTYPE == 3 ? (size_t)(K / 256) * 144 :
+                              WTYPE == 4 ? (size_t)(K / 32) * 24 :
+                              WTYPE == 5 ? (size_t)(K / 256) * 110 :
+                              WTYPE == 6 ? (size_t)(K / 256) * 176 :
+                              WTYPE == 7 ? (size_t)(K / 256) * 210 :
+                              WTYPE == 8 ? (size_t)(K / 256) * 136 :
+                              WTYPE == 9 ? (size_t)(K / 256) * 110 :
+                              WTYPE == 10 ? (size_t)(K / 256) * 98 :
+                              WTYPE == 11 ? (size_t)(K / 32) * 18 :
+                              WTYPE == 12 ? (size_t)(K / 32) * 20 :
+                              WTYPE == 13 ? (size_t)(K / 32) * 22 :
+                              (WTYPE == 14 || WTYPE == 20) ? (size_t)(K / 32) * 17 :
+                              (WTYPE == 15 || WTYPE == 19) ? (size_t)(K / 64) * 36 :
+                              WTYPE == 16 ? (size_t)(K / 256) * 82 :
+                              WTYPE == 17 ? (size_t)(K / 256) * 74 :
+                              WTYPE == 18 ? (size_t)(K / 256) * 66 :
+                              (size_t)(K / 32) * (WTYPE == 0 ? 18 : 34);
+    mmb_tile_gemm<BM, BN, WTM, WTN, WTYPE, false, DBUF, DBUF2>(W + (size_t)m0 * wrow_bytes, wrow_bytes, M - m0, Xh, K,
+        [&](int i) { return (t0 + i < T) ? t0 + i : -1; }, D, Dh, store_f32, M, [&](int i) { return (t0 + i < T) ? t0 + i : -1; }, m0, T - t0, As, Bs);
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
@@ -964,7 +1020,9 @@ __device__ __forceinline__ float gm_bf2f(const uint16_t h) { return __uint_as_fl
 
 template <int HC>
 __global__ void __launch_bounds__(MMB_NT, 2)
+hc_gate_mix_kernel(const uint8_t * __restrict__ W, const uint16_t * __restrict__ Lo, const uint16_t * __restrict__ Xn, float * __restrict__ Out,
         uint16_t * __restrict__ OutH, const bool store_f32,
+        const int E, const int K, const int T, const float scale, const float bias) {
     constexpr int CH = 32, BN = 128, BM = HC * CH;
     static_assert(BM <= MMB_NT, "one A row per thread");
     __shared__ __align__(16) uint16_t As[BM * MMB_LDS_STRIDE];
@@ -972,12 +1030,19 @@ __global__ void __launch_bounds__(MMB_NT, 2)
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 1, wn = wave >> 1;                 // wave: 16 channels (all HC streams) x 32 tokens
     const int e0 = blockIdx.x * CH, t0 = blockIdx.y * BN;
+    const size_t wrow_bytes = (size_t)(K / 32) * 18;
     constexpr int B_ITEMS = (BN * 8) / MMB_NT;
     uint4 a0 = make_uint4(0,0,0,0), a1 = make_uint4(0,0,0,0); uint32_t a2 = 0; uint4 bst[B_ITEMS]; int brow[B_ITEMS];
     const uint8_t * arow = W;
+    if (tid < BM) { const int c = tid / CH, i = tid - c * CH; arow = W + (size_t)(c * E + e0 + i) * wrow_bytes; }
 #pragma unroll
     for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; const int t = t0 + (c >> 3); brow[i] = t < T ? t : -1; }
+    auto load_regs = [&](const int ks) {
+        if (tid < BM) { const uint8_t * p = arow + (size_t)ks * 36; a0 = *(const uint4 *)(p); a1 = *(const uint4 *)(p + 16); a2 = *(const uint32_t *)(p + 32); }
 #pragma unroll
+        for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; const int off = (c & 7) * 8;
+            bst[i] = (brow[i] >= 0) ? *(const uint4 *)(Lo + (size_t)brow[i] * K + ks * MMB_BK + off) : make_uint4(0,0,0,0); }
+    };
     auto store_lds = [&]() {
         if (tid < BM) mmb_dq_row36(a0, a1, a2, (uint32_t *)(As + tid * MMB_LDS_STRIDE));
 #pragma unroll
@@ -1015,20 +1080,32 @@ __global__ void __launch_bounds__(MMB_NT, 2)
     // epilogue: lane holds channel (lane & 15) of the wave's 16 and tokens 2e + (lane >> 4) of each 16-token fragment
     const int cm = lane & 15, cn = lane >> 4; const int ch = e0 + wm * 16 + cm;
 #pragma unroll
+    for (int j = 0; j < 2; ++j) {
 #pragma unroll
+        for (int e = 0; e < 8; ++e) {
             const int t = t0 + wn * 32 + j * 16 + MMB_ACC_M(e, cn);
             if (t >= T) continue;
+            const uint16_t * xr = Xn + (size_t)t * ((size_t)HC * E) + ch;
             float s = 0.f;
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
                 const float g = __uint_as_float(((uint32_t) mmb_f2bf(acc[c][j][e])) << 16);   // the gate GEMM's BF16 epilogue rounding
+                const float term = gm_mul_rn(gm_bf2f(xr[(size_t)c * E]), gm_sigmoid(g));
                 s = (c == 0) ? term : gm_add_rn(s, term);
             }
             const float o = scale * s + bias;
+            if (store_f32) Out[(size_t)t * E + ch] = o;
+            if (OutH) OutH[(size_t)t * E + ch] = mmb_f2bf(o);
+        }
+    }
+}
+
 template <int BM, int BN, int WTM, int WTN, int WTYPE, bool DBUF = false, bool DBUF2 = false>
 __global__ void __launch_bounds__(MMB_NT, 2)
+mmb_routed_kernel(const uint8_t * __restrict__ W, const size_t expert_bytes, const uint16_t * __restrict__ Xh, float * __restrict__ D,
         uint16_t * __restrict__ Dh, const bool store_f32,
         const int32_t * __restrict__ ids_src, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ bounds,
+        const uint32_t * __restrict__ desc, const int M, const int K) {
     __shared__ __align__(16) uint16_t As[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
     __shared__ __align__(16) uint16_t Bs[(DBUF2 ? 2 : 1) * BN * MMB_LDS_STRIDE];
     const uint32_t dsc = desc[blockIdx.y];
@@ -1036,9 +1113,15 @@ __global__ void __launch_bounds__(MMB_NT, 2)
     const int e = dsc & 0xffff, jt = dsc >> 16;
     const int r0 = bounds[e] + jt * BN, cnt = bounds[e + 1] - r0;
     const int m0 = blockIdx.x * BM;
+    const size_t wrow_bytes = WTYPE == 3 ? (size_t)(K / 256) * 144 : WTYPE == 4 ? (size_t)(K / 32) * 24 : WTYPE == 5 ? (size_t)(K / 256) * 110 : WTYPE == 6 ? (size_t)(K / 256) * 176 : WTYPE == 7 ? (size_t)(K / 256) * 210 : WTYPE == 8 ? (size_t)(K / 256) * 136 : WTYPE == 9 ? (size_t)(K / 256) * 110 : WTYPE == 10 ? (size_t)(K / 256) * 98 : WTYPE == 11 ? (size_t)(K / 32) * 18 : WTYPE == 12 ? (size_t)(K / 32) * 20 : WTYPE == 13 ? (size_t)(K / 32) * 22 : (WTYPE == 14 || WTYPE == 20) ? (size_t)(K / 32) * 17 : (WTYPE == 15 || WTYPE == 19) ? (size_t)(K / 64) * 36 : WTYPE == 16 ? (size_t)(K / 256) * 82 : WTYPE == 17 ? (size_t)(K / 256) * 74 : WTYPE == 18 ? (size_t)(K / 256) * 66 : WTYPE == 1 ? (size_t)(K / 32) * 34 : (size_t)(K / 32) * 18;
+    mmb_tile_gemm<BM, BN, WTM, WTN, WTYPE, true, DBUF, DBUF2>(W + (size_t)e * expert_bytes + (size_t)m0 * wrow_bytes, wrow_bytes, M - m0, Xh, K,
+        [&](int i) { return (i < cnt) ? ids_src[r0 + i] : -1; }, D, Dh, store_f32, M, [&](int i) { return (i < cnt) ? ids_dst[r0 + i] : -1; }, m0, cnt, As, Bs);
+}
 
 template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, bool DBUF2, typename XRowFn, typename DRowFn>
+__device__ __forceinline__ void mmb_tile_gemm_glu(const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu, const size_t wrow_bytes, const int a_rows,
         const uint16_t * __restrict__ Xh, const int K, XRowFn xrow, float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32, const int M, DRowFn drow, const int m0,
+        const int n_cols, uint16_t * Ag, uint16_t * Au, uint16_t * Bs) {
     constexpr int WAVES_M = BM / WTM, TM = WTM / 16, TN = WTN / 16;
     constexpr int A_ITEMS = (BM + MMB_NT - 1) / MMB_NT;
     // WTYPE 5 (IQ3_S): when BM < MMB_NT the row-per-thread A mapping leaves warps idle, so the
@@ -1049,10 +1132,12 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave % WAVES_M, wn = wave / WAVES_M;
     uint4 g0[A_ITEMS], g1[A_ITEMS], g3[A_ITEMS], g4[A_ITEMS], u0[A_ITEMS], u1[A_ITEMS], u3[A_ITEMS], u4[A_ITEMS]; uint32_t g2[A_ITEMS], u2[A_ITEMS];
+    mmb_iq3s_r<PARTS> iqr[2];   // [0] = gate, [1] = up (WTYPE 5 split path only)
     uint4 bst[B_ITEMS];
     int brow[B_ITEMS];
 #pragma unroll
     for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; brow[i] = xrow(c >> 3); }
+    auto load_regs = [&](const int ks) {
         if constexpr (SPLIT_A) {
             // IQ3_S, split A: preload this thread's block fields for step `ks` into registers, where
             // the loads overlap the previous K-step's WMMA, so store_lds_a becomes pure ALU.  NOTE the
@@ -1060,6 +1145,7 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
             // -- hoisting this out of that loop's `row < BM` guard is load-bearing (put it inside and
             // only threads 0..BM-1 run it, all taking part 0, and the output is garbage).
             const int prow = tid % BM;
+            const size_t off = (size_t)prow * wrow_bytes + (size_t)(ks >> 2) * 110;
             iqr[0] = mmb_iq3s_preload<PARTS>(Wg + off, ks & 3, tid / BM);
             iqr[1] = mmb_iq3s_preload<PARTS>(Wu + off, ks & 3, tid / BM);
         }
@@ -1068,15 +1154,24 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
             const int row = tid + i * MMB_NT;
             if (row < BM && row < a_rows) {
                 if constexpr (WTYPE == 0) {
+                    const uint8_t * pg = Wg + (size_t)row * wrow_bytes + (size_t)ks * 36;
+                    const uint8_t * pu = Wu + (size_t)row * wrow_bytes + (size_t)ks * 36;
                     g0[i] = *(const uint4 *)(pg); g1[i] = *(const uint4 *)(pg + 16); g2[i] = *(const uint32_t *)(pg + 32);
                     u0[i] = *(const uint4 *)(pu); u1[i] = *(const uint4 *)(pu + 16); u2[i] = *(const uint32_t *)(pu + 32);
                 } else if constexpr (WTYPE == 1) {
+                    const uint8_t * pg = Wg + (size_t)row * wrow_bytes + (size_t)ks * 68;
+                    const uint8_t * pu = Wu + (size_t)row * wrow_bytes + (size_t)ks * 68;
                     g0[i] = *(const uint4 *)(pg); g1[i] = *(const uint4 *)(pg + 16); g3[i] = *(const uint4 *)(pg + 32); g4[i] = *(const uint4 *)(pg + 48); g2[i] = *(const uint32_t *)(pg + 64);
                     u0[i] = *(const uint4 *)(pu); u1[i] = *(const uint4 *)(pu + 16); u3[i] = *(const uint4 *)(pu + 32); u4[i] = *(const uint4 *)(pu + 48); u2[i] = *(const uint32_t *)(pu + 64);
                 } else if constexpr (WTYPE == 3) {
+                    const uint8_t * pg = Wg + (size_t)row * wrow_bytes + (size_t)(ks >> 2) * 144;
+                    const uint8_t * pu = Wu + (size_t)row * wrow_bytes + (size_t)(ks >> 2) * 144;
+                    const size_t qo = 16 + (size_t)(ks & 3) * 32;
                     g0[i] = *(const uint4 *)(pg); g1[i] = *(const uint4 *)(pg + qo); g3[i] = *(const uint4 *)(pg + qo + 16);
                     u0[i] = *(const uint4 *)(pu); u1[i] = *(const uint4 *)(pu + qo); u3[i] = *(const uint4 *)(pu + qo + 16);
                 } else if constexpr (WTYPE == 4) {
+                    const uint8_t * pg = Wg + (size_t)row * wrow_bytes + (size_t)ks * 48;
+                    const uint8_t * pu = Wu + (size_t)row * wrow_bytes + (size_t)ks * 48;
                     g0[i] = *(const uint4 *)(pg); g1[i] = *(const uint4 *)(pg + 16); g3[i] = *(const uint4 *)(pg + 32);
                     u0[i] = *(const uint4 *)(pu); u1[i] = *(const uint4 *)(pu + 16); u3[i] = *(const uint4 *)(pu + 32);
                 } else if constexpr (WTYPE == 5) { /* IQ3_S: fields non-contiguous, store_lds loads from Wg/Wu */ }
@@ -1084,18 +1179,76 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
             } else { g0[i] = g1[i] = u0[i] = u1[i] = g3[i] = u3[i] = g4[i] = u4[i] = make_uint4(0,0,0,0); g2[i] = u2[i] = 0; }
         }
 #pragma unroll
+        for (int i = 0; i < B_ITEMS; ++i) {
             const int c = tid + i * MMB_NT; const int off = (c & 7) * 8;
+            bst[i] = (brow[i] >= 0) ? *(const uint4 *)(Xh + (size_t)brow[i] * K + ks * MMB_BK + off) : make_uint4(0,0,0,0);
+        }
+    };
+    auto store_lds_a = [&](int ksh, const int abo) {
 #pragma unroll
+        for (int i = 0; i < A_ITEMS; ++i) { const int row = SPLIT_A ? (tid % BM) : (tid + i * MMB_NT); if (row < BM) {
+            if constexpr (WTYPE == 0) {
                 mmb_dq_row36(g0[i], g1[i], g2[i], (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
                 mmb_dq_row36(u0[i], u1[i], u2[i], (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 1) {
                 mmb_dq_row68(g0[i], g1[i], g3[i], g4[i], g2[i], (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
                 mmb_dq_row68(u0[i], u1[i], u3[i], u4[i], u2[i], (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 3) {
                 mmb_dq_row_q4k(g0[i], g1[i], g3[i], ksh, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
                 mmb_dq_row_q4k(u0[i], u1[i], u3[i], ksh, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 4) {
                 mmb_dq_row_q5_1(g0[i], g1[i], g3[i], (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
                 mmb_dq_row_q5_1(u0[i], u1[i], u3[i], (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (SPLIT_A) {
                 mmb_dq_iq3s_r<PARTS>(iqr[0], (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE), tid / BM);
                 mmb_dq_iq3s_r<PARTS>(iqr[1], (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE), tid / BM);
+            } else if constexpr (WTYPE == 5) {
+                mmb_dq_row_iq3s(Wg + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 110, ksh & 3, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_iq3s(Wu + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 110, ksh & 3, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 6) {
+                mmb_dq_row_q5k(Wg + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 176, ksh & 3, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_q5k(Wu + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 176, ksh & 3, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 7) {
+                mmb_dq_row_q6k(Wg + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 210, ksh & 3, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_q6k(Wu + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 210, ksh & 3, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 8) {
+                mmb_dq_row_iq4xs(Wg + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 136, ksh & 3, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_iq4xs(Wu + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 136, ksh & 3, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 9) {
+                mmb_dq_row_q3k(Wg + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 110, ksh & 3, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_q3k(Wu + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 110, ksh & 3, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 10) {
+                mmb_dq_row_iq3xxs(Wg + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 98, ksh & 3, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_iq3xxs(Wu + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 98, ksh & 3, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 11) {
+                mmb_dq_row_q4_0(Wg + (size_t)row * wrow_bytes + (size_t)ksh * 36, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_q4_0(Wu + (size_t)row * wrow_bytes + (size_t)ksh * 36, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 12) {
+                mmb_dq_row_q4_1(Wg + (size_t)row * wrow_bytes + (size_t)ksh * 40, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_q4_1(Wu + (size_t)row * wrow_bytes + (size_t)ksh * 40, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 13) {
+                mmb_dq_row_q5_0(Wg + (size_t)row * wrow_bytes + (size_t)ksh * 44, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_q5_0(Wu + (size_t)row * wrow_bytes + (size_t)ksh * 44, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 14) {
+                mmb_dq_row_mxfp4_perm(Wg + (size_t)row * wrow_bytes + (size_t)ksh * 34, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_mxfp4_perm(Wu + (size_t)row * wrow_bytes + (size_t)ksh * 34, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 20) {
+                mmb_dq_row_mxfp4(Wg + (size_t)row * wrow_bytes + (size_t)ksh * 34, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_mxfp4(Wu + (size_t)row * wrow_bytes + (size_t)ksh * 34, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 15 || WTYPE == 19) {
+                mmb_dq_row_nvfp4(Wg + (size_t)row * wrow_bytes + (size_t)ksh * 36, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE), WTYPE == 15);
+                mmb_dq_row_nvfp4(Wu + (size_t)row * wrow_bytes + (size_t)ksh * 36, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE), WTYPE == 15);
+            } else if constexpr (WTYPE == 16) {
+                mmb_dq_row_iq2s(Wg + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 82, ksh & 3, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_iq2s(Wu + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 82, ksh & 3, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 17) {
+                mmb_dq_row_iq2xs(Wg + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 74, ksh & 3, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_iq2xs(Wu + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 74, ksh & 3, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } else if constexpr (WTYPE == 18) {
+                mmb_dq_row_iq2xxs(Wg + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 66, ksh & 3, (uint32_t *)(Ag + (abo + row) * MMB_LDS_STRIDE));
+                mmb_dq_row_iq2xxs(Wu + (size_t)row * wrow_bytes + (size_t)(ksh >> 2) * 66, ksh & 3, (uint32_t *)(Au + (abo + row) * MMB_LDS_STRIDE));
+            } } }
+    };
     auto store_lds_b = [&](const int bbo) {
 #pragma unroll
         for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; *(uint4 *)(Bs + (bbo + (c >> 3)) * MMB_LDS_STRIDE + (c & 7) * 8) = bst[i]; }
@@ -1161,11 +1314,14 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
             } else { __syncthreads(); __syncthreads(); }
         }
     }
+}
 
 template <int BM, int BN, int WTM, int WTN, int WTYPE, bool DBUF = false, bool DBUF2 = false>
 __global__ void __launch_bounds__(MMB_NT, 2)
+mmb_routed_glu_kernel(const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu, const size_t expert_bytes, const uint16_t * __restrict__ Xh,
         float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
         const int32_t * __restrict__ ids_src, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ bounds,
+        const uint32_t * __restrict__ desc, const int M, const int K) {
     __shared__ __align__(16) uint16_t Ag[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
     __shared__ __align__(16) uint16_t Au[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
     __shared__ __align__(16) uint16_t Bs[(DBUF2 ? 2 : 1) * BN * MMB_LDS_STRIDE];
@@ -1174,6 +1330,10 @@ __global__ void __launch_bounds__(MMB_NT, 2)
     const int e = dsc & 0xffff, jt = dsc >> 16;
     const int r0 = bounds[e] + jt * BN, cnt = bounds[e + 1] - r0;
     const int m0 = blockIdx.x * BM;
+    const size_t wrow_bytes = WTYPE == 3 ? (size_t)(K / 256) * 144 : WTYPE == 4 ? (size_t)(K / 32) * 24 : WTYPE == 5 ? (size_t)(K / 256) * 110 : WTYPE == 6 ? (size_t)(K / 256) * 176 : WTYPE == 7 ? (size_t)(K / 256) * 210 : WTYPE == 8 ? (size_t)(K / 256) * 136 : WTYPE == 9 ? (size_t)(K / 256) * 110 : WTYPE == 10 ? (size_t)(K / 256) * 98 : WTYPE == 11 ? (size_t)(K / 32) * 18 : WTYPE == 12 ? (size_t)(K / 32) * 20 : WTYPE == 13 ? (size_t)(K / 32) * 22 : (WTYPE == 14 || WTYPE == 20) ? (size_t)(K / 32) * 17 : (WTYPE == 15 || WTYPE == 19) ? (size_t)(K / 64) * 36 : WTYPE == 16 ? (size_t)(K / 256) * 82 : WTYPE == 17 ? (size_t)(K / 256) * 74 : WTYPE == 18 ? (size_t)(K / 256) * 66 : WTYPE == 1 ? (size_t)(K / 32) * 34 : (size_t)(K / 32) * 18;
+    mmb_tile_gemm_glu<BM, BN, WTM, WTN, WTYPE, true, DBUF, DBUF2>(Wg + (size_t)e * expert_bytes + (size_t)m0 * wrow_bytes, Wu + (size_t)e * expert_bytes + (size_t)m0 * wrow_bytes, wrow_bytes, M - m0, Xh, K,
+        [&](int i) { return (i < cnt) ? ids_src[r0 + i] : -1; }, D, Dh, store_f32, M, [&](int i) { return (i < cnt) ? ids_dst[r0 + i] : -1; }, m0, cnt, Ag, Au, Bs);
+}
 
 // F32 x F32 -> F32 GEMM with F32-equivalent precision on WMMA: each operand is split into F16 hi + F16 lo at tile load and
 // the product is accumulated as hi*hi + hi*lo + lo*hi in F32 (lo*lo ~2^-22 relative, dropped). Used for the F32 MoE router.
@@ -1209,6 +1369,8 @@ __device__ __forceinline__ void mmb_split2(float x, uint16_t & hi, uint16_t & lo
 // IQ3_S Flash-Next otherwise pad the 256-row dense tile).
 template<int MMAX, int TT, bool XBF16 = false, bool WBF16 = false>
 __global__ void __launch_bounds__(MMB_NT)
+mmb_tiny_m_f32_kernel(const void * __restrict__ Wv, const float * __restrict__ X,
+                      float * __restrict__ D, const int M, const int K, const int T) {
     constexpr int NWARPS = MMB_NT / 32;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int t0 = (blockIdx.x * NWARPS + w) * TT;
@@ -1221,9 +1383,13 @@ __global__ void __launch_bounds__(MMB_NT)
     const float4   * xrow[TT];
     const uint16_t * xhrow[TT];
 #pragma unroll
+    for (int i = 0; i < TT; ++i) {
         const int t = t0 + i;
         // out-of-range tokens get a valid dummy row; their results are dropped on the way out
         const int tr = t < T ? t : 0;
+        xrow[i]  = (const float4 *) (X + (size_t) tr * K);
+        xhrow[i] = (const uint16_t *) X + (size_t) tr * K;
+    }
     for (int k4 = lane; k4 < nk4; k4 += 32) {
         const int k = k4 << 2;
         float4 xv[TT], wv[MMAX];
@@ -1242,9 +1408,16 @@ __global__ void __launch_bounds__(MMB_NT)
             }
         }
 #pragma unroll
+        for (int m = 0; m < MMAX; ++m) {
             if (m >= M) { wv[m] = make_float4(0.f, 0.f, 0.f, 0.f); continue; }
+            if constexpr (WBF16) {
+                const uint2 p = *(const uint2 *) ((const uint16_t *) Wv + (size_t) m * K + k);   // K % 4 == 0: 8-byte aligned
                 wv[m] = make_float4(gm_bf2f((uint16_t) p.x), gm_bf2f((uint16_t) (p.x >> 16)),
                                     gm_bf2f((uint16_t) p.y), gm_bf2f((uint16_t) (p.y >> 16)));
+            } else {
+                wv[m] = *(const float4 *) ((const float *) Wv + (size_t) m * K + k);
+            }
+        }
 #pragma unroll
         for (int i = 0; i < TT; ++i)
 #pragma unroll
@@ -1255,13 +1428,20 @@ __global__ void __launch_bounds__(MMB_NT)
     }
     // lane partial -> warp total, one shuffle tree reused for every (token, row)
 #pragma unroll
+    for (int i = 0; i < TT; ++i) {
         const int t = t0 + i;
         if (t >= T) continue;
 #pragma unroll
+        for (int m = 0; m < MMAX; ++m) {
             if (m >= M) break;
             float s = (acc[i][m].x + acc[i][m].y) + (acc[i][m].z + acc[i][m].w);
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) s += __shfl_down(s, off);
+            if (lane == 0) D[(size_t) t * M + m] = s;
+        }
+    }
+}
+// The tiny-M dispatch (TT / MMAX / bf16-activation variants), shared by the F32 and the BF16 weight.
 template <bool WBF16>
 static void mmb_tiny_m_launch(const void * W, const float * Xf, const bool xh, float * Df, const int M, const int K, const int T,
                               const int tt, cudaStream_t stream) {
@@ -1287,6 +1467,7 @@ static void mmb_tiny_m_launch(const void * W, const float * Xf, const bool xh, f
 
 template <int BM, int BN, int WTM, int WTN, bool TWO>
 __global__ void __launch_bounds__(MMB_NT, 2)
+mmb_f32split_kernel(const float * __restrict__ W, const float * __restrict__ X, float * __restrict__ D, const int M, const int K, const int T) {
     constexpr int BKs = 32, LS = BKs + 8, WAVES_M = BM / WTM, TM = WTM / 16, TN = WTN / 16;
     __shared__ __align__(16) uint16_t Ah[BM * LS], Al[BM * LS], Bh[BN * LS], Bl[BN * LS];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave % WAVES_M, wn = wave / WAVES_M;
@@ -1301,10 +1482,12 @@ __global__ void __launch_bounds__(MMB_NT, 2)
     constexpr int A_CH = BM * BKs / 4, B_CH = BN * BKs / 4;
     for (int k0 = 0; k0 < K; k0 += BKs) {
         for (int idx = tid; idx < A_CH; idx += MMB_NT) { const int row = idx >> 3, c4 = (idx & 7) * 4; const int m = m0 + row;
+            float4 v = make_float4(0.f,0.f,0.f,0.f); if (m < M) v = *(const float4 *)(W + (size_t) m * K + k0 + c4);
             uint16_t h[4], l[4]; mmb_split2(v.x,h[0],l[0]); mmb_split2(v.y,h[1],l[1]); mmb_split2(v.z,h[2],l[2]); mmb_split2(v.w,h[3],l[3]);
             *(uint2 *)(Ah + row * LS + c4) = make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16));
             *(uint2 *)(Al + row * LS + c4) = make_uint2((uint32_t)l[0] | ((uint32_t)l[1] << 16), (uint32_t)l[2] | ((uint32_t)l[3] << 16)); }
         for (int idx = tid; idx < B_CH; idx += MMB_NT) { const int row = idx >> 3, c4 = (idx & 7) * 4; const int t = t0 + row;
+            float4 v = make_float4(0.f,0.f,0.f,0.f); if (t < T) v = *(const float4 *)(X + (size_t) t * K + k0 + c4);
             uint16_t h[4], l[4]; mmb_split2(v.x,h[0],l[0]); mmb_split2(v.y,h[1],l[1]); mmb_split2(v.z,h[2],l[2]); mmb_split2(v.w,h[3],l[3]);
             *(uint2 *)(Bh + row * LS + c4) = make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16));
             *(uint2 *)(Bl + row * LS + c4) = make_uint2((uint32_t)l[0] | ((uint32_t)l[1] << 16), (uint32_t)l[2] | ((uint32_t)l[3] << 16)); }
@@ -1334,9 +1517,14 @@ __global__ void __launch_bounds__(MMB_NT, 2)
     }
     const int cm = lane & 15, cn = lane >> 4;
 #pragma unroll
+    for (int i = 0; i < TM; ++i) { const int m = m0 + wm * WTM + i * 16 + cm; if (m >= M) continue;
 #pragma unroll
         for (int j = 0; j < TN; ++j)
 #pragma unroll
+            for (int e = 0; e < 8; ++e) { const int t = t0 + wn * WTN + j * 16 + MMB_ACC_M(e, cn); if (t < T) D[(size_t) t * M + m] = acc[i][j][e]; } }
+}
+
+// two tile classes: experts with >= thresh rows get BN_BIG-row tiles, the rest BN_SMALL-row tiles (fewer wasted rows on tiny experts)
 __global__ void mmb_build_desc2(const int32_t * __restrict__ bounds, uint32_t * __restrict__ desc_big, uint32_t * __restrict__ desc_small,
         const int E, const int nbig_max, const int nsmall_max, const int BN_BIG, const int BN_SMALL, const int thresh) {
     __shared__ int sb[1024], ss[1024];
@@ -1360,6 +1548,12 @@ __global__ void mmb_build_desc2(const int32_t * __restrict__ bounds, uint32_t * 
     for (int jt = 0; jt < ts; ++jt) { const int idx = bs + jt; if (idx < nsmall_max) desc_small[idx] = (uint32_t)e | ((uint32_t)jt << 16); }
 }
 
+struct mmb_cache_entry { const ggml_tensor * root; const void * data; size_t n; ggml_cuda_pool_alloc<uint16_t> * buf; };
+// Pinned producer slots (pinned until the next producer of the same slot): 0 = generic MMB-GEMM
+// activation copies, 1 = HC gate, 2 = GLU, 3 = routed MoE output, 4 = HC normalized stream xn.
+// Slot 4 exists because xn is the one activation with *delayed* consumers (dsv4_hc_pre src[0] and
+// the tiny-M inject GEMMs), so its copy cannot share the aggressively-reused generic slot 0 -- and
+// dsv4_hc_pre itself reads x from the slot while writing its own output to slot 0.
 static constexpr int MMB_SLOT_COUNT = 5;
 // All state the MMB BF16-activation machinery needs for one backend context: the per-graph activation
 // cache, the pinned producer slots, the BF16-only/copy marks and their lifetime.  It is per context
@@ -1372,6 +1566,7 @@ static constexpr int MMB_SLOT_COUNT = 5;
 struct mmb_ctx_state {
     std::vector<mmb_cache_entry> cache;
     mmb_cache_entry slots[MMB_SLOT_COUNT] = {};
+    size_t slot_cap[MMB_SLOT_COUNT] = {0, 0, 0, 0, 0};
     std::unordered_set<const ggml_tensor *> bf16_only;
     // "also emit a BF16 copy" mark: the F32 output stays valid; producers that can emit a BF16 side
     // copy write it into slot 0 and the MMB activation conversion finds and skips it.
@@ -1434,7 +1629,9 @@ enum mmb_geom_id { MMB_GEOM_GFX11_SPLIT = 0, MMB_GEOM_R4_256x128 = 1 };
     int  glu            = 1;     // fused routed gate+up+GLU
     int  bf16w          = 1;     // BF16 dense weights
     int  tiny_m_bf16    = 0;     // the tiny-M warp-per-token kernel for BF16 weights with M <= 8 (see mmb_tiny_m_bf16_ok)
+    int  small_tile     = 0;     // BF16 dense on the R4 path: smaller tiles when the 256x128 grid is small (see mmb_small_tile_grid)
     int  small_grid     = 64;    // ... the workgroup count a tile must reach to be taken
+    int  routed         = 1;     // the routed MoE (MUL_MAT_ID) path + its fused GLU
     int  dense_geom     = MMB_GEOM_GFX11_SPLIT;  // see mmb_geom_id
 static mmb_arch_cfg mmb_arch_defaults(const int cc) {
     mmb_arch_cfg c;   // the gfx1151 / pre-S11 values for every field
@@ -1658,6 +1855,7 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
     // enqueued before this conversion, so the stream order still protects it.
     mmb_cache_entry reused;
     bool have_reused = false;
+    if (!cache.empty() && cache.size() >= mmb_cache_max()) {
         mmb_cache_entry & old = cache.front();
         if (old.buf != nullptr && old.n >= n) {
             reused = old;
@@ -1666,6 +1864,7 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
             ctx.pool_stack_kill(old.buf);
         }
         cache.erase(cache.begin());
+    }
     if (have_reused) {
         cache.push_back({mmb_root(t), t->data, n, reused.buf});
         return cache.back().buf->get();
@@ -1674,9 +1873,12 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
     // of the compute (`ggml_cuda_mmb_yield_caches`), so it never outlives the graph and the slab's wide band
     // may serve it (or, when the band is not armed, the pool, exactly as before).
     auto * buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
+    ctx.pool_stack_push(buf, mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
     cache.push_back({mmb_root(t), t->data, n, buf});
     return buf->get();
 }
+static const uint16_t * mmb_bf16_activation(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const size_t n, cudaStream_t stream,
+                                             const bool producer_ok = false) {
     const ggml_tensor * root = mmb_root(src1);
     for (auto & e : mmb_state().slots) if (e.buf && e.root == root && e.data == src1->data && e.n == n) return e.buf->get();
     for (auto & e : mmb_state().cache) if (e.root == root && e.data == src1->data && e.n == n) return e.buf->get();
@@ -1699,10 +1901,12 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
       if (lg && (int) cnt++ < (lg > 1 ? lg : 200)) fprintf(stderr, "MMB_CVT %s op=%s ne=[%lld,%lld,%lld,%lld] view_src=%s src0=%s(%s) n=%zu data=%p root=%p\n", src1->name, ggml_op_name(src1->op), (long long) src1->ne[0], (long long) src1->ne[1], (long long) src1->ne[2], (long long) src1->ne[3], src1->view_src ? src1->view_src->name : "-", src1->src[0] ? src1->src[0]->name : "-", src1->src[0] ? ggml_op_name(src1->src[0]->op) : "-", n, src1->data, (const void *) root); }
     mmb_cvt_f32_bf16<<<(unsigned)((n / 8 + 255) / 256), 256, 0, stream>>>((const float *) src1->data, buf, n);
     return buf;
+}
 
 // Shadow BF16 copies of IQ4_NL dense weights: dequantised once (same LUT*scale -> BF16 RNE as mmb_dq_row36, so the
 // WMMA inputs are bitwise identical) so the dense GEMM runs the dequant-free WTYPE=2 path.
 __global__ void mmb_dq_q6k_bf16_kernel(const uint8_t * __restrict__ W, uint16_t * __restrict__ out, const size_t nblocks) {
+    const size_t b = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
     const uint8_t * p  = W + b * 210;
     const uint8_t * ql = p, * qh = p + 128;
@@ -1726,6 +1930,7 @@ __global__ void mmb_dq_q6k_bf16_kernel(const uint8_t * __restrict__ W, uint16_t 
 }
 
 __global__ void mmb_dq_iq4nl_bf16_kernel(const uint8_t * __restrict__ W, uint16_t * __restrict__ out, const size_t nblocks) {
+    const size_t b = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nblocks) return;
     const uint8_t * p = W + b * 18;
     const float d = mmb_h2f(*(const uint16_t *) p);
@@ -1743,6 +1948,7 @@ __global__ void mmb_dq_iq4nl_bf16_kernel(const uint8_t * __restrict__ W, uint16_
 }
 static std::unordered_map<const void *, uint16_t *> g_mmb_shadow;
 static std::map<std::pair<const void *, const void *>, uint16_t *> g_mmb_shadow_pair;   // concat(w0, w1) along rows -> BF16 copy
+static size_t g_mmb_shadow_bytes = 0;
 int mmb_shadow_mode() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_SHADOW"); return e ? atoi(e) : mmb_cfg_for_device(d).shadow_mode; }); }
 bool   mmb_shadow()    { return mmb_shadow_mode() != 0; }
 bool   mmb_shadow_q6k(){ return mmb_shadow_mode() >= 1; }
@@ -1936,6 +2142,7 @@ static uint64_t mmb_wtype_mask() {
             while (*p == ',' || *p == ' ') ++p;
             const char * q = p;
             while (*q && *q != ',' && *q != ' ') ++q;
+            const size_t n = (size_t) (q - p);
             if (n) for (const auto & x : tab) if (strlen(x.n) == n && strncmp(x.n, p, n) == 0) mask |= 1ull << x.t;
             p = q;
         }
@@ -1983,6 +2190,7 @@ static uint64_t mmb_dense_tmask() {
             while (*p == ',' || *p == ' ') ++p;
             const char * q = p;
             while (*q && *q != ',' && *q != ' ') ++q;
+            const size_t n = (size_t) (q - p);
             if (n) for (const auto & x : tab) if (strlen(x.n) == n && strncmp(x.n, p, n) == 0) mask |= 1ull << x.t;
             p = q;
         }
@@ -2044,9 +2252,14 @@ const uint16_t * ggml_cuda_mmb_cache_lookup(const ggml_tensor * t) {
 }
 uint16_t * ggml_cuda_mmb_slot_reserve(ggml_backend_cuda_context & ctx, int slot, const ggml_tensor * t, size_t n) {
     mmb_cache_entry & e = mmb_state().slots[slot];
+    size_t & cap = mmb_state().slot_cap[slot];
+    // wip/slab-transient-absorption (step 2b-2): the slot buffer used to be kept for the life of the
+    // context (only its key was reset per graph).  It is now released by `ggml_cuda_mmb_yield_caches` at the
+    // end of every compute, i.e. it is a per-graph buffer like the cache -- so it may come from the wide band.
     if (e.buf && cap < n) { ctx.pool_stack_kill(e.buf); e.buf = nullptr; }
     if (!e.buf) {
         e.buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
+        ctx.pool_stack_push(e.buf, mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
         cap = n;
     }
     e.root = mmb_root(t); e.data = t->data; e.n = n;
@@ -2268,10 +2481,12 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         const ggml_tensor * x_root = src1;
         while (x_root->view_src) x_root = x_root->view_src;
         const uint16_t * Xh = ggml_cuda_mmb_is_bf16_only(x_root) ? ggml_cuda_mmb_cache_lookup(x_root)
+                            : use_xh ? mmb_bf16_activation(ctx, src1, (size_t) T * K, stream, mmb_bf16_dense()) : nullptr;
         const float * Xf = Xh ? (const float *) Xh : (const float *) src1->data;
         mmb_tiny_m_launch<true>(src0->data, Xf, Xh != nullptr, (float *) dst->data, M, K, T, mmb_tiny_m_f32_tt(), stream);
         return;
     }
+    const uint16_t * xhp = mmb_bf16_activation(ctx, src1, (size_t) T * K, stream, src0->type == GGML_TYPE_BF16 && mmb_bf16_dense());
     const uint8_t * W = (const uint8_t *) src0->data; float * D = (float *) dst->data;
     // The tall tile is a 384-row panel, so an M below this wastes most of it.  The model emits an M=4
     // (HC inject) GEMM that otherwise takes the tall tile for 4 of 384 rows; the reference routes it
@@ -2295,6 +2510,7 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     // consumer reads that BF16 copy instead of round-tripping the F32 tensor.  The mark alone is
     // enough to allocate the slot; mmb_hc16() keeps the historical "always allocate" behaviour
     // for A/B (with an F32 store left in place because the mark is what suppresses it).
+    uint16_t * Dh = ((mmb_hc16() || ggml_cuda_mmb_is_bf16_only(dst)) && K == 320 && M == 10240) ? ggml_cuda_mmb_slot_reserve(ctx, 1, dst, (size_t) T * M) : nullptr;
     bool store_f32 = !(Dh && ggml_cuda_mmb_is_bf16_only(dst));
     if (ggml_cuda_mmb_blk16() && !Dh && ggml_cuda_mmb_is_bf16_only(dst) && (M & 7) == 0) {
         Dh = (uint16_t *) dst->data; store_f32 = false;
@@ -2430,6 +2646,8 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     }
     if (gdbg) fprintf(stderr, "HC_GATEMIX FIRED xn=%s w=%s K=%d M=%d E=%d T=%d\n", xn->name, w->name, K, M, E, T);
     cudaStream_t stream = ctx.stream();
+    const uint16_t * lo16 = mmb_bf16_activation(ctx, lo, (size_t) T * K, stream);
+    uint16_t * outh = ggml_cuda_mmb_slot_reserve(ctx, 3, dst, (size_t) T * E);
     const bool store_f32 = !(outh && ggml_cuda_mmb_is_bf16_only(dst));
     dim3 grid(E / 32, (T + 127) / 128);
     hc_gate_mix_kernel<4><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo16, xn16, (float *) dst->data, outh, store_f32, E, K, T, scale, bias);
@@ -2438,6 +2656,7 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 }
 
 static void mmb_routed_kernel_dispatch(const ggml_tensor * w, dim3 gbig, dim3 gsmall, cudaStream_t stream,
+        const uint8_t * W, const size_t eb, const uint16_t * xhp, float * D, uint16_t * Dh, const bool store_f32,
         const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
         const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int) {
     if (w->type == GGML_TYPE_Q4_K) {
@@ -2504,6 +2723,8 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int n_rows_x = ne11 * T, n_rows = n_used * T;
     constexpr int BN = 128;
 
+    const uint16_t * xhp = mmb_bf16_activation(ctx, src1, (size_t) n_rows_x * K, stream);
+
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_rows);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_rows);
     ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), E + 1);
@@ -2525,6 +2746,7 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
     ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);
     mmb_build_desc2<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc_small.get(), E, nbig_max, nsmall_max, BN, BN_SMALL, THRESH);
 
+    const uint8_t * W = (const uint8_t *) src0->data; float * D = (float *) dst->data; const size_t eb = (size_t) src0->nb[2];
     uint16_t * Dh = (mmb_down16_flag() && ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
     const bool store_f32 = Dh == nullptr;
     if (Dh) { static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_DOWN16 routed down BF16 in place: M=%d K=%d rows=%d\n", M, K, n_rows); }
@@ -2548,6 +2770,7 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
 }
 
 static void mmb_routed_glu_kernel_dispatch(const ggml_tensor * gw, dim3 gbig, dim3 gsmall, cudaStream_t stream,
+        const uint8_t * Wg, const uint8_t * Wu, const size_t eb, const uint16_t * xhp, float * D, uint16_t * Dh, const bool store_f32,
         const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
         const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int) {
     if (gw->type == GGML_TYPE_Q4_K) {
@@ -2613,6 +2836,15 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
     const int ne11 = (int) src1->ne[1], T = (int) src1->ne[2], n_used = (int) ids->ne[0];
     const int n_rows_x = ne11 * T, n_rows = n_used * T;
     constexpr int BN = 128;
+    const uint16_t * xhp = mmb_bf16_activation(ctx, src1, (size_t) n_rows_x * K, stream);
+    // The slot buffer is a LONG-LIVED pool block: `ggml_cuda_mmb_slot_reserve` pushes it on the pool stack and
+    // it is released by `ggml_cuda_mmb_yield_caches` after the graph, not at the end of this scope.  It must
+    // therefore be taken BEFORE any plain pool allocation in this function: the pool asserts LIFO (the VMM
+    // pool; the non-VMM one silently corrupts its accounting), and a plain temporary allocated *before* the
+    // push is freed *below* it.  That is what aborted a Flash-Next run on gfx1151 -- the block being freed was
+    // `desc_small` (2176 B) while the slot was still live (GGML_CUDA_POOL_TRACE stack, 2026-11-08).  Same rule
+    // as the `hc_combine_norm` fix (R13); see `pool_stack` in common.cuh.
+    uint16_t * Dh = ggml_cuda_mmb_slot_reserve(ctx, 2, glu, (size_t) n_rows * M);
     const bool store_f32 = !ggml_cuda_mmb_is_bf16_only(glu);
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_rows);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_rows);
@@ -2635,6 +2867,7 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
     ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);
     mmb_build_desc2<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc_small.get(), E, nbig_max, nsmall_max, BN, BN_SMALL, THRESH);
     static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_GLU fused gate/up+swiglu: M=%d K=%d rows=%d store_f32=%d\n", M, K, n_rows, (int) store_f32);
+    const uint8_t * Wg = (const uint8_t *) gw->data, * Wu = (const uint8_t *) uw->data; float * D = (float *) glu->data; const size_t eb = (size_t) gw->nb[2];
     dim3 gbig((M + 63) / 64, nbig_max), gsmall((M + 63) / 64, nsmall_max);
     mmb_routed_glu_kernel_dispatch(gw, gbig, gsmall, stream, Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), desc_small.get(), M, K, BN, BN_SMALL);
     CUDA_CHECK(cudaGetLastError());
@@ -2645,6 +2878,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
     if (!w) return;
     if (mmb_is_resident_q6k(w)) {
         if (!mmb_shadow_q6k() || g_mmb_shadow.count(w->data) > 0) return;
+        const size_t n = (size_t) w->ne[0] * w->ne[1], bytes = n * 2;
         if (g_mmb_shadow_bytes + bytes > mmb_shadow_cap()) { fprintf(stderr, "MMB_SHADOW cap reached; %s stays Q6_K\n", w->name); return; }
         uint16_t * buf = nullptr;
         if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { fprintf(stderr, "MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
@@ -2658,10 +2892,13 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
     const bool concat = mmb_is_row_concat(w);
     if (!concat && !mmb_is_resident_iq4(w)) return;
     if (concat ? g_mmb_shadow_pair.count({w->src[0]->data, w->src[1]->data}) > 0 : g_mmb_shadow.count(w->data) > 0) return;
+    const size_t n = (size_t) w->ne[0] * w->ne[1];
+    const size_t bytes = n * 2;
     if (g_mmb_shadow_bytes + bytes > mmb_shadow_cap()) { static bool warned = false; if (!warned) { fprintf(stderr, "MMB_SHADOW cap reached at %.1f MB; further weights stay IQ4_NL\n", g_mmb_shadow_bytes / 1048576.0); warned = true; } return; }
     uint16_t * buf = nullptr;
     if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { fprintf(stderr, "MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
     if (concat) {
+        const size_t n0 = (size_t) w->src[0]->ne[0] * w->src[0]->ne[1], n1 = (size_t) w->src[1]->ne[0] * w->src[1]->ne[1];
         mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n0 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[0]->data, buf, n0 / 32);
         mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n1 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[1]->data, buf + n0, n1 / 32);
         g_mmb_shadow_pair[{w->src[0]->data, w->src[1]->data}] = buf;

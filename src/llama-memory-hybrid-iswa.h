@@ -71,6 +71,7 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    uint32_t graph_extra_entries() const override;
 
     // state write/load
 

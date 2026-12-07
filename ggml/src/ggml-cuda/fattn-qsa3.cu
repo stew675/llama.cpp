@@ -75,6 +75,7 @@ static __device__ __forceinline__ v8f qsa3_wmma_f16(const qsa3_frag_t a, const q
 // rank-sort it into srow[q] and set sflag[q]. Sentinel 0x7FFFFFFF for invalid (-1 / >= nk) entries.
 #define QSA3_SENT 0x7FFFFFFF
 __global__ __launch_bounds__(256) void qsa3_rows_kernel(
+        const int * __restrict__ ids, const size_t i1, const int ns, const int nk, const int bitmap_words,
         int * __restrict__ srow, int * __restrict__ sflag) {
     extern __shared__ int ent[];   // [ns] normalized keys (the sortedness check and the fallback sort)
     // Bitmap path (only when bitmap_words > 0, see the launcher): a nk-bit cell presence map plus the
@@ -84,12 +85,14 @@ __global__ __launch_bounds__(256) void qsa3_rows_kernel(
     __shared__ int unsorted;
     __shared__ int nvalid;
     const int q = blockIdx.x, tid = threadIdx.x;
+    const int * row = reinterpret_cast<const int *>(reinterpret_cast<const char *>(ids) + (size_t) q * i1);
     for (int j = tid; j < ns; j += 256) { const int key = row[j]; ent[j] = (key >= 0 && key < nk) ? key : QSA3_SENT; }
     if (tid == 0) { unsorted = 0; }
     __syncthreads();
     for (int j = tid; j + 1 < ns; j += 256) { if (ent[j] > ent[j+1]) { unsorted = 1; } }
     __syncthreads();
     if (unsorted) {
+        int * dst = srow + (size_t) q * ns;
         if (bitmap_words > 0) {
             // The row is the indexer's top-k selection, i.e. a SET of cell ids, so a presence bitmap
             // enumerates it in ascending order - exactly the order the rank sort produces - for
@@ -151,31 +154,41 @@ static __device__ __forceinline__ int qsa3_get(const int * __restrict__ p, const
 // here, at merge time, so the attention kernel needs no per-cell load/branch in its hot loop: the
 // block-level `kv` test it already does then carries the same -inf.  Bit-identical to applying the
 // predicate in the attention kernel (the umask bit indexes the same cell: 4*block + cc).
+// `cell_vis` is the caller's row for THIS query's sequence column (a unified cache holds every
+// sequence of the batch in one stream, so a cell's owning sequence is a per-QUERY property).
 static __device__ __forceinline__ bool qsa3_cell_visible(const int * cell_vis, const int qv, const int c) {
     if (cell_vis == nullptr) { return true; }
     const int cv = cell_vis[c];
     return cv >= 0 && cv <= qv;
 }
 __global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
+        const int * __restrict__ ids, const size_t i1, const int n_q, const int ns, const int nk,
         const int * __restrict__ srow, const int * __restrict__ sflag,
         const int * __restrict__ cell_vis, const int * __restrict__ q_vis,
+        const int * __restrict__ q_vis_col,
         uint32_t * __restrict__ ublk, uint16_t * __restrict__ umask, int * __restrict__ ucount, const int cap) {
     extern __shared__ int rows_s[];
     __shared__ int scan_s[QSA3_MERGE_LANES];
     const int lane = threadIdx.x;
     const int g = blockIdx.x;
     // per-query visibility key (only when the derived-visibility predicate is in force; the mask path
-    // passes cell_vis == nullptr and is applied by the attention kernel)
+    // passes cell_vis == nullptr and is applied by the attention kernel), and the per-query cell
+    // COLUMN when the batch holds more than one sequence
     const int * cvis = cell_vis;
+    const int * cvisq[QSA3_G];
     int qvv[QSA3_G];
 #pragma unroll
-    for (int qi = 0; qi < QSA3_G; ++qi) { qvv[qi] = (cvis != nullptr && q_vis != nullptr) ? q_vis[QSA3_G*g + qi] : 0; }
+    for (int qi = 0; qi < QSA3_G; ++qi) {
+        qvv[qi]   = (cvis != nullptr && q_vis != nullptr) ? q_vis[QSA3_G*g + qi] : 0;
+        cvisq[qi] = cvis != nullptr ? cvis + (q_vis_col != nullptr ? (size_t) q_vis_col[QSA3_G*g + qi]*nk : 0) : nullptr;
+    }
 #pragma unroll
     for (int qi = 0; qi < QSA3_G; ++qi) {
         const int q = QSA3_G * g + qi;
         int * dst = rows_s + qi * ns;
         if (q < n_q) {
             const bool rw = sflag[q] == 0;
+            const int * src = rw ? reinterpret_cast<const int *>(reinterpret_cast<const char *>(ids) + (size_t) q * i1) : srow + (size_t) q * ns;
             for (int j = lane; j < ns; j += QSA3_MERGE_LANES) { dst[j] = qsa3_get(src, j, nk, rw); }
         } else {
             for (int j = lane; j < ns; j += QSA3_MERGE_LANES) { dst[j] = QSA3_SENT; }
@@ -264,10 +277,10 @@ __global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
                     const int * rr = rp[qi];
                     int pn = p[qi];
                     if ((head[qi] & 3) == 0 && pn + 3 < pe[qi] && rr[pn+3] == head[qi] + 3 && rr[pn+1] == head[qi] + 1 && rr[pn+2] == head[qi] + 2) {
-                        for (int k2 = 0; k2 < 4; ++k2) { if (qsa3_cell_visible(cvis, qvv[qi], head[qi] + k2)) { mk |= 1u << (4*qi + k2); } }
+                        for (int k2 = 0; k2 < 4; ++k2) { if (qsa3_cell_visible(cvisq[qi], qvv[qi], head[qi] + k2)) { mk |= 1u << (4*qi + k2); } }
                         pn += 4;
                     }
-                    else { do { const int c2 = rr[pn]; if (qsa3_cell_visible(cvis, qvv[qi], c2)) { mk |= 1u << (4*qi + (c2 & 3)); } ++pn; } while (pn < pe[qi] && (rr[pn] >> 2) == b); }
+                    else { do { const int c2 = rr[pn]; if (qsa3_cell_visible(cvisq[qi], qvv[qi], c2)) { mk |= 1u << (4*qi + (c2 & 3)); } ++pn; } while (pn < pe[qi] && (rr[pn] >> 2) == b); }
                     p[qi] = pn; head[qi] = pn < pe[qi] ? rr[pn] : QSA3_SENT;
                 }
             }
@@ -300,6 +313,8 @@ __global__ __launch_bounds__(256) void qsa3_pack_keys_kernel(
     const int r  = t >> 6;
     const int qq = r % q;                     // n >> 2
     const int h  = r / q;
+    const uint16_t * s = nat + (size_t) 16 * j + (size_t) 256 * h + (size_t) 256 * H * (4 * qq + n0);
+    uint16_t * d = pk + (size_t) 16 * n0 + (size_t) 64 * j + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
     *reinterpret_cast<uint4 *>(d)     = *reinterpret_cast<const uint4 *>(s);
     *reinterpret_cast<uint4 *>(d + 8) = *reinterpret_cast<const uint4 *>(s + 8);
 }
@@ -314,8 +329,12 @@ __global__ __launch_bounds__(256) void qsa3_pack_values_kernel(
     const int r  = t >> 8;
     const int qq = r % q;
     const int h  = r / q;
+    const uint16_t * s = nat + d + (size_t) 256 * h + (size_t) 256 * H * (4 * qq);
+    uint16_t * o = pv + (size_t) 4 * d + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
+    const size_t ks = (size_t) 256 * H;
     uint16_t v[4];
 #pragma unroll
+    for (int k = 0; k < 4; ++k) { v[k] = s[(size_t) k * ks]; }
     *reinterpret_cast<uint2 *>(o) = make_uint2((uint32_t) v[0] | ((uint32_t) v[1] << 16), (uint32_t) v[2] | ((uint32_t) v[3] << 16));
 }
 
@@ -411,6 +430,7 @@ static __global__ __launch_bounds__(256) void qsa3_pack_values_q8_0_kernel(
 }
 
 struct qsa3_layout {
+    size_t q1, q2, o1, o2, m1;
     int nk, n_q, gqa, cap;
     float scale;
 };
@@ -449,6 +469,9 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
             const int qi = row / HQ, h = row - HQ*qi;
             const int query = QSA3_G * g + qi;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (query < s.n_q) {
+                v = *reinterpret_cast<const float4 *>(reinterpret_cast<const char *>(q) + (size_t) query * s.q1 + (size_t) (kvh * s.gqa + h) * s.q2 + (size_t) (32*w + dq) * 4);
+            }
             const uint16_t h0 = __builtin_bit_cast(uint16_t, (_Float16) v.x * hs), h1 = __builtin_bit_cast(uint16_t, (_Float16) v.y * hs);
             const uint16_t h2 = __builtin_bit_cast(uint16_t, (_Float16) v.z * hs), h3 = __builtin_bit_cast(uint16_t, (_Float16) v.w * hs);
             *reinterpret_cast<uint2 *>(stage + row * 32 + dq) = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
@@ -520,8 +543,14 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
                 const int d = 32*w + 16*t + r;
 #if defined(RDNA4)
                 // the lane's two runs are keys 4*hi..4*hi+3 (block kb_hi) and 4*hi+8..4*hi+11 (kb_{hi+2})
+                const uint2 v0 = *reinterpret_cast<const uint2 *>(pvg + (size_t) (hi ? kb1 : kb0) * 1024 + d * 4);
+                const uint2 v1 = *reinterpret_cast<const uint2 *>(pvg + (size_t) (hi ? kb3 : kb2) * 1024 + d * 4);
                 vf[t] = __builtin_bit_cast(qsa3_frag_t, (uint2[2]){v0, v1});
 #else
+                const uint2 v0 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb0 * 1024 + d * 4);
+                const uint2 v1 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb1 * 1024 + d * 4);
+                const uint2 v2 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb2 * 1024 + d * 4);
+                const uint2 v3 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb3 * 1024 + d * 4);
                 vf[t] = __builtin_bit_cast(qsa3_frag_t, (uint2[4]){v0, v1, v2, v3});
 #endif
             }
@@ -661,6 +690,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
             const int row = 16*i + rr, qi = row / HQ, h = row - HQ*qi;
             const int query = QSA3_G * g + qi;
             if (query < s.n_q) {
+                float * dst = reinterpret_cast<float *>(reinterpret_cast<char *>(out) + (size_t) query * s.o2 + (size_t) (kvh * s.gqa + h) * s.o1) + 32*w + dq;
                 *reinterpret_cast<float4 *>(dst) = *reinterpret_cast<const float4 *>(ostage + rr * 32 + dq);
             }
         }
@@ -772,10 +802,13 @@ template <typename T>
 struct qsa3_scratch {
     ggml_cuda_pool_alloc<T> pool;
     T *    ptr    = nullptr;
+    size_t n      = 0;
     int    device = -1;
     bool   slab   = false;
 
+    qsa3_scratch(ggml_backend_cuda_context & c, size_t n_) : pool(c.pool()), n(n_), device(c.device) {
         if (n > 0 && ggml_cuda_slab_active(device)) {
+            size_t gen = 0;
             void * p = ggml_cuda_slab_wide_aux_alloc(device, n * sizeof(T), &gen);
             if (p != nullptr) {
                 ptr  = (T *) p;
@@ -787,6 +820,7 @@ struct qsa3_scratch {
             pool.alloc(n);
             ptr = pool.get();
         }
+    }
     ~qsa3_scratch() {
         if (slab) {
             ggml_cuda_slab_wide_aux_free(device, ptr, n * sizeof(T));
@@ -805,6 +839,7 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const ggml_tensor * mask = dst->src[4];
     const ggml_tensor * cell_vis = dst->src[5];
     const ggml_tensor * q_vis    = dst->src[6];
+    const ggml_tensor * q_vis_col = dst->src[10];   // per-query sequence column (null = one sequence)
     const ggml_tensor * pk   = dst->src[7];   // natural F16 [D, n_head_kv, n_kv]; packed below
     const ggml_tensor * pv   = dst->src[8];
 
@@ -853,16 +888,23 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     qsa3_scratch<int>      srow(ctx, (size_t) n_q * ns);
     qsa3_scratch<int>      sflag(ctx, (size_t) n_q);
     {
+        // rows-kernel dynamic smem: [ns] keys + the nk-bit presence bitmap + 256 scan offsets.
+        // When that does not fit the 48 KiB budget (a very long cache) the kernel falls back to the
+        // rank sort and only the key array is allocated.
         const int    bitmap_words = (nk + 31) / 32;
+        const size_t rows_smem_bm = (size_t) ns * sizeof(int) + (size_t) bitmap_words * sizeof(uint32_t) + 256 * sizeof(int);
         const bool   rows_bitmap  = rows_smem_bm <= 48 * 1024;
+        const size_t rows_smem    = rows_bitmap ? rows_smem_bm : (size_t) ns * sizeof(int);
         const ggml_cuda_kernel_launch_params launch(dim3(n_q), dim3(256), rows_smem, ctx.stream());
         ggml_cuda_kernel_launch(qsa3_rows_kernel, launch, (const int *) ids->data, ids->nb[1], ns, nk,
                                 rows_bitmap ? bitmap_words : 0, srow.get(), sflag.get());
         CUDA_CHECK(cudaGetLastError());
+        const ggml_cuda_kernel_launch_params launch2(dim3(ngroups), dim3(QSA3_MERGE_LANES), (size_t) QSA3_G * ns * sizeof(int), ctx.stream());
         ggml_cuda_kernel_launch(qsa3_merge_kernel, launch2, (const int *) ids->data, ids->nb[1], n_q, ns, nk,
                                 (const int *) srow.get(), (const int *) sflag.get(),
                                 (mask == nullptr && cell_vis != nullptr) ? (const int *) cell_vis->data : nullptr,
                                 (mask == nullptr && q_vis    != nullptr) ? (const int *) q_vis->data    : nullptr,
+                                (mask == nullptr && cell_vis != nullptr && q_vis_col != nullptr) ? (const int *) q_vis_col->data : nullptr,
                                 ublk.get(), umask.get(), ucount.get(), cap);
         CUDA_CHECK(cudaGetLastError());
     }

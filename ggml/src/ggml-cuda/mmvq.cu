@@ -2170,6 +2170,7 @@ void ggml_cuda_mul_mat_vec_q(
             if (shared_q8_on && fusion->shared_up && sd != nullptr && sd->ne[0] == dst->ne[0] && sd->ne[1] == 1 &&
                     sd->ne[2] == 1 && sd->ne[3] == 1 && ggml_is_contiguous(sd) &&
                     (dst->ne[1] + 1)*(dst->ne[0]/QK8_1) <= GGML_CUDA_MOE_GLU_Q8_CNT) {
+                const size_t ts_sd = ggml_type_size(sd->type);
                 bool sfound = false;
                 void * sq8 = ctx.q8_1_cache_get(sd, ctx.curr_stream_no, ne0_padded/QK8_1*sizeof(block_q8_1),
                                                 sd->ne[0], sd->ne[1], sd->ne[2], sd->ne[3],
@@ -2254,6 +2255,12 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t src1_q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+
+    // Quantize src1 to Q8_1 once per graph; matmuls sharing the same src1 data
+    // (views of the same tensor included) reuse the buffer.  The cache identity is the
+    // root's data pointer, but the buffer is filled from this tensor's pointer, so only
+    // offset-free views may take the root's entry.
     const ggml_tensor * src1_key = src1;
     while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
         src1_key = src1_key->view_src;
@@ -2339,6 +2346,7 @@ static __global__ void ssm_gate_beta_fused_q8_0(
     const int row = blockIdx.x;
     constexpr int warp_size = 32;
     const int tid = warp_size*threadIdx.y + threadIdx.x;
+    constexpr int qk = 32; // Q8_0 block size
     constexpr int qi = QI8_0; // int32 per Q8_0 block
     constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
     const int blocks_per_row_x = ncols_x / qk;
@@ -2409,6 +2417,7 @@ void ggml_cuda_op_ssm_gate_beta(
     // buffer is filled from this tensor's pointer, so only offset-free views may take
     // the root's entry.
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const ggml_tensor * src1_key = src1;
     while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
         src1_key = src1_key->view_src;
@@ -2640,6 +2649,7 @@ void ggml_cuda_op_ssm_conv_l2_gatebeta(
     // buffer is filled from this tensor's pointer, so only offset-free views may take
     // the root's entry.
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const ggml_tensor * src1_key = src1;
     while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
         src1_key = src1_key->view_src;
@@ -2734,6 +2744,7 @@ static __global__ void shexp_down_gated_q8_0(
     const int row = blockIdx.x;
     constexpr int warp_size = 32;
     const int tid = warp_size*threadIdx.y + threadIdx.x;
+    constexpr int qk = 32; // Q8_0 block size
     constexpr int qi = QI8_0; // int32 per Q8_0 block
     constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
 
@@ -2818,7 +2829,14 @@ void ggml_cuda_op_shexp_down_gate(
         GGML_LOG_INFO("SHEXP DOWN GATE %s ncols=%d exact=1\n", dst->name, (int) dst->ne[1]);
     }
 
+    cudaStream_t stream = ctx.stream();
+    const size_t ts_src1 = ggml_type_size(swiglu->type);
+
+    // Quantize the swiglu to Q8_1 once per graph.  The cache identity is the root's data
+    // pointer, but the buffer is filled from this tensor's pointer, so only offset-free
+    // views may take the root's entry.
     const int64_t ne10_padded = GGML_PAD(swiglu->ne[0], MATRIX_ROW_PADDING);
+    const size_t q8_1_size = swiglu->ne[3]*swiglu->ne[2] * swiglu->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const ggml_tensor * src1_key = swiglu;
     while (src1_key->view_src != nullptr && swiglu->data == src1_key->data) {
         src1_key = src1_key->view_src;
@@ -3097,9 +3115,12 @@ int ggml_cuda_mul_mat_id_weighted_down_try_fuse(ggml_backend_cuda_context & ctx,
     bool valid = experts == node && node->ne[1] == n_used &&
         ggml_cuda_mul_mat_id_weighted_rdna3_5_ok(experts, weights, output);
 
+    for (int j = 0; valid && j < n_used; ++j) {
         const ggml_tensor * view = cgraph->nodes[i + 2 + j];
         valid = view->op == GGML_OP_VIEW && view->src[0] == mul &&
             view->ne[0] == mul->ne[0] && view->ne[1] == mul->ne[2] && view->ne[2] == 1 && view->ne[3] == 1 &&
+            view->nb[0] == sizeof(float) && view->nb[1] == mul->nb[2] && view->view_offs == size_t(j) * mul->nb[1];
+    }
     const int add_start = i + 2 + n_used;
     if (valid) {
         const ggml_tensor * first = cgraph->nodes[add_start];

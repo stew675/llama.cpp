@@ -2458,6 +2458,16 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * kv_idx);
 
+    // issue #445: the per-token cell column of the derived visibility.  `cell_vis` is
+    // [n_kv, n_col, n_stream] and n_col is the number of DISTINCT SEQUENCES of the ubatch: a unified
+    // cache (`--kv-unified`) holds every sequence of the batch in one stream, so which cells belong to
+    // a token's own sequence is a per-SEQUENCE property and one row per stream cannot express it.
+    // `q_vis_col` is [n_tps, n_stream] I32 and names the token's column; NULL = a one-sequence batch
+    // (column 0, the pre-#445 form, byte-identical).
+    GGML_API void ggml_flash_attn_qsa_set_vis_col(
+            struct ggml_tensor * a,
+            struct ggml_tensor * q_vis_col);
+
     // wip/kv-residency (TODO #118) B-A step 2: resolve a QSA selection through a page table.
     //
     // The attention KV lives in two places: `mirror_k`/`mirror_v` are the AUTHORITATIVE,
@@ -2506,15 +2516,18 @@ extern "C" {
     // src1: cell -> block map [n_kv, n_stream] I32
     // src2: per-cell additive [n_kv, n_tps, n_stream] F16 or F32 (attention mask or bias), or
     //       NULL when the additive is derived from src3/src4 (see below)
-    // src3: per-cell positions [n_kv, n_stream] I32, or NULL (derived visibility: the position of
-    //       the cell in this stream's sequence, -1 for an empty or foreign cell; the kernel then
-    //       adds 0 for a visible cell and -INFINITY for a hidden one, replacing src2)
+    // src3: per-cell positions [n_kv, n_col, n_stream] I32, or NULL (derived visibility: the position
+    //       of the cell in that sequence column, -1 for an empty or foreign cell; the kernel then
+    //       adds 0 for a visible cell and -INFINITY for a hidden one, replacing src2).  n_col is the
+    //       number of distinct sequences of the ubatch (1 for the single-sequence case).
     // src4: per-token query positions [n_tps, n_stream] I32, or NULL (required with src3)
     // src5: per-block bias state [n_blocks, n_stream] I32, or NULL (derived per-block bias: -1 for
     //       a block that is not complete for this stream, INT32_MAX for the spare block holding
     //       the unpooled tail cells, else the position of the block's first cell; the caller must
     //       then NOT add the per-block bias into score0 itself)
     // src6: per-token tail start [n_tps, n_stream] I32, or NULL (required with src5)
+    // src8: per-token src3 COLUMN [n_tps, n_stream] I32, or NULL (issue #445: a batch with more than
+    //       one sequence indexes src3 per sequence, so each token reads the cells of its own one)
     // k:   number of top cells to return
     GGML_API struct ggml_tensor * ggml_indexer_top_k(
             struct ggml_context * ctx,
@@ -2527,6 +2540,11 @@ extern "C" {
             struct ggml_tensor  * blk_tail,
             struct ggml_tensor  * blk_cells,
             int                   k);
+
+    // issue #445: the per-token column into `cell_pos` (see ggml_flash_attn_qsa_set_vis_col).
+    GGML_API void ggml_indexer_top_k_set_vis_col(
+            struct ggml_tensor * a,
+            struct ggml_tensor * q_col);
 
     // Fused indexer block-pool + rms-norm (qwen4exp QSA): replaces the per-op chain
     // get_rows(blk_cells) -> r-slice sum -> scale(1/r) -> rms_norm for the per-token
@@ -2748,6 +2766,7 @@ extern "C" {
     // op params: [0] = K, [1] = n_pend (replay only, 0 without), [2] = keep (replay only).
     // The delivery's rollback is the REPLAY form (ggml_gated_delta_net_ext below, campaign TODO #401); the
     // K-snapshot form is upstream's deprecated one and is kept for upstream's callers and tests.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
             struct ggml_tensor  * k,
@@ -2755,11 +2774,18 @@ extern "C" {
             struct ggml_tensor  * g,
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
+            int64_t               K);
+
+    // the same op in upstream's REPLAY form: first runs the pending tokens of the previous ubatch, so
+    // that a rollback only drops pending tokens instead of restoring a snapshot.
+    // replay (optional, set all of pend_k, pend_v, pend_gb and n_rep, or none):
     //   pend_k  : [S_k, H_k, n_pend, n_seqs]
     //   pend_v  : [S_v, H_v, n_pend, n_seqs]
     //   pend_gb : [g0, H_v, 2*n_pend, n_seqs], the gates of the n_pend tokens, then their betas (in element 0)
     //   n_rep   : I32 [n_seqs], number of pending tokens to replay (<= n_pend)
     // the state output is the state after the replay if keep is true, else the final state.
+    // op param 1 is n_pend (0 without replay): backends that do not implement the replay reject the op
+    // when it is set.  A replay op is always K == 1 and never writes snapshots.
     GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2860,6 +2886,25 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+    // hc_mix: fused hyper-connection mixer (qwen4exp / Flash-Next decode).
+    // x [n_embd, hc, n_tokens] F32 (the raw hc residual) -> dst [n_embd + hc,
+    // n_tokens] whose head is mixed [n_embd, n_tokens] and whose tail is the
+    // inject scatter [hc, n_tokens] (the model views both out of the one
+    // tensor; the combine consumes the inject view). The op runs the grouped
+    // RMSNorm over each stream (eps in op_params), the gamma scale (w_norm),
+    // the two Q8_0 LoRA products with silu/sigmoid gating, the stream
+    // collapse, and the F32 inject product:
+    //   xn     = rms(x) * w_norm
+    //   lo     = silu(w_down^T xn / hc)
+    //   gate   = sigmoid(w_up^T lo)
+    //   mixed  = (1/hc) * sum_c xn * gate
+    //   inject = w_inject^T xn / hc (w_inject may be null: no tail, no inject)
+    // Bit-exactness: the CUDA kernels mirror the unfused ops (rms_norm_f32,
+    // the gamma MUL rounding, the mmvq Q8_0 accumulation at M = 1, and the
+    // mmvf float2-pair FMA accumulation for the F32 inject), so mixed and
+    // inject are byte-identical to the unfused chain outputs.  The 1/hc on
+    // `inject` is build_hc_mix's SCALE: the tail is the *scatter logit* the
+    // combine consumes, not the raw dot product.
     GGML_API struct ggml_tensor * ggml_hc_mix(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,

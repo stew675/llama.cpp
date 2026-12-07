@@ -158,10 +158,16 @@ static __global__ void kv_pool_map_fill_kernel(
         const int      * __restrict__ tbl,
         const int      * __restrict__ miss,
         const int        miss_cap,
+        const char     * __restrict__ mk, const size_t mk_row, char * __restrict__ pk, const size_t pk_row,
+        const char     * __restrict__ mv, const size_t mv_row, char * __restrict__ pv, const size_t pv_row,
         const int        page_cells,
         const int        n_blocks,
         const int        n_pages,
         const int        n_cells) {
+    const size_t tid     = (size_t) blockIdx.x*blockDim.x + threadIdx.x;
+    const size_t nthread = (size_t) gridDim.x*blockDim.x;
+
+    // map
     for (int i = (int) tid; i < n_ids; i += (int) nthread) {
         const int cell = ids[i];
         if (cell < 0 || cell >= n_cells) {
@@ -177,7 +183,15 @@ static __global__ void kv_pool_map_fill_kernel(
     // fill
     const int n_miss = min(ctr[1], miss_cap);
     if (n_miss > 0) {
+        const size_t k_words = (size_t) page_cells*mk_row / 4;
+        const size_t v_words = (size_t) page_cells*mv_row / 4;
+
+        for (size_t t = tid; t < (size_t) n_miss*(k_words + v_words); t += nthread) {
+            const bool   is_v = t >= (size_t) n_miss*k_words;
+            const size_t u    = is_v ? t - (size_t) n_miss*k_words : t;
+            const size_t wrow = is_v ? v_words : k_words;
             const int    p    = (int) (u / wrow);
+            const size_t o    = u % wrow;
             const int    b    = miss[p];
             if (b < 0 || b >= n_blocks) {
                 continue;
@@ -187,10 +201,15 @@ static __global__ void kv_pool_map_fill_kernel(
                 continue;
             }
             if (is_v) {
+                const uint32_t * src = (const uint32_t *) (mv + (size_t) b*page_cells*mv_row);
+                uint32_t       * dst = (uint32_t       *) (pv + (size_t) s*page_cells*pv_row);
                 dst[o] = src[o];
             } else {
+                const uint32_t * src = (const uint32_t *) (mk + (size_t) b*page_cells*mk_row);
+                uint32_t       * dst = (uint32_t       *) (pk + (size_t) s*page_cells*pk_row);
                 dst[o] = src[o];
             }
+        }
     }
 
     if (blockIdx.x == 0 && threadIdx.x == 0) {
@@ -207,10 +226,23 @@ static __global__ void kv_pool_verify_kernel(
         const int        n_ids,
         int            * __restrict__ ctr,
         const int      * __restrict__ tbl,
+        const char     * __restrict__ mk, const size_t mk_row, const char * __restrict__ pk, const size_t pk_row,
+        const char     * __restrict__ mv, const size_t mv_row, const char * __restrict__ pv, const size_t pv_row,
         const int        page_cells,
         const int        n_pages,
         const int        n_cells) {
+    const size_t k_words = (size_t) page_cells*mk_row / 4;
+    const size_t v_words = (size_t) page_cells*mv_row / 4;
+    const size_t nthread = (size_t) gridDim.x*blockDim.x;
+    const size_t tid     = (size_t) blockIdx.x*blockDim.x + threadIdx.x;
+
+    for (size_t t = tid; t < (size_t) n_ids*(k_words + v_words); t += nthread) {
+        const bool   is_v = t >= (size_t) n_ids*k_words;
+        const size_t u    = is_v ? t - (size_t) n_ids*k_words : t;
+        const size_t wrow = is_v ? v_words : k_words;
         const int    i    = (int) (u / wrow);
+        const size_t o    = u % wrow;
+
         const int c = ids[i];
         if (c < 0 || c >= n_cells) {
             continue;
@@ -222,6 +254,13 @@ static __global__ void kv_pool_verify_kernel(
             continue;
         }
         uint32_t av = 0, dv = 0;
+        if (is_v) {
+            av = ((const uint32_t *) (mv + (size_t) b*page_cells*mv_row))[o];
+            dv = ((const uint32_t *) (pv + (size_t) s*page_cells*pv_row))[o];
+        } else {
+            av = ((const uint32_t *) (mk + (size_t) b*page_cells*mk_row))[o];
+            dv = ((const uint32_t *) (pk + (size_t) s*page_cells*pk_row))[o];
+        }
         if (av != dv) {
             const int n = atomicAdd(&ctr[7], 1);
             if (n < 8) {
@@ -229,6 +268,7 @@ static __global__ void kv_pool_verify_kernel(
                         n, is_v ? "V" : "K", c, b, s, o, av, dv, i);
             }
         }
+    }
 }
 
 // ours: the drop form (ggml_kv_pool_drop).  The writer rule above re-fills a resident page only when the batch

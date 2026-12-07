@@ -167,6 +167,10 @@ __device__ __forceinline__ gdn_v8bf gdn_fragT(const unsigned short * src, int pi
     int k0  = kbase + 4 * (lane >> 4);
     union { unsigned short h[8]; gdn_v8bf f; } u;
 #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        u.h[e]     = src[(size_t) (k0 + e) * pitch + idx];
+        u.h[4 + e] = src[(size_t) (k0 + 8 + e) * pitch + idx];
+    }
     return u.f;
 }
 
@@ -384,9 +388,15 @@ gdn_bf16_kkt_cuda(
         GDN_BAR();
 
         // ---- store: one row of the inverse is 64 bf16, contiguous in HBM --------------------
+        {
             unsigned short * op = A_sc + ((int64_t) (c * n_seqs * GDN_BF16_BT) * H + hv) * GDN_BF16_BT
                                       + (int64_t) nq * (GDN_BF16_BT * GDN_BF16_BT * H);
+            const size_t orow = (size_t) H * GDN_BF16_BT;
+            for (int r = tid / 8; r < rows; r += GDN_BF16_KKT_NTHR / 8) {
                 const int c8 = (tid & 7) * 8;
+                *(uint4 *) (op + (size_t) r * orow + c8) = *(const uint4 *) (&s.A[r][c8]);
+            }
+        }
         if (hh + 1 < HG_RATIO) GDN_BAR();
     }
 }
@@ -531,7 +541,9 @@ gdn_bf16_scan_cuda(
         const int lim = nval - 1;
         const unsigned short * ag = A_sc + ((int64_t) c0 * n_seqs * H + h) * GDN_BF16_BT
                                         + (int64_t) nq * (GDN_BF16_BT * GDN_BF16_BT * H);
+        const size_t ars = (size_t) H * GDN_BF16_BT;
         const float * qg = q + (int64_t) iq3 * sq3 + (int64_t) c0 * sq2 + hq * sq1;
+        const size_t qrs = (size_t) sq2;   // token stride of q (permuted-safe)
         const float * gbase = g + ((int64_t) nq * n_tokens + c0) * H + h;
         const float * bbase = beta + ((int64_t) nq * n_tokens + c0) * H + h;
         float * obase = attn_out + ((int64_t) nq * n_tokens + c0) * H * GDN_BF16_VD + (int64_t) h * GDN_BF16_VD;
@@ -896,6 +908,8 @@ static bool launch_gdn_bf16_scan(
         neqk1_magic, rq3_magic, scale, state_seq_stride, dbg);
 }
 
+bool ggml_cuda_op_gated_delta_net_chunked_bf16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_d_ext, int64_t n_tokens_limit,
+                                               const float * state_in) {
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
     ggml_tensor * src_v     = dst->src[2];
@@ -904,8 +918,12 @@ static bool launch_gdn_bf16_scan(
     ggml_tensor * src_state = dst->src[5];
 
     GGML_TENSOR_LOCALS(int64_t, neq, src_q, ne);
+    GGML_TENSOR_LOCALS(size_t , nbq, src_q, nb);
     GGML_TENSOR_LOCALS(int64_t, nek, src_k, ne);
+    GGML_TENSOR_LOCALS(size_t , nbk, src_k, nb);
     GGML_TENSOR_LOCALS(int64_t, nev, src_v, ne);
+    GGML_TENSOR_LOCALS(size_t,  nbv, src_v, nb);
+
     const int64_t S_v      = nev0;
     const int64_t H        = nev1;
     const int64_t n_tokens = (n_tokens_limit > 0 && n_tokens_limit < nev2) ? n_tokens_limit : nev2;
@@ -921,6 +939,8 @@ static bool launch_gdn_bf16_scan(
     const float * g_d = (const float *) src_g->data;
     const float * b_d = (const float *) src_beta->data;
     // state_in: a replay op passes the state its pending tokens just replayed into (its own output slot)
+    const float * s_d = state_in != nullptr ? state_in : (const float *) src_state->data;
+
     float * dst_d     = (float *) dst->data;
     // state_d_ext: fused-cache slot base when the GDN->cpy is fused (K == 1: single slot)
     float * state_d   = state_d_ext ? state_d_ext : dst_d + S_v * H * n_tokens * n_seqs;   // K == 1: single slot
@@ -943,6 +963,7 @@ static bool launch_gdn_bf16_scan(
     const int64_t n_chunks = (n_tokens + GDN_BF16_BT - 1) / GDN_BF16_BT;
     ggml_cuda_pool_alloc<unsigned short> A_sc(ctx.pool(),
         (size_t) n_chunks * H * n_seqs * GDN_BF16_BT * GDN_BF16_BT);
+
     const int64_t hg_ratio = H / neqk1;
     static const int dbg = getenv("GDN_DBG_P") != nullptr ? 1 : (getenv("GDN_DBG_ONES") != nullptr ? 2 : 0);
     switch (hg_ratio) {
@@ -957,6 +978,7 @@ static bool launch_gdn_bf16_scan(
     static const bool dbg_a = getenv("GDN_DBG_A") != nullptr;
     if (dbg_a) {
         // temp debug: dump the first A matrix per (chunk, head) for the first seq
+        const size_t m = (size_t) std::min((int64_t) 2, n_chunks) * n_seqs * H * GDN_BF16_BT * GDN_BF16_BT;
         std::vector<unsigned short> dump(m);
         GGML_ASSERT(hipStreamSynchronize(stream) == hipSuccess);
         GGML_ASSERT(hipMemcpy(dump.data(), A_sc.get(), m * 2, hipMemcpyDeviceToHost) == hipSuccess);
@@ -966,6 +988,9 @@ static bool launch_gdn_bf16_scan(
         for (int64_t cc = 0; cc < 2 && cc < n_chunks; ++cc)
             for (int64_t hh = 0; hh < H; ++hh) {
                 // layout: A_sc[(((chunk*n_seqs + nq)*64 + r)*H + h)*64 + c]
+                const auto at = [&](int r, int c) -> float {
+                    return h2f(dump[(((size_t) ((cc * n_seqs + 0) * GDN_BF16_BT + r) * H + hh) * GDN_BF16_BT + c)]);
+                };
                 if (hh < 4 || hh % 8 == 0)
                     printf("  A[c=%lld][h=%lld]: a00=%f a10=%f a11=%f a63=%f\n",
                            (long long) cc, (long long) hh, at(0, 0), at(1, 0), at(1, 1), at(63, 63));
@@ -974,5 +999,6 @@ static bool launch_gdn_bf16_scan(
     return launch_gdn_bf16_scan(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, A_sc.get(),
         H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, neqk1, rq3,
         scale, state_seq_stride, stream, dbg);
+}
 
 #endif // GGML_USE_HIP && __HIP_PLATFORM_AMD__

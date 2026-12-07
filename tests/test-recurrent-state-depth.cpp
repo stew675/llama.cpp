@@ -1,6 +1,7 @@
 // Deterministic sweep of the recurrent rollback snapshot machinery for the
 // speculative verify band.  For every (n_rs_seq, batch shape, rollback) it:
 //   ctx_roll: decode the full batch, partial-rollback r tokens through the
+//             snapshot path, then replay the removed tokens one at a time;
 //   ctx_ref : decode only the accepted prefix and then the same replay tokens.
 // A correct snapshot restore makes the replayed logits match bit-for-bit
 // (eps allows backend scheduling noise).
@@ -52,13 +53,19 @@ static bool decode_one(llama_context * ctx, llama_token tok, llama_pos pos, llam
 static std::vector<llama_token> make_tokens(
         llama_context * ctx, const llama_vocab * vocab, uint32_t n_tokens, uint32_t n_vocab) {
     std::vector<llama_token> toks;
+    if (llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_NONE) {
         for (uint32_t i = 0; i < n_tokens; ++i) {
             toks.push_back((llama_token) ((7*i + 3) % n_vocab));
         }
+    } else {
         auto toks0 = common_tokenize(ctx, "The quick brown fox jumps over the lazy dog", true);
         if (toks0.empty()) {
             toks0 = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
         }
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            toks.push_back(toks0[i % toks0.size()] + (llama_token) ((i / toks0.size()) % 3));
+        }
+    }
     return toks;
 }
 
@@ -186,6 +193,8 @@ static std::vector<float> run_moved_cell(
 
     // distinct token streams per sequence, drawn from the shared pool
     std::vector<llama_token> pool = make_tokens(ctx_tok, vocab, 64, (uint32_t) n_vocab);
+    auto tok = [&](uint32_t i, uint32_t s) { return pool[(i + 7u*s) % pool.size()]; };
+
     if (ctx == nullptr) {
         return none;
     }
@@ -307,12 +316,16 @@ int main(int argc, char ** argv) {
                 bool ok_a = false, ok_b = false;
                 std::vector<float> a = run_moved_cell(params, model, llama_init->context(), vocab, n_rs_seq, r, false, false, &ok_a);
                 std::vector<float> b = run_moved_cell(params, model, llama_init->context(), vocab, n_rs_seq, r, true,  false, &ok_b);
+                if (!ok_a || !ok_b || a.empty() || a.size() != b.size()) {
                     fprintf(stderr, "FAIL C: n_rs_seq=%u rollback=%u: arm did not run (ok_plain=%d ok_moved=%d)\n",
                             n_rs_seq, r, (int) ok_a, (int) ok_b);
                     ++fail_c;
                     continue;
+                }
                 double d = 0.0;
+                for (size_t t = 0; t < a.size(); ++t) {
                     d = std::max(d, std::fabs((double) a[t] - (double) b[t]));
+                }
                 if (d > eps) {
                     fprintf(stderr, "FAIL C: n_rs_seq=%u rollback=%u max diff=%g\n", n_rs_seq, r, d);
                     ++fail_c;

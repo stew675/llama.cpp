@@ -71,11 +71,22 @@ struct ggml_cuda_graph {
     //   `prop_nodes`   the node header verbatim, `src[]`/`view_src`/`buffer` object identity included --
     //                  that is what the guard compares, and it is why a null/non-null source layout can
     //                  be taken for granted when the src run is walked.
-    //   `prop_srcs`    the data pointer and geometry of every non-null source, in source index order.
+    //   `prop_srcs`    the data pointer, TYPE and geometry of every non-null source, in source index
+    //                  order.  `data`/`ne`/`nb`/`type` is the complete set of source properties the
+    //                  kernels' dispatch reads (a quantised type's block size, `ggml_is_quantized`,
+    //                  `ggml_needs_scale` and the dequant family are all functions of it), and leaving
+    //                  `type` out is not a hypothetical: two types with the same block geometry are
+    //                  invisible to the other three, so a replay would run the wrong dequantisation.
+    //                  Measured (TODO #453): iq3_s and q3_K are both 110 B/block and f16 and bf16 both
+    //                  2 B/element, so a test-harness graph that rebuilds at the same addresses with a
+    //                  different weight type matched every other field and replayed the previous case's
+    //                  kernel -- NaN for iq3_s->q3_K, ~0.5 for f16->bf16.
     //   `prop_src_off` prop_nodes.size() + 1 entries delimiting each node's run in `prop_srcs`.
     struct src_properties {
-        const void * data;
-        int64_t      ne[GGML_MAX_DIMS];
+        const void *    data;
+        enum ggml_type  type;
+        int64_t         ne[GGML_MAX_DIMS];
+        size_t          nb[GGML_MAX_DIMS];
     };
     std::vector<ggml_tensor>    prop_nodes;
     std::vector<uint32_t>       prop_src_off;

@@ -33,14 +33,17 @@ public:
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
-                     bool   rs_replay,
+                 bool       rs_replay,
                      bool   offload,
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                            /* wip/kv-residency B-A: the attention cache may take the attendance pool */
+                     bool   kv_pool = false,
+                     int32_t kv_pool_cells = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -79,6 +82,13 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // Parking (llama_memory_seq_park).  The indexer cache is a cell-for-cell mirror of the attention cache - cell j
+    // is the same token in both, and the model asserts that the two ranges agree - so a park has to move both or
+    // neither.  can_park() asks both caches; seq_park() moves both and refuses (leaving everything where it is) when
+    // they no longer mirror each other, which sends the caller to its save-and-clear fallback.
+    bool can_park() const;
+    bool seq_park(llama_seq_id seq_id, bool park);
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
@@ -108,6 +118,54 @@ public:
 
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+    // incremental block-vector cache access: the F32 pool tensor of indexer layer `il`
+    // (nullptr when the model has no indexer); view [idx_dim x n_blocks x n_stream],
+    // n_blocks = ceil(n_kv/ratio), rows [0, watermark) valid
+    ggml_tensor * get_pool(ggml_context * ctx, int32_t il, uint32_t n_blocks) const;
+
+    // fill the per-step derived-cache host leaves: fill range [from, to) with the score limit == to.
+    // n_bid = count of full blocks per stream (from set_input_qsa's grouping).  Called by the const
+    // set_input_qsa when the derived pool fill is live this step (advance = true); incremental = false
+    // forces a full [0, n_bid) refill without advancing the watermark (e.g. ranked 2D / multi-seq / non-monotonic).
+    void qsa_derived_limits(int32_t * dst_fill_from, int32_t * dst_limit, int n_stream, uint32_t ratio,
+                            const uint32_t * n_bid, bool advance, bool incremental = true) const;
+
+    // block-compressed sparse attention (qwen4exp QSA) over the cells of the indexer cache.
+    // Blocks cut the position line, not the cell array, so no caller assumes a contiguous layout:
+    //   cell_blk  I32 [n_kv, ns]           block each cell belongs to
+    //   blk_cells I32 [ratio*n_blocks, ns] cells making up each block
+    //   blk_pos   I32 [4*n_blocks*ns]      mrope position rows of each block's first token
+    //   bias      F32 [n_kv, n_tokens/ns, ns] -inf where invisible, large where always visible
+    // blk_bias asks for the bias per block instead: [n_blocks, n_tokens/ns, ns]
+    // the caller then adds the attention mask, the only part of the bias that varies within a block
+    //
+    // The per-cell half (the attention mask) has a derived form too, gated by qwen4exp:
+    //   cell_vis  I32 [n_kv, n_col, ns]  a cell's compaction key per SEQUENCE COLUMN, -1 for an empty
+    //                                    cell or one that column's sequence does not own
+    //   q_vis     I32 [n_tokens/ns, ns]  the query token's own compaction key
+    //   q_vis_col I32 [n_tokens/ns, ns]  the query token's cell_vis column (null: column 0)
+    // A cell is visible to a token iff `0 <= cell_vis[cell, col, s] <= q_vis[token, s]`, which is the
+    // mask's predicate without its causal clause.  n_col is the number of DISTINCT SEQUENCES of the
+    // ubatch and not the stream count: a unified cache (`--kv-unified`) puts every sequence of the
+    // batch in ONE stream, so the cells a token may read are a per-sequence property (issue #445 --
+    // before the column axis, every token of a multi-sequence ubatch was given the FIRST token's
+    // sequence, so each sequence but the first read another sequence's context).
+    //
+    // blk_idx/blk_tail are the compact (derived) alternative to the bias tensor: they let the
+    // top-k derive the per-block half of the bias in-kernel from 4 bytes per block instead of
+    // n_tokens/ns.  blk_idx is -1 for a block that is not complete for this stream, INT32_MAX
+    // for the spare block holding the unpooled tail cells, else the position of the block's
+    // first cell; blk_tail holds the per-token tail start.  The per-sequence half of the bias
+    // is not folded in: the visibility (the attention mask, or the derived cell positions)
+    // already drops every cell of a foreign block, so the values stay identical.  A caller
+    // passing blk_idx must not add the bias into the block score itself.
+    void set_input_qsa(ggml_tensor * cell_blk, ggml_tensor * blk_cells, ggml_tensor * blk_pos,
+                       ggml_tensor * bias, ggml_tensor * blk_idx, ggml_tensor * blk_tail,
+                       ggml_tensor * cell_vis, ggml_tensor * q_vis, ggml_tensor * q_vis_col,
+                       const llama_ubatch * ubatch, uint32_t ratio,
+                       bool blk_bias,
+                       int32_t * dst_derived_from = nullptr,
+                       int32_t * dst_derived_lim  = nullptr) const;
 
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
@@ -129,7 +187,41 @@ private:
     // the position an edit at p0 stales the sequence from
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
+    // whether the indexer cache still holds the attention cache's cells, (position, cell) pair for pair
+    bool attn_idx_in_step(llama_seq_id seq_id) const;
+
     stale_pos_t mem_idx_stale = stale_pos_clean();
+    //
+    // incremental block-vector cache ("derived cache", qwen4exp QSA decode waste fix)
+    //
+    // One F32 [indexer_head_size x ceil(kv_size/ratio) x n_stream] tensor per indexer layer
+    // holding the pooled + rms-normed + ROTATED vector of each FULL block, computed once when
+    // the block completes instead of re-pooling the raw cache every decode token.  Lifecycle =
+    // a per-layer host watermark: rows [0, watermark) are valid; any sequence mutation drops the
+    // watermarks (the rows are never read above the watermark, so nothing needs memsetting).
+    // The graph ops (fill + the derived score path) receive the range via per-step host leaves;
+    // set_input_qsa fills them and advances the watermarks (decode-only, env-gated).
+    struct llama_mem_pool_layer {
+        uint32_t il;                  // model layer id (dense-attention, indexer-carrying)
+        uint32_t ratio;               // compress ratio of this layer (blocks = ceil(kv_size/ratio))
+        ggml_tensor * pool = nullptr; // F32 [idx_dim, n_blocks, n_stream]
+    };
+
+    // per-layer derived tensors + the contexts/buffers owning their memory
+    std::vector<llama_mem_pool_layer> pool_layers;
+    std::vector<ggml_context_ptr>      pool_ctxs;
+    std::vector<ggml_backend_buffer_ptr> pool_bufs;
+
+    // watermark per pool layer (rows [0, wm) are valid); decode advances it, seq ops drop it
+    // mutable: set_input_qsa (const) advances it on the decode append path
+    mutable std::vector<uint32_t> pool_wm;
+
+    // the derived path is decode-only; ON by default, GGML_CUDA_QSA_INDEXER_CACHE=0 disables
+    // (the constructor overwrites this from the env)
+    bool derived_enabled = false;
+
+    void pool_invalidate_all();
+    void pool_create(const llama_model & model, const layer_filter_cb & filter_idx);
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -199,6 +291,40 @@ public:
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+    // Cells the QSA block metadata must cover.  The KV view is sized by OCCUPIED cells, but blocks
+    // are keyed by POSITION, and a cache whose positions run ahead of its cells has blocks past that
+    // view: the MTP draft context never receives the cells an M-RoPE image pins to one position, so
+    // after an image its highest position leads its cell count by the image's grid size.  Sizing the
+    // block tensors from get_n_kv() then makes the fill walk past the window (assert / corrupt read);
+    // use max(get_n_kv(), highest stored position + 1), padded to 256 like get_n_kv() so graph reuse
+    // keeps its cadence.  (Ported from the other solution's b0f31f587.)
+    uint32_t qsa_n_kv_window() const;
+
+    // [QSA_SCORE_BOUNDS] precondition for trimming the indexer scorer to the columns a query strip
+    // can actually see: one sequence whose occupied cache cells carry unique non-negative positions
+    // (so the complete blocks are enumerated in ascending logical block order and a block's ordinal
+    // cannot exceed its logical block number).  M-RoPE images pin several cells to one position, so
+    // they fail the uniqueness check and stay unbounded.
+    bool qsa_position_prefix(const llama_ubatch & ubatch) const;
+
+    // [QSA_SCORE_BOUNDS] per query strip, the number of leading score columns the strip can see
+    // (the complete-block ordinals that are fully inside its causal prefix, plus the incomplete
+    // tail block the fused top-k carries as cells), or an empty vector when the bound does not
+    // apply.  `strip` is in tokens, `budget` = indexer_top_k / ratio.
+    std::vector<int64_t> qsa_score_key_limits(const llama_ubatch & ubatch, int64_t n_blocks,
+            int64_t strip, uint32_t ratio, int64_t budget) const;
+
+    void set_input_qsa(ggml_tensor * cell_blk, ggml_tensor * blk_cells, ggml_tensor * blk_pos,
+                       ggml_tensor * bias, ggml_tensor * blk_idx, ggml_tensor * blk_tail,
+                       ggml_tensor * cell_vis, ggml_tensor * q_vis, ggml_tensor * q_vis_col,
+                       const llama_ubatch * ubatch, uint32_t ratio,
+                       bool blk_bias,
+                       int32_t * dst_derived_from = nullptr,
+                       int32_t * dst_derived_lim  = nullptr) const;
+
+    // F32 derived-cache view of indexer layer `il` ([idx_dim x n_blocks x n_stream]); nullptr
+    // when the model carries no indexer or the layer is not a pool layer
+    ggml_tensor * get_pool(ggml_context * ctx, int32_t il, uint32_t n_blocks) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

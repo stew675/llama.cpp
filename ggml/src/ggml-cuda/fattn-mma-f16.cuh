@@ -655,6 +655,7 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
                 if ((use_sparse ? i_KV >= 0 : true) && (!oob_check || i < i_sup)) {
                     // el_off counts elements within the row and a bf16 element is 2 bytes, so the
                     // chunk at (el_off + k*h2_per_chunk*2) starts at 2*el_off + 16*k bytes.
+#pragma unroll
                     for (int l = 0; l < h2_per_chunk; ++l) {
                         tmp[l] = __float22half2_rn(ggml_cuda_cast<float2>(tmp_bf[l]));
                     }
@@ -674,6 +675,7 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
     // 4: max  4*16= 64 bytes,  32 half
     // 5: max  2*16= 32 bytes,  16 half
     // 6: max  1*16= 16 bytes,   8 half
+template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse,
          bool use_indices>
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
@@ -765,10 +767,12 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
         // 4: max  4*16= 64 bytes,  32 half
         // 5: max  2*16= 32 bytes,  16 half
         // 6: max  1*16= 16 bytes,   8 half
+template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
     flash_attn_ext_f16_load_tile_impl<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, true>
+template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
@@ -1014,6 +1018,7 @@ static constexpr __device__ int flash_attn_ext_f16_band_depth() {
 #endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
 }
 
+template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, ggml_type type_K, ggml_type type_V,
     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
     bool band_fetch_ahead = false, bool band_wide = false>
@@ -1759,7 +1764,7 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 };
 #endif // defined(TURING_MMA_AVAILABLE)
 
-template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, typename T_K, typename T_V>
+template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, ggml_type type_K, ggml_type type_V,
     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup,
     bool band_fetch_ahead = false, bool band_wide = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
@@ -2893,6 +2898,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 // translation unit of its own (template-instances/fattn-mma-f16-band-fetch-ahead-*.cu): next to the kernel without it,
 // it changes how the compiler optimizes the code the two share, and with it the compiled code of that kernel (not its
 // results).
+template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool band_wide = false>
 fattn_kernel_t ggml_cuda_flash_attn_ext_mma_f16_band_fetch_ahead_kernel() {
     return flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, false, false, true, band_wide, type_K, type_V>;
 }
@@ -2931,6 +2937,7 @@ static_assert([]() constexpr {
 // ggml_cuda_fattn_mma_get_config_rdna) and is dispatched from the band branch in fattn.cu.  It is a
 // separate instantiation because a prefill that shares the instantiation would be compiled with the
 // band's __launch_bounds__ (r126).
+template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool band_wide = false>
 void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * KQV = dst;
     const int id = ggml_cuda_get_device();

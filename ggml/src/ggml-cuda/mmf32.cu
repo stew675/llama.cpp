@@ -44,12 +44,20 @@ static __global__ __launch_bounds__((BM/TMR)*(BN/TNC)) void mul_mat_f32_skinny_k
 
     for (int k0 = k0b; k0 < k1b; k0 += BK) {
         // weight tile: rows m0.., k columns k0..  (global reads coalesced along k)
+        for (int idx = tid; idx < BM*BK; idx += THREADS) {
             const int row = idx/BK;
             const int kk  = idx - row*BK;
             const int gm  = m0 + row;
+            xs[kk][row] = (gm < m && k0 + kk < k1b) ? x[(size_t) gm*k + (k0 + kk)] : 0.0f;
+        }
+        // activation tile: rows k0.., columns n0..  (ggml src1 is ne={k,n} with nb0=4, i.e. n rows
+        // of k contiguous elements -- so the coalesced read walks k, and the store transposes)
+        for (int idx = tid; idx < BK*BN; idx += THREADS) {
             const int col = idx/BK;
             const int kk  = idx - col*BK;
             const int gn  = n0 + col;
+            ys[kk][col] = (gn < n && k0 + kk < k1b) ? y[(size_t) gn*k + (k0 + kk)] : 0.0f;
+        }
         __syncthreads();
 
         #pragma unroll
@@ -76,12 +84,14 @@ static __global__ __launch_bounds__((BM/TMR)*(BN/TNC)) void mul_mat_f32_skinny_k
 
     // Store: consecutive `gm` is consecutive memory, so the TMR values of one column are a
     // contiguous run (float4 when the ldc/m alignment allows).
+    float * out = tmp + (size_t) blockIdx.z*n*ldc;
     #pragma unroll
     for (int j = 0; j < TNC; ++j) {
         const int gn = n0 + tyc*TNC + j;
         if (gn >= n) {
             continue;
         }
+        float * o = out + (size_t) gn*ldc + m0 + txc*TMR;
         if (m0 + txc*TMR + TMR <= m && (ldc % 4) == 0) {
             *reinterpret_cast<float4 *>(o) = make_float4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
             continue;
@@ -103,6 +113,9 @@ static __global__ void mmf32_reduce_kernel(const float * __restrict__ tmp, float
         return;
     }
     float s = tmp[i];
+    for (int z = 1; z < ks; ++z) {
+        s += tmp[(size_t) z*per_chunk + i];
+    }
     dst[i] = s;
 }
 
@@ -175,6 +188,7 @@ void ggml_cuda_mul_mat_f32_skinny(ggml_backend_cuda_context & ctx, int64_t m_, i
             fprintf(stderr, "MMF32 m=%d n=%d k=%d ldc=%d tile=32x%d/4x8 ks=%d\n", m, n, k, ldc, bn, ks);
         }
     }
+    ggml_cuda_pool_alloc<float> tmp(ctx.pool(), ks == 1 ? 1 : (size_t) ks*n*ldc);
     float * tmp_ptr = ks == 1 ? dst : tmp.get();
     if (m <= 64) {
         mmf32_launch<32, 256, 32, 4, 8>(x, y, dst, tmp_ptr, m, n, k, ldc, ks, ctx.stream());

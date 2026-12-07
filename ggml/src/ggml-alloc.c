@@ -475,8 +475,14 @@ static size_t ggml_vbuffer_chunk_alloc_size(ggml_backend_buffer_type_t buft, siz
     // against (`new_chunk_size > cur_chunk_size`), so growth inside the spare costs nothing, and the
     // spare unit is also the mapped over-read guard at the end of the buffer.  Uniform units are what
     // lets the VMM pool treat workspace and arena memory as interchangeable.
+    const size_t chunk = ggml_backend_buft_get_compute_chunk_bytes(buft);
     if (chunk > 0) {
+        const size_t n_units = (chunk_size + chunk - 1) / chunk + 1;
         return n_units * chunk;
+    }
+    const size_t margin_pct = ggml_backend_buft_get_compute_margin_pct(buft);
+    if (margin_pct == 0) {
+        return chunk_size;   // no opt-in (the default): exactly the size that has always been used
     }
     return chunk_size + chunk_size / 100 * margin_pct;
 }
@@ -488,10 +494,10 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
     }
 
     for (int n = 0; n < talloc->n_chunks; n++) {
-        size_t chunk_size = talloc->chunks[n]->max_size;
-        buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         // Reserve the layout's size plus the compute-buffer margin, so a later, slightly larger layout
         // reuses this buffer instead of freeing it and asking for a bigger contiguous block.
+        const size_t chunk_size = ggml_vbuffer_chunk_alloc_size(buft, talloc->chunks[n]->max_size, usage);
+        buf->chunks[n] = ggml_backend_buft_alloc_buffer_usage(buft, chunk_size, usage);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
             return NULL;
@@ -1082,6 +1088,7 @@ static bool ggml_gallocr_reserve_n_impl(
             if (buffers_grown != NULL) {
                 *buffers_grown = true;
             }
+            const size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
             if (!no_alloc && cur_size > 0) {
                 // Growing an already-reserved compute buffer is rare (the reserve sizes for the
                 // worst-case graph) and is exactly what runs a nearly-full device out of memory, so

@@ -4363,6 +4363,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     // same kernels: llamafile rejects n < 2, so verify batches (n_q >= 2) ran tinyBLAS
     // while decode ran vec_dot, accumulating differently and breaking the
     // batch-vs-seq bit-identity that speculative acceptance checks rely on.
+    // Route every decode-scale batch through the plain vec_dot path and use
     // llamafile only for prefill (n_q > 8, i.e. beyond the speculative batch range).
 #if !defined(__MMA__)
     if (n <= 8)

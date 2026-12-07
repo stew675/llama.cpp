@@ -5,6 +5,8 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <functional>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -116,9 +118,26 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // set to false for keys-only caches (e.g. the qwen4exp QSA indexer store):
+        // no V tensor is allocated, and no V-side op may be issued against the cache
+                         bool   v_enabled = true,
+        // wip/kv-residency (TODO #118) B-A: may this cache take the ATTENDANCE POOL
+        // (`--kv-region-pool`)?  Only a cache whose decode read is the sparse QSA arm can use it;
+        // the MTP draft's attention is dense, so the draft cache must not take it.
+                         bool   kv_pool_capable = false,
+        // ...and the pool's size request in CELLS per layer (-1 = auto, 0 = off, N = N cells).  A number
+        // is `--kv-attendance-pool` (on/off); the pool is sized below from the model's indexer geometry
+        // it yet, so `auto` does not take the pool -- it says so once at startup).
+                        int32_t kv_pool_cells = -1,
+        // the cache is a TRUNCATING window (the MTP drafter's, see llama-ext.h): `n_swa` is a lossy bound on
+        // what the drafter may keep, not a mask the model depends on, so `find_slot` may make it a TRUE ring
+        // by evicting the sequence's oldest cells when position-based reclaim cannot place the batch
+        // (issue #297).  false for every other cache, INCLUDING a model's own sliding-window attention,
+        // where a cell inside the window must never be reused.
+                         bool   swa_ring = false);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i
@@ -137,9 +156,31 @@ public:
 
     void clear(bool data) override;
 
+    // wip/kv-residency (TODO #117): map the growable KV region so the first `n_kv` cells of every KV tensor are
+    // backed by physical memory.  `n_kv` must be the value the graph views use -- the PADDED one from
+    // `get_n_kv()` -- because a kernel that reads a cell above the mapped extent faults the GPU rather than
+    // returning an error.  A no-op unless the KV is region-backed (LLAMA_KV_REGION).
+    void grow_regions(uint32_t n_kv, uint32_t n_kv_used) const;
+
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    // seq_rm's scan for one sequence, bounded by the parked region -- patch-restructure T5, moved into
+    // `llama-kv-region.cpp`.  Returns the lowest freed cell, or `cells.size()` when nothing was freed.
+    uint32_t seq_rm_scan(llama_kv_cells & cells, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+
+    // parking (unified cache only): the cells of an idle sequence move to the top of the cache, stacked below the
+    // sequences parked before it, and new cells are only taken below the lowest parked cell.  get_n_kv() stops below it
+    // too, so a sequence in the low cells attends over the same range, at the same cell indices, as in a cache that
+    // holds nothing else -- its results do not depend on what is parked.  seq_unpark() moves a parked sequence back
+    // to the lowest free run.  Both return false, changing nothing, when the move is not possible (not unified, the
+    // cells are shared or not contiguous, no room).  The K/V data are copied on the device.
+    bool seq_park  (llama_seq_id seq_id);
+    bool seq_unpark(llama_seq_id seq_id);
+    bool seq_parked(llama_seq_id seq_id) const;
+
+    // whether this cache supports parking at all: one stream, cells it does not share, V not transposed, no sliding window
+    bool can_park() const;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
@@ -147,6 +188,12 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    // the placement walk that method starts from (pool mirror / windowed / plain) -- patch-restructure T5, moved
+    // into `llama-kv-region.cpp`
+    std::map<ggml_backend_buffer_type_t, size_t> kv_memory_breakdown() const;
+
+    // wip/kv-residency (TODO #118) B-A: the attendance pool's device VRAM and pinned host mirror bytes
+    void kv_pool_bytes(size_t & vram, size_t & ram) const override;
 
     // state write/load
 
@@ -160,7 +207,22 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
+
+    // wip/kv-residency (TODO #118) B2: is this cache's KV STREAMING at the extent `n_kv` -- i.e. is a
+    // resident window active and has the used extent passed it, so that the tail of every tensor lives in
+    // pinned host RAM?  A read of a spilled cell comes over the PCIe link (~55 GB/s) instead of VRAM
+    // (~565 GB/s), which is what makes the attention ARM worth switching (a streamed cache prefers the
+    // sparse QSA decode, a resident one the dense arm; wip/kv-residency/B1-STRATA-PLAN.md §3.2).
+    bool is_streaming(uint32_t n_kv) const;
+
+    // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): this cache is WINDOWED, so a spilled
+    // prefix can be prefetched into a device staging ring.  False for every cache that is not windowed (and for
+    // an active attendance pool), so the graph's declare hook is unreachable on a default run.
     bool has_kv_pool() const;
+    uint32_t kv_pool_page_cells() const;
+    // the block count one selection can span, i.e. the widest pool a single attention row needs
+    uint32_t kv_pool_blocks_per_row() const;
+    // may a resolve of `n_rows` selections be served without evicting a page it just claimed?
     bool kv_pool_serves(uint32_t n_rows) const;
     // the compact pool's K/V views (same 4-D layout as get_k/get_v, over the pool's cells)
     ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
@@ -201,10 +263,10 @@ public:
     // graph_build API
     //
 
-    uint32_t get_n_kv(const slot_info & sinfo) const;
     uint32_t get_n_kv(const slot_info & sinfo, uint32_t n_tokens) const;
 
     // the UNPADDED extent: the cells that exist (the windowed KV's spill boundary follows this)
+    uint32_t get_n_kv_used(const slot_info & sinfo) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -240,6 +302,12 @@ public:
     // if cont == true, then the slot must be continuous
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
+    // find_slot's ring scan and the truncating-window fallback -- patch-restructure T5, moved into
+    // `llama-kv-region.cpp`; `head_cur` and `idxs` are in/out, false = nothing could be placed.  `func` is the
+    // CALLER's name, so the lines it logs keep naming `find_slot`.
+    bool find_slot_ring(const llama_ubatch & ubatch, llama_seq_id seq_id, const llama_kv_cells & cells,
+            uint32_t n_cells, uint32_t n_test, uint32_t n_tokens, bool cont, uint32_t & head_cur,
+            std::vector<uint32_t> & idxs, const char * func) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
@@ -254,6 +322,8 @@ public:
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
 
+    // llama_memory_i: the graph entries (nodes + leafs) the Hadamard rotation adds to every graph
+    uint32_t graph_extra_entries() const override;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
@@ -272,6 +342,10 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+
+    // V3 derived kq mask: true when the packed mask for this batch can be replaced by the compact
+    // per-cell state (see set_input_kq_derived).  The predicate is exactly the shape the phase-1
+    // host oracle proved bit-exact against the packed fill - extend it only with new coverage.
     bool kq_mask_derivable(const llama_ubatch & ubatch) const;
 
     // the derived kq mask over several sequences (LLAMA_KQ_MASK_DERIVED_MULTISEQ, on unless 0): each sequence of the
@@ -280,7 +354,11 @@ public:
     static bool kq_mask_derived_multiseq_enabled();
     // a batch of several sequences takes the derived form only above this many tokens: the multi-slot verify batches below
     // it (2 x 6, 4 x 6, 2 x 16 rows) keep the packed mask, whose few MiB the reserve covers, and the per-ubatch checks
+    static constexpr uint32_t KQ_DERIVED_MULTISEQ_MIN_TOKENS = 32;
     bool kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t n_seqs, llama_pos pos_max) const;
+    void set_input_kq_derived(
+            ggml_tensor * cell_pos, ggml_tensor * tok_lo, ggml_tensor * tok_hi,
+            const llama_ubatch * ubatch, bool causal_attn) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -320,9 +398,21 @@ private:
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 
+    // env: LLAMA_KV_N_PAD_PREFILL (0 when inactive).  The per-allocation floor itself is upstream's
+    // hardcoded 256 now (#31200 removed the n_pad parameter); this is the prefill-only widening.
+    const uint32_t n_pad_prefill = 0;
+
     // SWA
     const uint32_t n_swa = 0;
 
+    // is `n_swa` a lossy bound of a truncating window cache (`find_slot` may evict the oldest cells)?
+    // false for a model's own sliding-window attention: there a cell inside the window is still attended
+    const bool swa_ring = false;
+
+    // the ring eviction above is reported ONCE (INFO, then DEBUG): it explains why a draft batch evicted
+    // cells the position window still held, which is the issue #297 shape, and it must be visible without
+    // `-lv 4` the first time it happens to a run
+    mutable bool swa_ring_reported = false;
 
     const bool is_indexer = false;
 
@@ -352,6 +442,64 @@ private:
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
+    // wip/kv-residency (TODO #117): is a buffer of this cache backed by a growable VMM region (provider P1)?
+    // Set once at construction from the backend's answer, and `grow_regions()` is then called with the extent
+    // the graph is about to read/write (the padded n_kv -- what must be MAPPED) and with the used extent (what
+    // EXISTS -- the windowed KV's spill boundary follows that, issue #314 F7).  Zero cost (and no proc lookup)
+    // when the feature is off.
+    bool kv_region = false;
+
+    // wip/kv-residency (TODO #118) A2/A3: the windowed KV's resident window, in CELLS (0 = no window).
+    // `memory_breakdown()` reports only the resident part against the device buffer type, because that is
+    // all the buffer ever COMMITS -- the rest is pinned host memory.
+    size_t kv_resident_cells = 0;
+
+    // wip/kv-residency (TODO #118) B-A: the attendance pool (see has_kv_pool()).  `pool_layers` is
+    // parallel to `layers`; `layers[].k`/`v` are the MIRROR in this mode.
+    struct kv_pool_layer {
+        ggml_tensor * pool_k = nullptr;   // [n_embd_k_gqa, page_cells*n_pages]  device
+        ggml_tensor * pool_v = nullptr;
+        ggml_tensor * tbl    = nullptr;   // I32 [n_blocks]  block -> slot | -1
+        ggml_tensor * inv    = nullptr;   // I32 [n_pages]   slot -> block | -1
+        ggml_tensor * use    = nullptr;   // I32 [n_pages]   the epoch that last marked the slot in use
+        ggml_tensor * ctr    = nullptr;   // I32 [12 + n_pages + 256] this layer's DEVICE counter block
+    };
+    std::vector<kv_pool_layer> pool_layers;
+    // ONE counter block per DEVICE (claim cursor, epoch, miss list, ...): a resolve node runs on the device
+    // its layer is on, so its sources must all be there -- a single block for the whole cache would put every
+    // other device's node in a cross-device graph that no backend claims (r213).
+    std::vector<std::pair<ggml_backend_dev_t, ggml_tensor *>> pool_ctrs;
+    uint32_t kv_pool_page       = 0;       // page size in cells (0 = pool off)
+    uint32_t kv_pool_n_pages    = 0;
+    uint32_t kv_pool_n_blocks   = 0;
+    uint32_t kv_pool_blocks_row = 0;       // blocks one selection can span
+    // the pinned host MIRROR's buffer types, ONE PER DEVICE the cache's layers are on: `memory_breakdown()`
+    // charges their bytes to the host bucket (only the compact device pool above is VRAM), which is what
+    // `--fit` needs to size a context around the pool
+    std::vector<ggml_backend_buffer_type_t> pool_mirror_bufts;
+
+    // drop every residency claim (the pages stay valid copies, they just stop being authoritative for
+    // their block).  Needed by any path that rewrites cells in place WITHOUT going through the writers:
+    // the K-shift (rope/per-token moves) and a state restore.
+    // The window / attendance-pool placement, decided once at construction.  Moved out of the constructor into
+    // `llama-kv-region.cpp` by patch-restructure T5: the constructor keeps one call line, and a re-base re-places
+    // that line instead of re-resolving the feature.
+    void kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_type type_v, bool no_alloc,
+                         bool offload, uint32_t n_layer, const layer_filter_cb & filter, bool v_enabled,
+                         bool kv_pool_capable, int32_t kv_pool_cells);
+
+    // The constructor's per-layer splices, all four moved into `llama-kv-region.cpp` by patch-restructure T5: the
+    // windowed buffer type, the pool's pinned host mirror (the one dependency that is not a member is the
+    // constructor's per-buffer-type context factory, passed as `ctx_for`), the compact pool + page table +
+    // counter block of one layer, and the tables'/counters' initialisation with the pool's census.  `func` is the
+    // CALLER's name, so the lines they log keep naming the constructor.
+    void kv_region_buft_pick(ggml_backend_dev_t dev, ggml_backend_buffer_type_t & buft, const char * func);
+    ggml_context * kv_pool_mirror_setup(uint32_t il, ggml_context * ctx,
+            const std::function<ggml_context * (ggml_backend_buffer_type_t)> & ctx_for,
+            ggml_backend_dev_t & dev_layer);
+    void kv_pool_layer_tables(ggml_context * ctx, uint32_t il, ggml_type type_k, ggml_type type_v,
+            uint32_t n_embd_k_gqa, uint32_t n_embd_v_gqa, ggml_backend_dev_t dev_layer, bool has_v,
+            const char * name_tag);
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
@@ -370,10 +518,27 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+    std::map<llama_seq_id, std::pair<uint32_t, uint32_t>> parked;
+
+    // the lowest parked cell, or the cache size
+    uint32_t park_bound() const;
+
+    // drops parked entries whose sequence is gone and narrows the others to the cells they still hold
+    void park_refresh();
+
+    // moves cells [src, src + n) to [dst, dst + n) on stream 0, K/V data and cell state, overlap-safe
     void park_move(uint32_t src, uint32_t dst, uint32_t n);
 
     // moves the parked sequences up so that they sit together at the top of the cache, in their order: a sequence that
     // leaves the stack would otherwise leave a hole that the next one to come down cannot use
+    void park_compact();
+
+    // the parking entry points the upstream methods call -- patch-restructure T5, all three moved into
+    // `llama-kv-region.cpp`: bookkeeping after a removal/keep, a copy touching the parked cells (parking is given
+    // up: the copied range must not hide cells), and a batch that holds a parked sequence (same).
+    void park_refresh_if_any();
+    void park_give_up_copy (llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
+    void park_give_up_batch(const std::vector<llama_ubatch> & ubatches, const char * func);
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -456,6 +621,10 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // wip/kv-residency (TODO #118) B2: see llama_kv_cache::is_streaming
+    bool is_streaming(uint32_t n_kv_asked) const;
+
+    // wip/adaptive-kv-stream-comparison: this cache is windowed, so its spill can be staged (§2.5)
     bool has_kv_pool() const;
     // the K/V views of the compact pool (same 4-D layout as get_k/get_v, n_kv = the pool's cells)
     ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
@@ -509,6 +678,9 @@ public:
 
     // V3 derived kq mask - see llama_kv_cache::kq_mask_derivable
     bool kq_mask_derivable(const llama_ubatch & ubatch) const;
+    void set_input_kq_derived(
+            ggml_tensor * cell_pos, ggml_tensor * tok_lo, ggml_tensor * tok_hi,
+            const llama_ubatch * ubatch, bool causal_attn) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;

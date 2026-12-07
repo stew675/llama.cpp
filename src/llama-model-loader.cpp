@@ -10,10 +10,73 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
 #include <unordered_set>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+#include <cerrno>
+
+// wip/adaptive-kv-stream-comparison S3.8 -- EXPERIMENT, default OFF (HANDOVER-LOADMODE.md §4).
+//
+// The maintainer's proposal, as an arm: a non-mmap load mode (`none`, `dio`, `mlock`) should read the weights
+// into buffers WE own -- anonymous `mmap` + `MADV_HUGEPAGE` + `mlock`, page-aligned (which `O_DIRECT` needs
+// anyway) -- instead of the two shapes it uses today: a per-tensor `malloc`'d staging buffer from
+// `ggml_backend_cpu_buffer_type()` (the `dio`/sync path), and the driver's `hipHostMalloc` upload ring (the
+// `none` async-upload path).  `-lm mmap` keeps doing what it does: a file mapping of the GGUF.
+//
+// Why it is worth an arm and not a fix: the load-mode A/B's loss is a *copy-overlap* defect (PROGRESS.md
+// §S3.8), and its two cheapest explanations are already excluded -- the model buffers' placement
+// (`LLAMA_DEVICE_INPUT=1` leaves no host model buffer in either mode and the split survives) and the process's
+// page fingerprint (RSS/VmLck/VmPin/THP/GTT/VRAM equal to the kilobyte).  What remains is the HISTORY of the
+// host pages the loader touched, which is exactly what this arm changes.
+//
+// ONE confound, stated up front: with the arm on the async-upload ring is not built (it needs a
+// device-accessible pinned buffer, i.e. the driver's pool, which is what we are avoiding), so the arm also gives
+// up the load-time overlap.  That is a load-time cost, not a decode-time one; if the arm moves the decode rate,
+// the follow-up is to give the ring the same treatment through `hipHostRegister`.
+static bool llama_load_anon_mlock() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_LOAD_ANON_MLOCK");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static void * llama_load_anon_alloc(size_t n) {
+#if defined(__linux__)
+    void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        return nullptr;
+    }
+    (void) madvise(p, n, MADV_HUGEPAGE);   // best effort
+    if (mlock(p, n) != 0) {
+        // not fatal: the buffer is still readable and writable, it is just reclaimable
+        LLAMA_LOG_WARN("%s: could not mlock the %.2f MiB anon staging buffer (%s); the arm continues with an "
+                       "unlocked buffer\n", __func__, (double) n / 1048576.0, strerror(errno));
+    }
+    return p;
+#else
+    (void) n;
+    return nullptr;
+#endif
+}
+
+static void llama_load_anon_free(void * p, size_t n) {
+    if (p == nullptr) {
+        return;
+    }
+#if defined(__linux__)
+    (void) munlock(p, n);
+    (void) munmap(p, n);
+#else
+    (void) n;
+    (void) p;
+#endif
+}
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -98,8 +161,8 @@ static std::vector<std::string> llama_get_list_splits(const std::string & path, 
         throw std::runtime_error(format("invalid split file: %s", path.c_str()));
     }
 
-    for (int idx = 0; idx < n_split; ++idx) {
-        int ret = llama_split_path(buf.data(), buf.size(), split_prefix.c_str(), idx, n_split);
+    for (int i = 0; i < n_split; ++i) {
+        int ret = llama_split_path(buf.data(), buf.size(), split_prefix.c_str(), i, n_split);
         paths.push_back(std::string(buf.data(), ret));
     }
 
@@ -542,15 +605,19 @@ llama_model_loader::llama_model_loader(
         std::vector<std::string> & splits,
         FILE * file,
         llama_load_mode load_mode,
+        llama_host_experts_mode host_experts_mode,
+        int64_t host_experts_limit_gib,
         bool check_tensors,
         bool no_alloc,
         bool load_mtp,
+        bool allow_nextn_cpu_offload,
+        int  n_cpu_moe_from_end,
         const llama_model_kv_override * param_overrides_p,
         const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
-    if (getenv("LLAMA_TRACE")) {
-        trace = atoi(getenv("LLAMA_TRACE"));
+    if (const char * e = getenv("LLAMA_TRACE")) {
+        trace = atoi(e);
     }
 
     if (param_overrides_p != nullptr) {
@@ -560,9 +627,64 @@ llama_model_loader::llama_model_loader(
     }
 
     tensor_buft_overrides = param_tensor_buft_overrides_p;
+    this->allow_nextn_cpu_offload = allow_nextn_cpu_offload;
+    this->n_cpu_moe_from_end      = n_cpu_moe_from_end;
 
-    this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
+    // rdna-boosts: BUFFERED keeps a MAPPED master (a pool-backed host master needs the mapping to live in) and
+    // only changes how a host read is served -- one buffered `pread` per expert instead of a demand fault per
+    // 4 KiB page.  It is the combination that used to be unrepresentable.
+    this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
+                          load_mode == LLAMA_LOAD_MODE_AUTO || load_mode == LLAMA_LOAD_MODE_BUFFERED;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
+    // rdna-boosts: tell the host cache which READ TRANSPORT to use for a host-resident weight.  `--load-mode`
+    // is the operator's caching decision, so it IS this decision:
+    //     mmap / mmap+mlock / none / mlock -> the mapping (a plain memcpy out of the page cache, or out of a
+    //                                        fully resident master)
+    //     buffered                         -> a buffered `pread` per expert (the mapping's fault storm is
+    //                                        what collapses under memory pressure)
+    //     dio                              -> O_DIRECT all the way down
+    //     auto                             -> ADAPTIVE: start optimistically on the mapping and let the
+    //                                        runtime monitor fall down the ladder (stall detection + a
+    //                                        probe-fill A/B) if the page cache stops holding the set
+    // The three explicit arms LOCK the transport; `auto` is the only adaptive one.  `--load-mode` is the ONLY
+    // thing that decides this: the load mode IS the on-demand read mode, so a separate pool-transport override
+    // was a second spelling of the same choice and has been removed.  A library consumer that never runs this
+    // call keeps the historical heuristic.
+    {
+        int transport = 0;   // POOL_TR_MAP: the mapping
+        if (load_mode == LLAMA_LOAD_MODE_DIRECT_IO) {
+            transport = 2;   // POOL_TR_DIO
+        } else if (load_mode == LLAMA_LOAD_MODE_BUFFERED) {
+            transport = 1;   // POOL_TR_FILE
+        } else if (load_mode == LLAMA_LOAD_MODE_NONE) {
+            // `none` is upstream's "no special loading mode", which IS a plain buffered read: its tensors go
+            // through `file->read_raw()` into page-cache-backed memory.  The pool mirrors exactly that, so the
+            // tier's fill transport matches the load the operator chose -- and it is the arm r232 measured best
+            // at a sub-complement budget (the coalesced buffered read, 821-875 t/s against 631-663 for O_DIRECT
+            // at `-lme 12`).
+            transport = 1;   // POOL_TR_FILE
+        } else if (load_mode == LLAMA_LOAD_MODE_AUTO) {
+            transport = 3;   // ADAPTIVE
+        }
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_moe_cache_set_host_fill_mode(ggml_backend_dev_get(i), transport);
+        }
+    }
+
+    // Host-resident expert weights are pinned by default (`ROCm_Host`): the GPU reads the host master in
+    // place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
+    // `--host-experts mmap` mode and the legacy `LLAMA_MMAP_HOST_EXPERTS=0` were removed for RDNA.
+    this->host_experts_mode = host_experts_mode == LLAMA_HOST_EXPERTS_MODE_MMAP ? LLAMA_HOST_EXPERTS_MODE_PINNED : host_experts_mode;
+    this->host_experts_limit_gib = host_experts_limit_gib;
+    llama_host_experts_mode_apply(host_experts_mode, __func__);
+    if (this->host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL && !this->use_mmap) {
+        // The pool-backed master is a MODEL MAPPING: without mmap there is no mapping to place the tensors in,
+        // so the full pinned master has to stay (a pageable full copy would be no better than pinned, and the
+        // pool would still read the GGUF).
+        LLAMA_LOG_WARN("%s: --host-experts pool without mmap (--load-mode none/dio): the full pinned host "
+                       "expert master is kept, because the pool-backed master is the read-only model mapping.  "
+                       "Use the default mmap load mode (or MOE_HOST_POOL_DIO=1 with mmap) to drop it.\n", __func__);
+    }
 
     if (!fname.empty()) {
         // Load the main GGUF
@@ -1182,46 +1304,258 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     return ggml_backend_dev_buffer_type(cpu_dev);
 }
 
-bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
+llama_model_loader::lazy_read::whole_t llama_model_loader::lazy_read::whole_gate(enum llama_lazy_mode mode, const ggml_tensor * t) {
     if (mode == LLAMA_LAZY_MODE_OFF) {
-        return false;
+        return whole_t::off_or_pin;
     }
 
-    // do not lazy-read small tensors, it has significant overhead and is not worth it
+    // do not lazy-read small tensors, it has significant overhead and is not worth it.
+    // MLOCK is deliberately not filtered: its whole point is to pin the marked set, whatever each
+    // table weighs, so it behaves like ON here (no 4 GiB threshold).
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
-    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
-        return false;
+    if (mode == LLAMA_LAZY_MODE_AUTO && ggml_nbytes(t) <= auto_min_size) {
+        return whole_t::small;
     }
 
     if (!llama_mmap::SUPPORTED) {
-        LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
-                __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
-        return false;
+        return whole_t::no_mmap;
+    }
+
+    // `mlock`/`mlockr` keep the mapped data path but make the table RESIDENT: every page is populated and
+    // pinned.  That is a residency guarantee, not an on-demand read, so the fit arithmetic charges it in
+    // full (the bytes are non-swappable, which is exactly what the store's lock policy is about).
+    if (mode == LLAMA_LAZY_MODE_MLOCK || mode == LLAMA_LAZY_MODE_MLOCKR) {
+        return whole_t::off_or_pin;
+    }
+
+    return whole_t::no;
+}
+
+size_t llama_model_loader::lazy_read::resident_bytes(const ggml_tensor * t, bool arch_on_demand) const {
+    if (!arch_on_demand || whole_gate(mode, t) != whole_t::no) {
+        return ggml_nbytes(t);
+    }
+    // A managed reader never materialises the table: it caches rows in a fixed-size host buffer, so the
+    // cost is its budget and not the table.  (The managed reader is wired for qwen4exp's PLE table; on an
+    // arch that reads the mapping directly this charges its budget where nothing is resident, which is the
+    // safe direction -- an under-count is what lets a load over-commit.)
+    return std::min(managed_budget, ggml_nbytes(t));
+}
+
+bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
+    switch (whole_gate(mode, t)) {
+        case whole_t::no:
+            break;
+        case whole_t::no_mmap:
+            LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
+                    __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
+            return false;
+        case whole_t::off_or_pin:
+        case whole_t::small:
+            return false;
     }
 
     if (w) {
-        ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
         tensors.insert(name);
 
-        LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
-                __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
+        if (mode == LLAMA_LAZY_MODE_MLOCK || mode == LLAMA_LAZY_MODE_MLOCKR) {
+            // Deliberately NOT added to `ranges`: that set is handed to llama_mmap, which applies
+            // POSIX_MADV_RANDOM to it -- readahead is exactly what the one bulk population of this
+            // table needs.  mlock_ranges() pins it (populate + mlock) once the mapping exists.
+            auto & rs = pin[w->idx];
+            bool seen = false;
+            for (const auto & r : rs) {
+                seen = seen || (r.first == w->offs && r.second == w->offs + ggml_nbytes(t));
+            }
+            if (!seen) {
+                rs.emplace_back(w->offs, w->offs + ggml_nbytes(t));
+            }
+            LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled, to be populated in the page cache (--lazy-mode %s)\n",
+                    __func__, name.c_str(), ggml_nbytes(t)/1024/1024,
+                    mode == LLAMA_LAZY_MODE_MLOCKR ? "mlockr" : "mlock");
+        } else {
+            ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+            LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
+                    __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
+        }
     }
 
     return true;
 }
 
+void llama_model_loader::lazy_read::add_resident(const std::string & name, const llama_tensor_weight & w) {
+    // Deliberately NOT added to `ranges`: that set gets POSIX_MADV_RANDOM, which disables
+    // readahead on the mapping.  The tensor is not served from the mapping at all -- the
+    // loader reads it straight into its own host buffer -- and the direct read is the fast
+    // path (measured ~3.9 GB/s here vs ~0.2 GB/s for a MADV_RANDOM fault-in + copy).
+    resident.insert(name);
+
+    LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) kept resident (--lazy-mode off, not mapped)\n",
+            __func__, name.c_str(), ggml_nbytes(w.tensor)/1024/1024);
+}
+
+void llama_model_loader::lazy_read::add_range(const std::string & name, const llama_tensor_weight & w) {
+    ranges[w.idx].emplace_back(w.offs, w.offs + ggml_nbytes(w.tensor));
+    tensors.insert(name);
+
+    LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) excluded from the load-time prefetch\n",
+            __func__, name.c_str(), ggml_nbytes(w.tensor)/1024/1024);
+}
+
+// The per-layer token embedding table (the PLE / Engram gather target) an arch reads ON DEMAND, i.e.
+// `src/models/<arch>.cpp` creates it with TENSOR_READ_LAZY.  A NAME is not enough to decide it: gemma3n
+// builds the same `per_layer_token_embd.weight` as a whole resident table (gemma3n.cpp passes no flag),
+// so a name-only test would UNDER-count a resident multi-GiB table -- the dangerous direction, because
+// the fit ceiling would then be under-estimated and the load over-commits.  The arches here are exactly
+// the TENSOR_READ_LAZY call sites; a new one is caught by the warning in `create_tensor` (its bytes are
+// then counted as resident, which is the conservative answer).
+static bool arch_reads_ple_on_demand(enum llm_arch arch, const std::string & name) {
+    if (name != "per_layer_token_embd.weight") {
+        return false;
+    }
+    switch (arch) {
+        case LLM_ARCH_DEEPSEEK41:     // all Engram tables in one lazily read tensor
+        case LLM_ARCH_GEMMA4:
+        case LLM_ARCH_GEMMA4_ASSISTANT:
+        case LLM_ARCH_HY_V4_FLASH:    // 118 GiB at the full size: only the rows a batch hashes to
+        case LLM_ARCH_QWEN4EXP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on_demand, size_t * on_device) const {
+    // A tensor read on demand is NOT part of this load's footprint: its rows come from the read-only model
+    // mapping, so its pages are reclaimable page cache (measured: ~0.6 GiB of a 10.7 GiB Qwen4 PLE shard
+    // resident after a session).  Everything else is charged in full; `lazy_read::resident_bytes` owns that
+    // cascade and shares its gates with the load path.
+    //
+    // The appended MTP/nextn head (`blk.<n_layer>` and up) is the other half of "count what is loaded, not
+    // what is in the file": unless the load asked for it (`--mtp`, or a speculator, which sets `load_mtp`),
+    // the arch creates those tensors with TENSOR_SKIP, so their bytes are never read.  A STANDALONE drafter
+    // FILE has no trunk at all (every block is head), and there the uniform arithmetic stays -- excluding the
+    // only tensors a file has would switch the fit check off, which is how an unchecked APU load went to
+    // 121 GiB resident + 13 GiB swap (2026-10-19).
+    const enum llm_arch arch = get_arch();
+    bool head_is_skipped = false;
+    if (!load_mtp && n_layer_trunk > 0) {
+        for (const auto & kv : weights_map) {
+            const int il = host_expert_layer_of(kv.first);
+            if (il >= 0 && il < n_layer_trunk) {
+                head_is_skipped = true;   // a trunk exists, so blocks past it are a head this load skips
+                break;
+            }
+        }
+    }
+    size_t resident  = 0;
+    size_t reclaim   = 0;
+    size_t device    = 0;
+    for (const auto & kv : weights_map) {
+        const ggml_tensor * t = kv.second.tensor;
+        if (t == nullptr) {
+            continue;
+        }
+        const int il = host_expert_layer_of(kv.first);
+        if (head_is_skipped && il >= n_layer_trunk) {
+            continue;
+        }
+        const size_t nbytes = ggml_nbytes(t);
+        const size_t keep   = lazy.resident_bytes(t, arch_reads_ple_on_demand(arch, kv.first));
+        resident += keep;
+        reclaim  += nbytes - keep;
+        // issue #439: the part of the RESIDENT total that goes to a GPU device's own pool.  Asked of the
+        // placement `load_tensors` recorded, with a non-layer weight (the input embedding, the per-layer
+        // table -- `dev_input` is the CPU by default) charged to the host pool: the conservative direction.
+        const bool on_gpu = il < 0                        ? false
+                          : il < (int) layer_on_device.size() ? layer_on_device[(size_t) il] != 0
+                          : output_on_device;   // an appended MTP/nextn head follows the output layer
+        if (on_gpu) {
+            device += keep;
+        }
+    }
+    if (on_demand != nullptr) {
+        *on_demand = reclaim;
+    }
+    if (on_device != nullptr) {
+        *on_device = device;
+    }
+    return resident;
+}
+
+// wip/fit-slab-accounting: account a host-resident MoE expert tensor's bytes per REAL device, so the
+// fit's G1/G2 reservation and the post-prefill drop/rearm cover every device.  Under `-sm tensor` the
+// layer's device is the Meta wrapper and the tensor is split across its simple devices, so distribute the
+// tensor across them; under `-sm layer`/single-GPU the host buffer already carries the layer's real device.
+// (Before this, every `-sm tensor` shard was keyed to device 0, which reserved the expert-cache arena on
+// device 0 only.)
+//
+// A host buffer type does not have to carry a device: `ggml_backend_cpu_buffer_type()` has
+// `.device = NULL` upstream (the FIXME in ggml-backend.cpp), so a plain CPU placement (a CPU-only
+// run, or `--override-tensor exps=CPU`) yields a null buft device.  Key the account to the layer's
+// real device in that case (the test harness's host-expert override is exactly this shape: the CPU
+// buffer type on a GPU layer), and skip it entirely when there is no device at all -- a CPU-only
+// model has no device to reserve a staging ring or expert-cache arena on, and inserting a null key
+// made `llama_context` abort in `ggml_backend_dev_memory`.
 static void moe_host_expert_account(std::map<ggml_backend_dev_t, size_t> & acc,
+        const std::string & name, size_t bytes, int64_t n_experts, ggml_backend_buffer_type_t buft,
         const buft_list_t * buft_list_layer) {
+    if (buft == nullptr || !ggml_backend_buft_is_host(buft) || name.find("exps") == std::string::npos) {
+        return;
+    }
+    // Only a routed EXPERT BANK is accounted.  The name filter above also matches the per-expert
+    // side tensors some arches carry -- gemma4's `ffn_down_exps.scale` is 128 x F32 = 512 B per layer,
+    // i.e. 30 x 512 B = 15360 B of a 23.1 GiB host-expert set.  The expert cache only ever registers a
+    // `MUL_MAT_ID` bank (`weight->ne[2] >= 2`), so such a tensor made the cache's completeness check
+    // unsatisfiable by exactly that residue: no arena was ever sized and gemma4 paid a full per-op
+    // expert upload with zero residency (TODO #77).  A bank has an expert axis; a scale/bias vector has
+    // `ne[2] == 1`.
+    if (n_experts < 2) {
+        return;
+    }
+    ggml_backend_dev_t buft_dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_dev_t layer_dev = (buft_list_layer != nullptr && !buft_list_layer->empty())
+                                 ? buft_list_layer->front().first : buft_dev;
+    if (layer_dev != nullptr && ggml_backend_dev_is_meta(layer_dev)) {
+        const size_t n_dev = ggml_backend_meta_dev_n_devs(layer_dev);
+        if (n_dev > 0) {
+            const size_t per = bytes / n_dev;
+            size_t assigned = 0;
+            for (size_t d = 0; d < n_dev; d++) {
+                const size_t b = (d + 1 == n_dev) ? (bytes - assigned) : per;
+                ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(layer_dev, d);
+                if (sdev != nullptr) {
+                    acc[sdev] += b;
+                }
+                assigned += b;
+            }
+            return;
+        }
+    }
+    // Only a PINNED host master is served by the host-expert machinery: the slab arena, the H2D
+    // staging ring and the expert cache all read the master in place from a device kernel, which
+    // needs a mapped (pinned) buffer.  `ggml_backend_cpu_buffer_type()` is the plain PAGEABLE CPU
+    // buffer and carries no device upstream (the FIXME in ggml-backend.cpp), so a CPU-only run or
+    // `--override-tensor exps=CPU` lands here: do not account it.  Accounting it with a null key
+    // aborted in `ggml_backend_dev_memory()` (a CPU-only model could not even create a context),
+    // and keying it to the layer device would reserve a slab ring/arena for a master this path
+    // copies (the upstream `llama_moe_cache` engine) instead of reading in place.  A pinned host
+    // buft always carries its device, so it is unaffected.
+    if (buft_dev == nullptr) {
+        return;
+    }
+    acc[buft_dev] += bytes;
 }
 
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
-    bool is_lazy = false;
+    bool is_lazy     = false;
+    bool is_resident = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const ctx_key key { buft, is_lazy, is_resident };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1276,9 +1610,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // skip unused tensors
-        if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP)) {
+        if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP) || (flags & TENSOR_SKIP_MANAGED)) {
             const size_t nbytes = ggml_nbytes(t_meta);
-            LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
+            if (!(flags & TENSOR_SKIP_MANAGED)) {
+                LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
+            }
 
             size_data -= nbytes;
             n_created++;
@@ -1374,7 +1710,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list;
         switch (info.layer) {
             case LLM_TENSOR_LAYER_INPUT:
-                buft_list = buft_list_input;
+                // the per-layer token embedding is a huge table that the model gathers on the host
+                // (qwen4exp/gemma build_inp_ple), so it must stay host-resident even when the rest
+                // of the input layer is offloaded with LLAMA_DEVICE_INPUT=1; give it the CPU list.
+                buft_list = tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD ? buft_list_cpu : buft_list_input;
                 break;
             case LLM_TENSOR_LAYER_OUTPUT:
                 buft_list = buft_list_output;
@@ -1389,16 +1728,116 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = nullptr;
 
+        // `-ncmoe N` tail placement (the default): host the LAST N trunk layers' MoE experts instead of
+        // the caller's forward `blk.0..N-1` patterns.  The bound is strictly `[n_layer - N, n_layer)` --
+        // the appended nextn/MTP head (`tn.bid >= n_layer`) is excluded by construction, so an embedded
+        // MTP layer is never offloaded.  `LLAMA_HOST_EXPERTS_FROM_END=0` (handled in common) leaves
+        // `n_cpu_moe_from_end == 0`, which keeps the historical forward placement.
+        // `n_layer` here is the TRUNK's WEIGHT layers: the file's blocks are `blk.<i>` for the layers that
+        // carry weights, and a model that repeats layers has more cache slots than that (issue #420).
+        const int n_layer_tail = n_layer_trunk_tail >= 0 ? n_layer_trunk_tail : (int) hparams.n_layer();
+        llama_model_tensor_buft_override tail_ov[2] = { { nullptr, nullptr }, { nullptr, nullptr } };
+        const llama_model_tensor_buft_override * tb_ov = tensor_buft_overrides;
+        if (n_cpu_moe_from_end > 0 && op == GGML_OP_MUL_MAT_ID && n_layer_tail > 0 &&
+                tn.bid >= n_layer_tail - n_cpu_moe_from_end &&
+                tn.bid <  n_layer_tail) {
+            // a per-TENSOR read: latch it (issue #273's getenv audit)
+            static const bool stage_trace = getenv("GGML_STAGE_TRACE") != nullptr;
+            if (stage_trace) {
+                fprintf(stderr, "NCMOE_TAIL host blk.%d (n_layer=%d N=%d)\n", (int) tn.bid, n_layer_tail, n_cpu_moe_from_end);
+                fflush(stderr);
+            }
+            tail_ov[0].pattern = ".*";
+            tail_ov[0].buft    = ggml_backend_cpu_buffer_type();
+            tb_ov = tail_ov;
+        }
+
         // check overrides
-        if (tensor_buft_overrides) {
+        if (tb_ov) {
             std::string tensor_name = tn.str();
-            for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
+            for (const auto * overrides = tb_ov; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);
                 if (std::regex_search(tensor_name, pattern)) {
+                    // The per-layer `blk.<i>` `-ncmoe` patterns were re-targeted to the tail above;
+                    // skip them so the front layers are not also hosted.  (Strictly `blk.`-prefixed, so
+                    // the all-layers `--cpu-moe` override and `--override-tensor` are kept.)  An
+                    // explicit `--override-tensor` / `--cpu-moe` list is left alone.
+                    if (n_cpu_moe_from_end > 0 && overrides->buft == ggml_backend_cpu_buffer_type() &&
+                            std::string(overrides->pattern).rfind("blk\\.", 0) == 0) {
+                        continue;
+                    }
+                    // The appended nextn/MTP layer(s) are the SPECULATIVE head, not the trunk.  A CPU
+                    // expert override from the main model (`-ncmoe`/`-cmoe`) must never offload them: the
+                    // patterns are `blk.<i>` for i in 0..N-1, so `-ncmoe 99` matches
+                    // `blk.<n_layer>.ffn_*_exps` and silently moves the MTP head's own experts to the host
+                    // (measured: Qwen3.6-35B-A3B, n_layer 40, `-ncmoe 41` -> blk.40 experts on ROCm_Host).
+                    // The separate-file MTP draft (loaded with the draft's own `--spec-draft-n-cpu-moe`
+                    // overrides) is protected by the same rule: its only layer is the nextn layer, and
+                    // offloading the speculative head is never what the user wants.  Keep it on the
+                    // layer's device; `--spec-draft-n-cpu-moe` still governs a draft model's trunk layers.
+                    if (overrides->buft == ggml_backend_cpu_buffer_type() &&
+                            !allow_nextn_cpu_offload &&
+                            info.layer == LLM_TENSOR_LAYER_REPEATING &&
+                            hparams.n_layer() > 0 && tn.bid >= (int) hparams.n_layer()) {
+                        static std::once_flag once_nextn;
+                        std::call_once(once_nextn, [&] {
+                            LLAMA_LOG_INFO("llama_model_loader: keeping the speculative (nextn) layer %d experts "
+                                           "on the device; -ncmoe/-cmoe only offload the %u trunk layers\n",
+                                           (int) tn.bid, hparams.n_layer());
+                        });
+                        continue;
+                    }
+                    if (overrides->buft == ggml_backend_cpu_buffer_type() && host_experts_umem) {
+                        // A shared host/device memory pool (an integrated GPU): hosting an expert here is a
+                        // page the GPU cannot address (see set_host_experts_umem).  Keep it on the device.
+                        static std::once_flag once_umem;
+                        std::call_once(once_umem, [&] {
+                            LLAMA_LOG_WARN("%s: keeping the expert weights on the device: this device's memory is "
+                                           "a shared host/device pool, so a host-resident expert master cannot be "
+                                           "read by the GPU (set_host_experts_umem)\n", __func__);
+                        });
+                        continue;
+                    }
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
-                        // when overriding to a CPU buffer, consider the extra buffer types
-                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
+                        // Host-resident MoE experts: a device's host buffer type carries that device, and
+                        // the scheduler places the consumers of its tensors there.  Picking the device-0
+                        // host buffer for every layer would route every expert op to device 0 under
+                        // `-sm layer` (the other GPUs idle on the expert half).  Prefer the host buffer of
+                        // the device this layer is assigned to.
+                        if (op == GGML_OP_MUL_MAT_ID && buft_list_layer != nullptr && !buft_list_layer->empty()) {
+                            ggml_backend_dev_t layer_dev = buft_list_layer->front().first;
+                            ggml_backend_buffer_type_t layer_host_buft = host_expert_buft(layer_dev, tensor_name);
+                            if (layer_host_buft != nullptr &&
+                                    weight_buft_supported(hparams, t_meta, scale_meta, op, layer_host_buft, layer_dev)) {
+                                buft = layer_host_buft;
+                            }
+                        }
+                        // Under `-sm tensor` the layer's device is the Meta device.  Its host buffer type
+                        // is null when its simple devices have distinct per-device host buffer types
+                        // (our per-device ROCm_Host), so the fallback below would put the host expert
+                        // master in the pageable CPU_REPACK buffer.  A device reads that master directly
+                        // (the split upload / UVA), and it must also be recognised as host memory for the
+                        // loader's byte accounting and the MoE expert cache -- so prefer a real device's
+                        // pinned host buffer type.  LLAMA_TENSOR_HOST_BUFT=0 restores the CPU_REPACK path.
+                        static const bool tensor_host_buft = [] {
+                            const char * e = getenv("LLAMA_TENSOR_HOST_BUFT");
+                            return e == nullptr || atoi(e) != 0;
+                        }();
+                        if (buft == nullptr && tensor_host_buft && op == GGML_OP_MUL_MAT_ID) {
+                            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                                ggml_backend_buffer_type_t hb = host_expert_buft(dev, tensor_name);
+                                if (hb == nullptr || hb == ggml_backend_cpu_buffer_type()) {
+                                    continue;
+                                }
+                                    buft = hb;
+                                    break;
+                            }
+                        }
+                        if (buft == nullptr) {
+                            // when overriding to a CPU buffer, consider the extra buffer types
                             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
+                        }
                         if (use_mmap) {
                             static std::once_flag once;
                             std::call_once(once, [] {
@@ -1418,6 +1857,40 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+        if (!buft && host_experts_store_arena && op == GGML_OP_MUL_MAT_ID &&
+                tn.str().find("exps") != std::string::npos) {
+            // wip/apu-expert-gtt P3, ARENA mode: an expert table is a HOLE in the read-only model mapping.  The
+            // buffer type allocates nothing and pins nothing; `llama-model.cpp`'s `host_master_mapped` path puts
+            // the tensor straight into the mapping, and the cache serves every read of it from the GTT arena.
+            // It still carries this device, so the expert op stays on the GPU and the schedule is unchanged.
+            ggml_backend_dev_t layer_dev = (buft_list_layer != nullptr && !buft_list_layer->empty())
+                                         ? buft_list_layer->front().first : nullptr;
+            ggml_backend_buffer_type_t master = ggml_backend_dev_moe_host_master_buft(layer_dev);
+            // No `weight_buft_supported()` here, deliberately: a host master reaches the GPU through the
+            // scheduler's OFFLOAD path (`ggml_backend_sched_backend_id_from_cur`: a host weight whose consumer
+            // `supports_op`/`offload_op` is offloaded to the device that OWNS the buffer type), not through
+            // `supports_buft` -- the buffer type carries its device for exactly that reason.  Asking the device
+            // to "support" a host buft declines it, and the tensor then silently stays on the device as a full
+            // allocation (measured: the whole 20 583 MiB model on the device and `tables=0` on the arena tier).
+            if (master != nullptr) {
+                buft = master;
+                LLAMA_LOG_DEBUG("%s: tensor %s is a mapping hole served by the GTT arena (%s)\n", __func__,
+                                tn.str().c_str(), ggml_backend_buft_name(buft));
+            }
+        }
+
+        if (!buft) {
+            // wip/apu-expert-gtt P2: a resident expert table the GTT store holds is placed IN the GTT store's
+            // device buffer type, so `MUL_MAT_ID` reads it in place with no new op and no per-layer copy.  The
+            // decision was made once (`plan_gtt_expert_store`), before any tensor was placed.
+            if (host_experts_store_buft != nullptr && op == GGML_OP_MUL_MAT_ID &&
+                    host_expert_is_store(tn.str())) {
+                buft = host_experts_store_buft;
+                LLAMA_LOG_DEBUG("%s: tensor %s placed in the GTT expert store (%s)\n", __func__,
+                                tn.str().c_str(), ggml_backend_buft_name(buft));
+            }
+        }
+
         if (!buft) {
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
             if (!buft) {
@@ -1426,8 +1899,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // avoid using a host buffer when using mmap
+        // EXCEPTION: a MoE expert weight (`MUL_MAT_ID`) that lands on a host buffer type stays in the
+        // device's PINNED host buffer (`ROCm_Host`).  The expert cache reads the master in place on the
+        // GPU, and a pageable `CPU_Mapped` master has no device mapping without XNACK (issue #116); the
+        // scheduler's per-op H2D from pageable memory also faults/stalls on ROCm 7.14.  Pinning the
+        // expert set costs non-swappable RAM but is the only safe host master on RDNA.
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) &&
+                op != GGML_OP_MUL_MAT_ID) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
@@ -1453,7 +1932,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     };
 
     if (files.empty()) {
-        if (flags & TENSOR_SKIP_IF_VIRTUAL) {
+        // A tensor that another one subsumes on the virtual (metadata-only) path is created only when the metadata
+        // actually NAMES it: a post-#31028 qwen4exp GGUF carries hc_*_down and hc_*_inject as ONE
+        // hc_*_down_inject tensor, so build_hc_mix's merged branch (w_down == nullptr) is the shape such a model
+        // takes -- and tests/test-llama-archs.cpp covers it by naming the merged tensor in its fixture.  Real
+        // loads are unaffected (they have files and fall through to the weights map).
+        if ((flags & TENSOR_SKIP_IF_VIRTUAL) && gguf_find_tensor(metadata, tn.str().c_str()) < 0) {
             return nullptr;
         }
         ggml_type type = GGML_TYPE_F32;
@@ -1489,7 +1973,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_set_name(&t_meta, tn.str().c_str());
 
         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
-        GGML_ASSERT(buft != nullptr);
+        if (buft == nullptr) { // e.g. TENSOR_SKIP
+            return nullptr;
+        }
+        if (ggml_backend_buft_is_host(buft) && tn.str().find("exps") != std::string::npos) {
+            moe_host_expert_account(moe_host_expert_bytes, tn.str(), ggml_nbytes(&t_meta), t_meta.ne[2], buft, buft_list_layer);
+            account_host_expert_tier(tn.str(), ggml_nbytes(&t_meta));
+        }
         ggml_context * ctx = ctx_for_buft(buft);
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
@@ -1502,9 +1992,34 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
+    if (flags & TENSOR_READ_LAZY && !files.empty()) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+        // note: the user path (llama_model_init_from_user) has no files to lazy-read from, so the
+        //   tensor is created normally there and filled via set_tensor_data
+        const llama_tensor_weight * w = no_alloc ? nullptr : &require_weight(tn.str().c_str());
+        is_lazy = lazy.add(tn.str(), cur, w);
+
+        // an explicit `--lazy-mode off` overrides the mmap-backed buffer for these tensors, so
+        // `--load-mode mmap` keeps its fast mapped load for the bulk of the model while the
+        // PLE/engram table is still read into host RAM.  Only the explicit OFF does this: AUTO
+        // below its 4 GiB threshold stays on the normal (mapped) path, so default loads do not
+        // change.
+        if (!is_lazy && w != nullptr && lazy.mode == LLAMA_LAZY_MODE_OFF && use_mmap) {
+            lazy.add_resident(tn.str(), *w);
+            is_resident = true;
+        }
+
+        // The memory-fit arithmetic has to know about every on-demand table BEFORE it runs (it decides what
+        // may stay in the mapping, and it runs before the arch creates a tensor), so it asks by ARCH and
+        // name -- `arch_reads_ple_on_demand`.  A marking that predicate does not know is still counted as
+        // resident, which is the safe direction, but it makes a >RAM load look bigger than it is: say so
+        // once so a new arch's table is not silently over-counted (issue #435 is the other half of this).
+        if (!arch_reads_ple_on_demand(get_arch(), tn.str())) {
+            LLAMA_LOG_WARN("%s: tensor %s (size = %zu MiB) is marked TENSOR_READ_LAZY but the resident-weight "
+                           "arithmetic does not know this arch's table, so its whole size is counted against the "
+                           "memory ceiling (add it to `arch_reads_ple_on_demand`)\n",
+                           __func__, tn.str().c_str(), ggml_nbytes(cur)/1024/1024);
+        }
     }
 
     ggml_tensor t_meta = *cur;
@@ -1528,6 +2043,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
     if (ggml_backend_buft_is_host(buft) && tn.str().find("exps") != std::string::npos) {
+        moe_host_expert_account(moe_host_expert_bytes, tn.str(), ggml_nbytes(&t_meta), t_meta.ne[2], buft, buft_list_layer);
+        account_host_expert_tier(tn.str(), ggml_nbytes(&t_meta));
     }
 
     ggml_context * ctx = ctx_for_buft(buft);
@@ -1595,9 +2112,23 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
+// Release a tensor's host-mapping pages as soon as it has been uploaded to a device, so a large
+// offload does not have to hold the entire model mapping and the host expert pool at once.  The range
+// is unmapped outright (madvise(MADV_DONTNEED) is not enough: the ROCm runtime re-faults those pages on
+// the next pageable H2D copy).  Default on; LLAMA_LOAD_RELEASE_MMAP=0 disables it.
+static bool llama_load_release_mmap() {
+    static const bool enabled = [] { const char * e = getenv("LLAMA_LOAD_RELEASE_MMAP"); return e == nullptr || atoi(e) != 0; }();
+    return enabled;
+}
+
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
-    if (use_mmap || lazy.any()) {
+    // wip/load-mode-orthogonal-pool: so does a `-lme` hole set, which needs a file-backed master.  NO load mode is
+    // exempt any more: `--load-mode` picks how bytes are READ (and `moe_cache_set_host_fill_mode` mirrors that into
+    // the pool's transport), not whether the host experts have a home that costs no RAM.  The mapping is built with
+    // `prefetch_size == 0` below (the `use_mmap` term), i.e. no MAP_POPULATE and no MADV_WILLNEED, so it costs
+    // address space and no pages; its pages are only touched by a fill that chooses the `map` transport.
+    if (use_mmap || lazy.any() || host_expert_master_mapped()) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
@@ -1614,11 +2145,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            // With incremental release enabled, do not fault the whole file in up front: the loader
+            // then releases each tensor's pages as it uploads them, and an up-front full-file prefetch
+            // would still peak at model + host pool.  Kernel readahead keeps sequential reads efficient.
+            const size_t prefetch_size = prefetch && use_mmap && !llama_load_release_mmap() ? -1 : 0;
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
-            mmaps_used.emplace_back(mapping->size(), 0);
+            mmaps_used.emplace_back();
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
                 mlock_mmap->init(mapping->addr());
@@ -1634,6 +2168,11 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
     }
 }
 
+void llama_model_loader::mark_mmap_used(uint32_t idx, size_t offs, size_t size) {
+    if (idx >= mmaps_used.size()) {
+        return;
+    }
+    mmaps_used[idx].emplace_back(offs, offs + size);
 }
 
 using mapping_ranges = std::vector<llama_model_loader::mapping_range>;
@@ -1753,10 +2292,14 @@ bool llama_model_loader::load_all_data(
     }
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
 
+    const bool release_mmap = llama_load_release_mmap();
+
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
     // NVMe raid configurations might require more / larger buffers.
+    // 4 staging buffers for async uploads, each sized `buffer_size` below (LLAMA_LOAD_STAGE_MB,
+    // default 4 MiB).  NVMe raid configurations might require more / larger buffers.
     constexpr size_t n_buffers = 4;
 
     size_t alignment = 1;
@@ -1766,6 +2309,17 @@ bool llama_model_loader::load_all_data(
 
     // Buffer size: balance between memory usage and I/O efficiency
     const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
+    // Buffer size: balance between memory usage and I/O efficiency.  `n_buffers` slots are
+    // allocated (4), so the staging ring holds n_buffers * buffer_size of pinned host memory.
+    // 4 MiB per slot measured best on gfx1201 + NVMe (Flash-Next, `-sm tensor --load-mode none`:
+    // 1 MiB 15.7 s, 2 MiB 13.7, 4 MiB 13.7, 8 MiB 14.8, 32 MiB 16.3, 64 MiB 16.8); larger slots
+    // scale better on faster disks at 4x the pinned footprint.  LLAMA_LOAD_STAGE_MB overrides.
+    static const size_t stage_size = [] {
+        const char * e = getenv("LLAMA_LOAD_STAGE_MB");
+        const long mb = e != nullptr ? strtol(e, nullptr, 10) : 0;
+        return mb > 0 ? (size_t) mb * 1024 * 1024 : (size_t) 4 * 1024 * 1024;
+    }();
+    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : stage_size;
 
     std::vector<ggml_backend_buffer_t> host_buffers;
     std::vector<ggml_backend_event_t> events;
@@ -1775,6 +2329,9 @@ bool llama_model_loader::load_all_data(
         if (use_mmap || check_tensors) {
             return nullptr;
         }
+        if (llama_load_anon_mlock()) {
+            LLAMA_LOG_DEBUG("%s: LLAMA_LOAD_ANON_MLOCK: the staging path is used and the async upload ring is not "
+                            "built (it needs the driver's pinned pool, which is what this arm avoids)\n", func);
             return nullptr;
         }
         // When not using mmaped io use async uploads from pinned memory to GPU memory.
@@ -1793,6 +2350,21 @@ bool llama_model_loader::load_all_data(
             return nullptr;
         }
 
+        // NOTE: a Meta device (under `-sm tensor`) is deliberately NOT excluded here.  Its async
+        // setter (`ggml_backend_meta_set_tensor_async`) splits a chunk to each simple device and
+        // handles a mid-row head/tail chunk with `write_partial_row`, so the loader's fixed-size
+        // chunks (NOT row-aligned for a quantized tensor, e.g. a q8_0 row stride of 4352 B) are
+        // safe.  A segmented tensor whose chunk starts mid-row, and a PARTIAL split tensor, fall
+        // back to the synchronous setter inside the Meta backend.  The event proxy fans a record
+        // out to every simple device, so the staging ring below still gets its backpressure.
+        // TODO #326: that fan-out is also what makes the RING SLOT's lifetime safe, and it is the
+        // reason a slot may NOT be rewritten as soon as the call returns.  Each slot has one event;
+        // the chunk loop synchronises slot N's event BEFORE it reads into slot N, and the event was
+        // recorded on the (Meta) backend after its `set_tensor_async` -- i.e. on every simple device's
+        // stream, behind that chunk's queued copies.  So `set_tensor_async`'s "source outlives the
+        // copies" precondition holds here by construction, not by luck.
+        // (The old `ggml_backend_dev_is_meta(dev) -> nullptr` bail predated that and forced the
+        // whole-tensor pageable `read_buf` path, which is several times slower on `--load-mode none`.)
         if (buft != ggml_backend_dev_buffer_type(dev)) {
             LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
                 ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
@@ -1809,6 +2381,20 @@ bool llama_model_loader::load_all_data(
 
         auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
         if (!host_buft) {
+            // UPSTREAM PR #22466 (adapted): under `-sm tensor` the device is the Meta device.  The
+            // delivery made the pinned host buffer type per device, so the Meta device's simple
+            // devices' host bufts differ and it reports none.  Fall back to a real device's pinned
+            // host buft -- the staging allocation is device-agnostic (UVA) and only this function's
+            // per-upload ring uses it, so weight placement is unaffected.
+            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                ggml_backend_dev_t dev_i = ggml_backend_dev_get(i);
+                ggml_backend_buffer_type_t hb = dev_i ? ggml_backend_dev_host_buffer_type(dev_i) : nullptr;
+                if (hb != nullptr && hb != ggml_backend_cpu_buffer_type()) {
+                    host_buft = hb;
+                    break;
+                }
+            }
+        }
         if (!host_buft) {
             LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
                 ggml_backend_dev_name(dev));
@@ -1818,6 +2404,7 @@ bool llama_model_loader::load_all_data(
         // If the backend is supported, create pinned memory buffers and events for synchronisation.
         for (size_t idx = 0; idx < n_buffers; ++idx) {
             auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
+            auto * buf_host = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
 
             if (!buf) {
                 LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
@@ -1827,6 +2414,8 @@ bool llama_model_loader::load_all_data(
 
             host_buffers.emplace_back(buf);
             host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf));
+            host_buffers.emplace_back(buf_host);
+            host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf_host));
 
             auto * event = ggml_backend_event_new(dev);
             if (!event) {
@@ -1876,6 +2465,8 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+    // LLAMA_LOAD_ANON_MLOCK's staging block (declared here so it outlives the tensor loop)
+    struct { void * p = nullptr; size_t n = 0; } anon_stage;
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -1892,6 +2483,20 @@ bool llama_model_loader::load_all_data(
         size_t n_size = ggml_nbytes(cur);
 
         const bool from_mapping = use_mmap || lazy.has(cur);
+        // wip/apu-expert-gtt P2: a resident expert table the GTT store holds is filled STRAIGHT from the GGUF
+        // into its slot -- the buffered `pread` arm (15.7 GB/s measured, and it needs no alignment round-out,
+        // unlike `O_DIRECT` whose 4096-byte requirement a 32-byte-aligned GGUF offset cannot meet).  Two
+        // consequences here: it must not take the model-mapping path (that would `memcpy` from the page cache
+        // instead, and would re-fault the whole file), and the region is host-writable so the loader's own
+        // `read_raw` path is the fill.  `read_alignment() == 1` is a buffered file; an `O_DIRECT` load falls
+        // through to the staging path (a memcpy into the slot -- correct, just not the measured arm).
+        const std::string store_name = ggml_get_name(cur) != nullptr ? ggml_get_name(cur) : "";
+        const bool store_fill = host_expert_is_store(store_name) &&
+                                files.at(weight->idx)->read_alignment() == 1;
+
+        const bool from_mapping = (use_mmap || lazy.has(cur) ||
+                                   (host_expert_master_mapped() && host_expert_is_hole(store_name))) &&
+                                  !lazy.is_resident(cur) && !store_fill;
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
@@ -1921,13 +2526,63 @@ bool llama_model_loader::load_all_data(
                 if (lmlocks && !lazy.has(cur)) {
                     const auto & lmlock = lmlocks->at(weight->idx);
                     lmlock->grow_to(weight->offs + n_size);
+                    const bool hole = host_expert_is_hole(ggml_get_name(cur) != nullptr ? ggml_get_name(cur) : "");
+                    if (hole) {
+                        // TODO #333: the `-lme` budget is the operator's explicit reservation, and a hole is a
+                        // host-expert tensor DELIBERATELY left in the pageable model mapping -- pinning it here
+                        // is what made `-lme 30 --load-mode mmap+mlock` pin the whole set.  The load mode's
+                        // pin therefore does not apply to the hole set: the GPU reads those bytes through the
+                        // pinned pool (or the per-table bounce ring), which wires only what it serves, and the
+                        // rest stays reclaimable page cache.  One line, once per process: the two flags now
+                        // compose instead of one silently winning.
+                        static bool warned = false;
+                        if (!warned) {
+                            warned = true;
+                            LLAMA_LOG_WARN("%s: --load-mode pins the model mapping, but the host-expert `-lme` "
+                                    "holes are left PAGEABLE: the tier budget is the reservation, and their device "
+                                    "reads are served through the pinned host pool, which wires exactly what it "
+                                    "serves.  Dropping the load mode for the hole set keeps `-lme N` meaning N.\n",
+                                    __func__);
+                        }
+                        host_experts_mlock_skipped += n_size;
+                    } else if (host_expert_master_mapped()) {
+                        // a hole set exists, so this mapping holds tensors that must stay unlocked: grow_to()
+                        // locks everything from the mapping base up to its target and would sweep across them,
+                        // so pin this tensor's own range instead
+                        lmlock->lock_range(weight->offs, n_size);
+                    } else {
+                        lmlock->grow_to(weight->offs + n_size);
+                    }
                 }
 
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                // the tensor points directly into the mapping; the page must survive the load
+                mark_mmap_used(weight->idx, weight->offs, n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                // The tensor now lives in a device (or non-mapping host) buffer, so its backing mmap
+                // pages are dead weight during the rest of the load.  Drop them incrementally: a
+                // full-file mapping plus the host expert pool otherwise has to be resident at once,
+                // which starves a memory-constrained host.  `madvise(MADV_DONTNEED)` is not enough
+                // here -- the ROCm runtime re-faults the pages on the next pageable H2D copy -- so the
+                // range is munmapped.  Not with `--mlock` (the pages were asked to stay) and not with
+                // `check_tensors` (the async validation may still be reading the range).
+                if (release_mmap && lmlocks == nullptr && !check_tensors && !lazy.has(cur)) {
+                    // never unmap a range a host-pointer tensor points into: a tied embedding is
+                    // loaded twice (once mmap-backed, once copied to a device) from the same range
+                    bool host_backed = false;
+                    for (const auto & r : mmaps_used[weight->idx]) {
+                        if (weight->offs < r.second && r.first < weight->offs + n_size) {
+                            host_backed = true;
+                            break;
+                        }
+                    }
+                    if (!host_backed) {
+                        mapping->unmap_fragment(weight->offs, weight->offs + n_size);
+                    }
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -1935,6 +2590,9 @@ bool llama_model_loader::load_all_data(
             if (ggml_backend_buffer_is_host(cur->buffer)) {
                 file->seek(weight->offs, SEEK_SET);
                 file->read_raw(cur->data, n_size);
+                if (store_fill) {
+                    host_experts_store_filled += n_size;
+                }
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
@@ -2010,10 +2668,30 @@ bool llama_model_loader::load_all_data(
                         read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
                         if (!read_buf) {
                             throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+                    void * stage_base = nullptr;
+                        // LLAMA_LOAD_ANON_MLOCK: OUR anon+THP+mlock buffer, page-aligned (what O_DIRECT needs)
+                            llama_load_anon_free(anon_stage.p, anon_stage.n);
+                            anon_stage.p = llama_load_anon_alloc(buf_size);
+                            anon_stage.n = buf_size;
+                            if (anon_stage.p == nullptr) {
+                                throw std::runtime_error(format("failed to allocate a %zu-byte anon staging buffer",
+                                                                buf_size));
+                            }
                         }
+                        stage_base = anon_stage.p;
+                        const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+                        if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
+                            // free the old buffer first, so only one is alive
+                            read_buf.reset();
+                            read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+                            if (!read_buf) {
+                                throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+                            }
                         }
+                        stage_base = ggml_backend_buffer_get_base(read_buf.get());
                     }
                     uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
+                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) stage_base, align);
                     file->seek(aligned_offset, SEEK_SET);
                     file->read_raw_unsafe(read_dst, read_size);
 
@@ -2026,9 +2704,33 @@ bool llama_model_loader::load_all_data(
             }
         }
 
+        // wip/host-expert-dio-cache Phase 1: record the on-disk source of a host-resident expert tensor
+        // (`cur->data` is the pinned master the cache reads).  Inert unless MOE_HOST_POOL_MIB > 0.
+        // wip/host-expert-tier: a PINNED master needs no pool -- registering a source would build one beside
+        // it (measured: ~9% prefill for nothing, 1 009.4 against 1 105.4 t/s at 2 devices).
+        if (cur->data != nullptr && cur->buffer != nullptr && cur->ne[2] > 1 &&
+                ggml_backend_buffer_is_host(cur->buffer) &&
+                !host_expert_is_pinned(ggml_get_name(cur)) &&
+                std::string(ggml_get_name(cur)).find("exps") != std::string::npos) {
+            // issue #274: the census needs to know whether the registration REACHED the backend.  A host-expert
+            // bank in a pageable buffer whose tensor buffer carries no device (a CPU bdev, or a buffer type the
+            // backend does not own) silently registers nothing, and then the pool is never built for it -- so
+            // count the eligible tensors and the ones whose buffer names a device.
+            host_experts_sourceable++;
+            ggml_backend_dev_t src_dev =
+                    ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cur->buffer));
+            if (src_dev != nullptr) {
+                host_experts_sources++;
+            }
+            ggml_backend_dev_moe_cache_set_host_source(
+                    src_dev, cur->data, files.at(weight->idx)->path().c_str(), weight->offs,
+                    (int) cur->ne[2], (size_t) cur->nb[2], ggml_nbytes(cur));
+        }
+
         size_done += n_size;
     }
 
+    llama_load_anon_free(anon_stage.p, anon_stage.n);
 
     // free temporary resources used for async uploads
     for (auto * event : events) {
@@ -2063,6 +2765,18 @@ bool llama_model_loader::load_all_data(
                 mapping->unmap_fragment(0, mmap_used.first);
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
+                auto used = mmaps_used.at(idx);
+                std::sort(used.begin(), used.end());
+                size_t pos = 0;
+                for (const auto & r : used) {
+                    const size_t beg = std::min(r.first,  mapping->size());
+                    const size_t end = std::min(r.second, mapping->size());
+                    if (beg > pos) {
+                        mapping->unmap_fragment(pos, beg);
+                    }
+                    pos = std::max(pos, end);
+                }
+                    mapping->unmap_fragment(pos, mapping->size());
                 }
             }
         }

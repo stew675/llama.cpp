@@ -765,6 +765,7 @@ static bool ggml_cuda_lightning_indexer_generic_supported(int device, const ggml
 // sum_h relu(q_h . k) * w_h + mask in one WMMA pass (weights all-ones / mask zero reproduces the
 // chain), which is the fused op the QSA prefill scorer wants.
 struct indexer_layout {
+    size_t q1, q2, q3, k2, k3, w1, w3, m1, m3, d1, d3;
     int nq, nk, nm;
 };
 
@@ -790,6 +791,7 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
         const int row=i/128,col=4*(i%128),token=qfirst+row;
         float4 value=make_float4(0,0,0,0);
         if(token<s.nq) {
+            const float * src=(const float *)(q+size_t(stream)*s.q3+size_t(token)*s.q2+size_t(col/128)*s.q1);
             const int d=col%128;
             value=make_float4(src[d],src[d+1],src[d+2],src[d+3]);
         }
@@ -804,6 +806,7 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
             const int key=kfirst+warp*16+AB::get_i(l),d=part*16+2*AB::get_j(l);
             float2 value=make_float2(0,0);
             if(key<s.nk) {
+                const K * src=(const K *)(k+size_t(stream)*s.k3+size_t(key)*s.k2);
                 value=make_float2(float(src[d]),float(src[d+1]));
             }
             keys[part].x[l]=__float22half2_rn(value);
@@ -830,9 +833,12 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
     for(int l=0;l<C::ne;++l) {
         const int token=qfirst+C::get_i(l),key=kfirst+warp*16+C::get_j(l);
         if(token<s.nq && key<s.nk) {
+            const float * wr=(const float *)(w+size_t(stream)*s.w3+size_t(token)*s.w1);
             float value=0.0f;
 #pragma unroll
             for(int head=0;head<4;++head) value+=fmaxf(acc[head].x[l],0.0f)*wr[head];
+            const half * mr=(const half *)(mask+size_t(stream%s.nm)*s.m3+size_t(token)*s.m1);
+            float * out=(float *)(dst+size_t(stream)*s.d3+size_t(token)*s.d1);
             out[key]=value+float(mr[key]);
         }
     }
@@ -873,6 +879,7 @@ static bool supports_indexer4(int device, const ggml_tensor * dst) {
             w->ne[2] != 1 || w->ne[3] != q->ne[3] || m->ne[0] != k->ne[2] ||
             m->ne[1] != q->ne[2] || m->ne[2] != 1 || m->ne[3] < 1 || q->ne[3] % m->ne[3] != 0) { return false; }
     for (const auto * t : {q, k, w, m, dst}) {
+        const size_t ts=ggml_type_size(t->type);
         if (t->nb[0] != ts) { return false; }
         for (int j=1;j<4;++j) { if (t->nb[j]%ts != 0) { return false; } }
     }

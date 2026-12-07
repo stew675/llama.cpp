@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -698,8 +699,15 @@ struct llama_device {
 };
 
 struct llama_meta_device_get_split_state_userdata {
-    size_t                     n_devices;
-    const struct llama_model * model;
+    // Zero-initialized on purpose: the meta wrapper (and so this assignment) exists only for a >= 2-device
+    // tensor split, and a consumer that reads it on a non-meta model (single device, `-sm layer`) must see
+    // 0/nullptr rather than indeterminate bytes -- issue #164: `llama_model::max_host_expert_slice_bytes`
+    // dereferences `model` through this struct.
+    size_t                     n_devices = 0;
+    const struct llama_model * model     = nullptr;
+    // Once per model: the fitting pass loads its own model with logging silenced, so a process-wide flag would
+    // hide the `-of tp-ffn-even` line.  Per-model state lives here rather than in a file-static for that reason.
+    mutable bool               ffn_even_logged = false;
 };
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
@@ -812,6 +820,32 @@ struct llama_rope_params {
 
     ggml_tensor * factors = nullptr;
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
+};
+
+// The MTP draft context's optional LM-head ROW SUBSET (`--spec-draft-mtp-vocab N`).  Immutable once built and
+// shared by every context that asks for the same N: the rows are a verbatim copy in the head's own quant type,
+// so a logit computed from the subset is the same number the full head would produce.
+struct llama_mtp_draft_vocab {
+    int32_t n_keep = 0;
+
+    const ggml_tensor * src = nullptr; // the LM head tensor the rows were taken from; a graph may score with the
+                                       // subset only when its own head pointer is identical to it
+
+    ggml_tensor * head = nullptr; // [n_embd, n_rows], same type as the LM head
+    ggml_tensor * ids  = nullptr; // [n_rows] I64, token id of each row
+
+    // Subset membership, one bit per TARGET token id (bit `id & 7` of byte `id >> 3`): the ids the copied rows scatter
+    // to.  A d2t-trimmed head's `n_keep` is a DRAFT ROW COUNT, so this bitmap, never a cutoff on `n_keep`, is the
+    // membership test (llama_mtp_draft_vocab_contains): the row prefix and the ids it names are different objects.
+    std::vector<uint8_t> member;
+
+    // The DRAFT row each copied row came from, and the file's d2t table when the head is a d2t-TRIMMED one: on
+    // such a file head row i is draft token d2t[i], not token id i, so `ids` above is `d2t[row]` and this is the
+    // identity map otherwise.  Kept so a census/consumer can tell the two apart (see llama_model::mtp_draft_vocab_get).
+    bool d2t_mapped = false;
+
+    ggml_context_ptr        ctx;
+    ggml_backend_buffer_ptr buf;
 };
 
 struct llama_model {
@@ -976,6 +1010,9 @@ struct llama_model {
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;
 
+    // layers whose input embeddings new contexts extract from the start (llama_model_set_embeddings_layer_inp_preset)
+    std::vector<int32_t> embeddings_layer_inp_preset;
+
     std::vector<llama_layer> layers;
 
     //Dense linear projections for SentenceTransformers models like embeddinggemma
@@ -1005,6 +1042,8 @@ struct llama_model {
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
+    // wip/moe-cache-autosize: host-resident MoE expert bytes per device (from the loader)
+    std::map<ggml_backend_dev_t, size_t> moe_host_expert_bytes;
 
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
@@ -1039,6 +1078,10 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // Size of the largest host-resident weight tensor (the host MoE expert tables of a `-ncmoe`
+    // model).  Used to bound the raw device staging arenas that live outside the compute reserve
+    // (issue #33 class): the H2D staging transport holds one table per slot, so its worst case is
+    // `slots x this`.
     size_t max_host_weight_tensor_bytes() const;
 
     // issue #164: the largest per-device slice of a host-resident expert table (see
@@ -1051,12 +1094,36 @@ struct llama_model {
     // (dsv4-in-DFLASH / DEEPSEEK4 / DEEPSEEK41, and HRM_TEXT which mirrors every cache tensor).  A mirrored
     // cache costs `n_devices x` per resident cell, so the windowed KV declines it rather than booking a
     // pinned spill it cannot honour.
+    bool kv_cache_split_mirrored() const;
+
     // total number of parameters in the model
     uint64_t n_elements() const;
 
+    // TODO #135: a load-time guard against a degenerate `-sm tensor` device count.  It refuses (throws) a
+    // split whose granularity-rounded per-device share of a HOST-RESIDENT expert table leaves a device with
+    // zero columns of that table, which measures a silent ~5x decode cliff.  Geometry-derived (the loader's
+    // own share rule + the quant's block size), so it carries no model list.  Called once at the end of
+    // `load_tensors`; `GGML_TENSOR_SPLIT_ALLOW_DEGENERATE=1` overrides.
+    void check_host_expert_split_shares() const;
 
     void print_info() const;
 
+    // The layer whose weights cache slot `il` uses.  Every model that visits each layer once returns `il`,
+    // so its placement is exactly what it was before this hook existed.  A model that repeats a set of
+    // layers (inkling2_loop, nanbeige, metis16) gives each pass its own cache slot over SHARED weights:
+    // the cache slots outnumber the weight layers, and the layer split must place a slot on the device
+    // that holds the weights it reads -- counting slots instead gives the device that received the low
+    // half of them every one of the weights.  `-ngl` and `tensor_split` count the weight layers
+    // (`n_layer_weights()`), then the output layer.
+    virtual int layer_weights(int il) const { return il; }
+
+    // The number of layer slots that carry their own weights, i.e. the placement units the layer split
+    // divides.  Equal to `n_layer_all` for every model that visits each layer once.
+    int n_layer_weights() const;
+
+    // The same, restricted to the TRUNK: a NextN/MTP head appended after the trunk is never a `-ngl` or
+    // `-ncmoe` layer.  (No architecture combines a loop with an appended head; this keeps both rules.)
+    int n_layer_trunk() const { return std::min(n_layer_weights(), (int) hparams.n_layer()); }
 
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
@@ -1072,6 +1139,11 @@ struct llama_model {
 
     // same, for the keys of the lightning indexer
     virtual llama_rope_params get_rope_params_indexer(const llama_cparams & cparams, int il) const;
+    // draft vocabulary subset for mtp_draft_vocab = n_keep, built on first request and freed with the last context
+    // holding it; nullptr if the subset cannot be used with this model (thread-safe).
+    // shared_target_head = true: this model is the target of a shared-NextN sidecar whose MTP graph borrows this
+    // output as its LM head - the consumer is that sidecar's graph, so the model's own MTP-block checks are skipped
+    std::shared_ptr<const llama_mtp_draft_vocab> mtp_draft_vocab_get(int32_t n_keep, bool shared_target_head = false) const;
 
     // the YaRN attention factor before the ggml cancellation and rope_attn_factor multiplier
     // models override it to interpret legacy GGUF rope.scaling.* keys
@@ -1130,6 +1202,7 @@ struct llama_model_base : public llama_model {
     const int TENSOR_SKIP_IF_VIRTUAL;
     const int TENSOR_ALLOW_RESHAPE;
     const int TENSOR_READ_LAZY;
+    const int TENSOR_SKIP_MANAGED;
     const int TENSOR_NO_SCALE;
 
     explicit llama_model_base(const llama_model_params & params);

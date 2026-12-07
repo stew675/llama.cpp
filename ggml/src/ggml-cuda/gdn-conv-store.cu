@@ -53,6 +53,8 @@ static float gdn_store_param_f(const ggml_tensor * t, int k) {
 // byte span [lo, hi) of a (possibly strided) tensor; empty for a tensor without data
 static void gdn_store_span(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
     lo = (uintptr_t) t->data;
+    size_t last = 0;
+    for (int k = 0; k < GGML_MAX_DIMS; ++k) last += (size_t) (t->ne[k] - 1) * t->nb[k];
     hi = lo + last + ggml_type_size(t->type);
 }
 
@@ -76,7 +78,9 @@ static bool gdn_store_norm_one(const ggml_cgraph * cgraph, int j, const ggml_ten
             sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc)) return false;
     const ggml_tensor * v = rn->src[0];
     if (v == nullptr || v->op != GGML_OP_VIEW || v->view_src != y || v->type != GGML_TYPE_F32) return false;
+    if (v->ne[0] != 128 || v->ne[1] != nk || v->ne[2] != T || v->ne[3] != S || (S > 1 && v->nb[3] != (size_t) (T*C)*sizeof(float)) ||
             v->nb[0] != sizeof(float) ||
+            v->nb[1] != 128*sizeof(float) || v->nb[2] != (size_t) C*sizeof(float) || v->view_offs != (size_t) ch0*sizeof(float)) return false;
     if (sc->ne[0] != 128 || sc->ne[1] != nk || sc->ne[2] != T || sc->ne[3] != S) return false;
     eps   = gdn_store_param_f(rn, 0);
     scale = gdn_store_param_f(sc, 0);
@@ -98,6 +102,7 @@ bool ggml_cuda_gdn_store_match_at_concat(const ggml_cgraph * cgraph, int i, ggml
     const ggml_tensor * x = tr->view_src;
     const int64_t T = tr->ne[0], C = tr->ne[1], S = tr->ne[2];
     if (T < 1 || T > 16 || C % 256 != 0 || S < 1 || S > 8 || tr->ne[3] != 1 || tr->view_offs != 0) return false;
+    if (tr->nb[0] != (size_t) C*sizeof(float) || tr->nb[1] != sizeof(float) || (S > 1 && tr->nb[2] != (size_t) (T*C)*sizeof(float))) return false;
     if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != C || ggml_nelements(x) != C*T*S) return false;
     if (st->type != GGML_TYPE_F32 || !ggml_is_contiguous(st) || st->ne[0] != 3 || st->ne[1] != C || st->ne[2] != S || st->ne[3] != 1) return false;
     if (!ggml_is_contiguous(cc) || cc->ne[0] != T + 3 || cc->ne[1] != C || cc->ne[2] != S || cc->ne[3] != 1) return false;
@@ -128,6 +133,7 @@ bool ggml_cuda_gdn_store_match_at_concat(const ggml_cgraph * cgraph, int i, ggml
     const int64_t K = ar->ne[0];
     if (K < Kw || gdn_store_param_f(ar, 0) != 0.0f || gdn_store_param_f(ar, 1) != (float) K || gdn_store_param_f(ar, 2) != 1.0f) return false;
     if (sb->ne[0] != K || gdn_store_param_f(sb, 0) != -1.0f || gdn_store_param_f(sb, 1) != (float) (K - 1) || ca->ne[0] != K) return false;
+    if (so->type != GGML_TYPE_I32 || so->ne[0] != Kw || so->ne[1] != 1 || so->view_offs != (size_t) (K - Kw) * sizeof(int32_t)) return false;
     const ggml_tensor * cache = gdn_store_root(sl);
     if (sl == nullptr || sl->op != GGML_OP_VIEW || cache == nullptr || cache->op != GGML_OP_NONE || sl->type != GGML_TYPE_F32 || sl->ne[0] != 3 ||
             sl->ne[1] != K || sl->ne[2] != C || sl->ne[3] != S || sl->nb[0] != sizeof(float) || sl->nb[2] != 3*sizeof(float)) return false;
@@ -194,6 +200,9 @@ bool ggml_cuda_gdn_store_match_at_concat(const ggml_cgraph * cgraph, int i, ggml
         }
     }
 
+    const ggml_tensor * gather = gdn_store_root(st);
+    if (gather == nullptr || gather->op != GGML_OP_GET_ROWS || gdn_store_root(gather->src[0]) != cache) gather = nullptr;
+
     if (with_data) {
         const ggml_tensor * q_out = cgraph->nodes[j + 1], * k_out = cgraph->nodes[j2 + 1];
         if (!st->data || !x->data || !w->data || !y->data || !q_out->data || !k_out->data || !sl->data) return false;
@@ -217,6 +226,7 @@ bool ggml_cuda_gdn_store_match_at_concat(const ggml_cgraph * cgraph, int i, ggml
     }
 
     m.concat = i; m.set_rows = i_sr; m.conv = conv; m.last = j2 + 1; m.private_chain = private_chain;
+    m.gather = gather; m.state = st; m.x = x; m.w = w; m.y = y;
     m.q_out = cgraph->nodes[j + 1]; m.k_out = cgraph->nodes[j2 + 1]; m.slots = sl;
     m.C = C; m.T = T; m.S = S; m.K = K; m.Kw = Kw; m.col0 = col0;
     m.nk = (int) nk; m.eps = eps0; m.scale = sc0;
@@ -227,20 +237,31 @@ bool ggml_cuda_gdn_store_match_at_concat(const ggml_cgraph * cgraph, int i, ggml
 // hold two whole heads.
 // state and slots may be one row (the deferred gather reads the cache row that slot 0 writes back): no __restrict__ on them,
 // and each thread reads its three state values before it writes any slot.
+static __global__ void __launch_bounds__(256) gdn_conv_store_kernel(
         const float * state, const int32_t * __restrict__ state_ids, const int64_t state_row,
         const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ y,
         float * __restrict__ q_out, float * __restrict__ k_out, char * slots, const int64_t slot_nb1, const int64_t slot_nb3,
+        const int Kw, const int col0, const int C, const int T, const int nk, const int ncols, const float eps, const float scale_out) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int s = blockIdx.y;   // the sequence: its state row, its T tokens, its cell's slots
     if (state_ids != nullptr) {
+        state += (int64_t) state_ids[0] * state_row;   // deferred gather: one sequence only
     } else {
         state += (int64_t) s * 3 * C;
     }
+    x     += (size_t) s * T * C;
+    y     += (size_t) s * T * C;
+    q_out += (size_t) s * T * nk * 128;
+    k_out += (size_t) s * T * nk * 128;
     slots += (int64_t) s * slot_nb3;
     const float s0 = state[c * 3 + 0], s1 = state[c * 3 + 1], s2 = state[c * 3 + 2];
     const auto col = [&](const int jp) -> float {
+        return jp == 0 ? s0 : (jp == 1 ? s1 : (jp == 2 ? s2 : x[(size_t) (jp - 3) * C + c]));
     };
+
+    // window v (columns col0 + v .. col0 + v + 2 of the concatenated input) is rollback slot Kw - 1 - v
     for (int v = 0; v < Kw; ++v) {
+        float * d = (float *) (slots + (int64_t) (Kw - 1 - v) * slot_nb1) + (size_t) c * 3;
         d[0] = col(col0 + v + 0);
         d[1] = col(col0 + v + 1);
         d[2] = col(col0 + v + 2);
@@ -261,6 +282,7 @@ bool ggml_cuda_gdn_store_match_at_concat(const ggml_cgraph * cgraph, int i, ggml
         for (int k = 0; k < 4; ++k) sumf += xw[k] * wr[k];
         sumf += b;
         const float yv = ggml_cuda_op_silu_single(sumf);
+        y[(size_t) t * C + c] = yv;
         if (qk) {
             // the head's 32-lane sums of squares, then its 4 wave sums in lanes 0..3 (0 elsewhere) butterflied again.  As in
             // rms_norm_scale_pair_f32<256> (norm.cu): nothing contracted (0 + y*y would fuse with the first butterfly add) and a
@@ -286,11 +308,15 @@ bool ggml_cuda_gdn_store_match_at_concat(const ggml_cgraph * cgraph, int i, ggml
             const int   is_k  = c >= nk*128;
             const int   h     = c / 128 - is_k*nk;
             float * dst = is_k ? k_out : q_out;
+            dst[((size_t) t*nk + h)*128 + c % 128] = scale_out * (scale * yv);
             __syncthreads();
         }
         xw[0] = xw[1]; xw[1] = xw[2]; xw[2] = xw[3];
         const int jp = t + 4;
+        xw[3] = (jp - 3) < T ? x[(size_t) (jp - 3) * C + c] : 0.0f;
     }
+}
+
 static void gdn_store_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_store_match & m) {
     // GGML_CUDA_CONV_DEBUG: one line per process for each sequence count S, the same switch and shape as the direct
     // conv's GDN_CONV_DIRECT (gdn-conv.cu).  Without it a run of this path cannot be told from the chain, i.e. the gate
@@ -302,6 +328,13 @@ static void gdn_store_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_gd
     const float *   state     = (const float *) m.state->data;
     const int32_t * state_ids = nullptr;
     int64_t         state_row = 0;
+    if (m.gather != nullptr &&
+            std::find(ctx.gdn_deferred_gathers.begin(), ctx.gdn_deferred_gathers.end(), m.gather) != ctx.gdn_deferred_gathers.end()) {
+        GGML_ASSERT(m.state->data == m.gather->data);
+        state     = (const float *) m.gather->src[0]->data;
+        state_ids = (const int32_t *) m.gather->src[1]->data;
+        state_row = (int64_t) (m.gather->src[0]->nb[1] / sizeof(float));
+    }
     GGML_ASSERT(state_ids == nullptr || m.S == 1);
     gdn_conv_store_kernel<<<dim3((unsigned) (m.C / 256), (unsigned) m.S), 256, 0, ctx.stream()>>>(state, state_ids, state_row,
         (const float *) m.x->data, (const float *) m.w->data, (float *) m.y->data, (float *) m.q_out->data, (float *) m.k_out->data,

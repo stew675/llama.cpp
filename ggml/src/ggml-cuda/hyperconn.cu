@@ -477,8 +477,11 @@ int ggml_cuda_match_hc_mix(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc
     const int64_t n_tokens = cont->ne[1];
     const int64_t hc_dim   = mul->ne[0];
     const int     hc       = n_embd > 0 ? (int) (hc_dim / n_embd) : 0;
+    const size_t  row_size = hc_dim * sizeof(float);
+
     auto stream_view_ok = [&](const ggml_tensor * v, int c) {
         return v->op == GGML_OP_VIEW && v->view_src == mul && v->type == GGML_TYPE_F32 &&
+            v->view_offs == (size_t) c * n_embd * sizeof(float) &&
             v->ne[0] == n_embd && v->ne[1] == n_tokens && v->ne[2] == 1 && v->ne[3] == 1 &&
             v->nb[0] == sizeof(float) && v->nb[1] == row_size;
     };
@@ -662,6 +665,7 @@ void ggml_cuda_hc_combine_norm_set_bf16(ggml_backend_cuda_context & ctx, ggml_cu
     // F32 (the hc_norm half of the mmb_cvt_f32_bf16 traffic).  Writing it here is bit-identical to
     // the on-the-fly conversion (same RNE rounding) and lets the F32 store be dropped.
     if (ggml_cuda_mmb_active() && ggml_cuda_mmb_is_bf16_only(args.out_xn)) {
+        args.out_xn_bf16  = ggml_cuda_mmb_reserve_auto(ctx, args.out_xn, (size_t) ggml_nelements(args.out_xn));
         args.store_xn_f32 = args.out_xn_bf16 == nullptr;
     }
     // BF16 HC streams (LLAMA_HC_BLK16 / LLAMA_HC_RES16, both default OFF).
@@ -936,9 +940,9 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
                                             ctx.pool_stack_hc_made++;
                                             base_copy = *base_root;
                                             base_copy_buf = new ggml_cuda_pool_alloc<char>(ctx.pool());
-                                            ctx.pool_stack_push(base_copy_buf, hc_base_copy_del::del,
-                                                ggml_nbytes(base_root), ggml_backend_cuda_context::POOL_STACK_HC);
                                             base_copy.data = base_copy_buf->alloc(ggml_nbytes(base_root));
+                                            ctx.pool_stack_push(base_copy_buf, (void *) base_copy.data, hc_base_copy_del::del,
+                                                ggml_nbytes(base_root), ggml_backend_cuda_context::POOL_STACK_HC);
                                             CUDA_CHECK(cudaMemcpyAsync(base_copy.data, base_root->data, ggml_nbytes(base_root),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
                                             args.block_out = &base_copy;
