@@ -280,7 +280,8 @@ extern "C" {
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
-        GGML_TYPE_COUNT   = 144,
+        GGML_TYPE_Q4_K_STRIPS = 144, // in memory only: Q4_K repacked by the CUDA/HIP backend (q4k-strips.cuh)
+        GGML_TYPE_COUNT   = 145,
     };
 
     // [TAG_GGML_PREC]
@@ -2531,6 +2532,7 @@ extern "C" {
     // op params: [0] = K, [1] = n_pend (replay only, 0 without), [2] = keep (replay only).
     // The delivery's rollback is the REPLAY form (ggml_gated_delta_net_ext below, campaign TODO #401); the
     // K-snapshot form is upstream's deprecated one and is kept for upstream's callers and tests.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
             struct ggml_tensor  * k,
@@ -2538,12 +2540,18 @@ extern "C" {
             struct ggml_tensor  * g,
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
+            int64_t               K);
+
+    // the same op in upstream's REPLAY form: first runs the pending tokens of the previous ubatch, so
+    // that a rollback only drops pending tokens instead of restoring a snapshot.
+    // replay (optional, set all of pend_k, pend_v, pend_gb and n_rep, or none):
     //   pend_k  : [S_k, H_k, n_pend, n_seqs]
     //   pend_v  : [S_v, H_v, n_pend, n_seqs]
     //   pend_gb : [g0, H_v, 2*n_pend, n_seqs], the gates of the n_pend tokens, then their betas (in element 0)
     //   n_rep   : I32 [n_seqs], number of pending tokens to replay (<= n_pend)
     // the state output is the state after the replay if keep is true, else the final state.
-    // op param 1 is n_pend (0 without replay): backends that do not implement the replay reject the op when it is set
+    // op param 1 is n_pend (0 without replay): backends that do not implement the replay reject the op
+    // when it is set.  A replay op is always K == 1 and never writes snapshots.
     GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2557,7 +2565,6 @@ extern "C" {
             struct ggml_tensor  * pend_gb,
             struct ggml_tensor  * n_rep,
             bool                  keep);
-
 
     // DSA lightning indexer
     //

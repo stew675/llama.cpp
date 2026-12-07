@@ -6,6 +6,13 @@
 // shadow shortfall / per-table settle accounting paths, with zero GPU calls.
 
 #include "../ggml/src/ggml-cuda/moe-expert-cache-plan.h"
+#include "../ggml/src/ggml-cuda/moe-arena-fit-plan.h"
+#include "../ggml/src/ggml-cuda/moe-split-prefill-plan.h"
+#include "../ggml/src/ggml-cuda/moe-split-cold-plan.h"
+#include "../ggml/src/ggml-cuda/moe-split-sink-plan.h"
+#include "../ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h"
+#include "../ggml/src/ggml-cuda/moe-span-ring-plan.h"
+
 #include <algorithm>
 #include <cstdlib>
 #include <cmath>
@@ -1085,6 +1092,446 @@ static void test_noop_plan_not_applied() {
 }
 
 
+static void test_split_prefill_plan() {
+    // Unified split/unsplit geometry classifier.
+    {
+        const auto g = moe_split_slice_geom_plan(0, -1, 4096, 4096, 0, 0, true);
+        CHECK(g.ok && g.unsplit && !g.do2d);
+        CHECK(!moe_split_slice_geom_plan(1, -1, 4096, 4096, 0, 0, true).ok);   // fused slice list
+        CHECK(!moe_split_slice_geom_plan(0, -1, 4096, 2048, 0, 0, true).ok);   // unsplit mismatch
+        const auto c = moe_split_slice_geom_plan(0, 1, 4096, 2048, 2048, 0, true);
+        CHECK(c.ok && !c.unsplit && !c.do2d);
+        CHECK(!moe_split_slice_geom_plan(0, 1, 4096, 2048, 2048, 0, false).ok); // kill switch declines sliced
+        const auto d = moe_split_slice_geom_plan(0, 0, 4096, 2048, 32, 64, true);
+        CHECK(d.ok && !d.unsplit && d.do2d && d.batch_2d && d.rows == 64 && d.row_bytes == 32);
+        CHECK(!moe_split_slice_geom_plan(0, 0, 4096, 2048, 32, 96, true).ok);  // host_bytes % pitch
+        CHECK(!moe_split_slice_geom_plan(0, 0, 4096, 2048, 64, 64, true).ok);  // src_off == pitch, zero room
+        CHECK(moe_split_slice_geom_plan(0, 0, 4096, 2048, 2048, 0, true).ok);  // contiguous axis-0 slice
+        CHECK(!moe_split_slice_geom_plan(0, 0, 4096, 2048, 2049, 0, true).ok); // overruns expert
+        CHECK(!moe_split_slice_geom_plan(0, 2, 4096, 2048, 0, 0, true).ok);    // unknown axis
+    }
+    // Hardware SDMA 2D height cap and step planning.
+    CHECK(moe_sdma_2d_batch_step_plan(64) == 256);
+    CHECK(moe_sdma_2d_batch_step_plan(16384) == 1);
+    CHECK(moe_sdma_2d_batch_step_plan(16385) == 0);
+    CHECK(moe_sdma_2d_batch_step_plan(0) == 0);
+    // Overflow-safe 2D span arithmetic.
+    {
+        bool ov = false;
+        CHECK(moe_set_tensor_2d_span_bytes_plan(0x1000, 16, 4, 3, 100, &ov) == 204 && !ov);
+        CHECK(moe_set_tensor_2d_span_bytes_plan(0x1000, 0, 0, 3, 100, &ov) == 0 && !ov);
+        CHECK(moe_set_tensor_2d_span_bytes_plan(0x1000, 0, 4, 0, 100, &ov) == 0 && !ov);
+        CHECK(moe_set_tensor_2d_span_bytes_plan(std::numeric_limits<uintptr_t>::max() - 10u, 20, 4, 1, 100, &ov) ==
+                      std::numeric_limits<size_t>::max() && ov);
+        ov = false;
+        CHECK(moe_set_tensor_2d_span_bytes_plan(0, 0, 4, 2, std::numeric_limits<size_t>::max(), &ov) ==
+                      std::numeric_limits<size_t>::max() && ov);
+    }
+    // Overflow-safe saturating overlap test.
+    CHECK(!moe_prefill_l1_range_overlaps_plan(0, 100, 10, 1, 100, 10));
+    CHECK(moe_prefill_l1_range_overlaps_plan(0, 100, 10, 0, 109, 1));
+    CHECK(!moe_prefill_l1_range_overlaps_plan(0, 100, 10, 0, 110, 1));
+    CHECK(!moe_prefill_l1_range_overlaps_plan(0, 100, 10, 0, 89, 1));
+    CHECK(moe_prefill_l1_range_overlaps_plan(0, 100, 0, 0, 100, 0));  // zero lengths saturate to 1 byte
+    CHECK(moe_prefill_l1_range_overlaps_plan(0, 100, 10, 0, 0, std::numeric_limits<size_t>::max()));
+    CHECK(moe_prefill_l1_range_overlaps_plan(0, std::numeric_limits<uintptr_t>::max() - 5u, 10, 0,
+                                             std::numeric_limits<uintptr_t>::max() - 1u, 1));
+    CHECK(moe_prefill_should_reset_global_plan(0) && !moe_prefill_should_reset_global_plan(1));
+    std::printf("[PASS] test_split_prefill_plan\n");
+}
+
+static void test_split_cold_plan() {
+    // Geometry validity, including uneven slices and the kill/edge guards.
+    CHECK(moe_split_cold_geom_ok_plan(1, 0, true, 4096, 2048, 2048, 0, 0, 3));
+    CHECK(moe_split_cold_geom_ok_plan(0, 0, true, 4096, 2048, 32, 64, 0, 3));
+    CHECK(!moe_split_cold_geom_ok_plan(-1, 0, true, 4096, 4096, 0, 0, 0, 3));
+    CHECK(!moe_split_cold_geom_ok_plan(1, 1, true, 4096, 2048, 2048, 0, 0, 3));
+    CHECK(!moe_split_cold_geom_ok_plan(1, 0, false, 4096, 2048, 2048, 0, 0, 3));
+    CHECK(!moe_split_cold_geom_ok_plan(1, 0, true, 4096, 4096, 0, 0, 0, 3));  // expert == host
+    CHECK(!moe_split_cold_geom_ok_plan(1, 0, true, 4096, 2048, 2048, 0, 3, 3)); // device range
+    CHECK(!moe_split_cold_geom_ok_plan(0, 0, true, 4096, 2048, 64, 64, 0, 3));  // no row room
+    CHECK(!moe_split_cold_geom_ok_plan(0, 0, true, 4096, 2047, 32, 64, 0, 3));  // expert % rows
+    CHECK(moe_split_cold_use_h2d_plan(true, false));
+    CHECK(moe_split_cold_use_h2d_plan(false, true));
+    CHECK(!moe_split_cold_use_h2d_plan(false, false));
+    // Pinned-memory byte cap: 128 MiB or ram/8, whichever is smaller.
+    CHECK(moe_split_cold_byte_cap_plan(0) == MOE_SPLIT_COLD_MAX_BYTES);
+    CHECK(moe_split_cold_byte_cap_plan(-1) == MOE_SPLIT_COLD_MAX_BYTES);
+    CHECK(moe_split_cold_byte_cap_plan(1LL << 30) == MOE_SPLIT_COLD_MAX_BYTES);
+    CHECK(moe_split_cold_byte_cap_plan(512LL << 20) == (64u << 20));
+    // Size-aware growth guard.
+    CHECK(!moe_split_cold_can_grow_plan(0, 0, 0, 0, 1024));
+    CHECK(!moe_split_cold_can_grow_plan(100, 100, 0, 0, 1024));
+    CHECK(moe_split_cold_can_grow_plan(99, 100, 0, 0, 1024));
+    CHECK(!moe_split_cold_can_grow_plan(100, 0, 0, 0, 99));
+    CHECK(moe_split_cold_can_grow_plan(100, 0, 924, 0, 1024));
+    CHECK(!moe_split_cold_can_grow_plan(101, 0, 924, 0, 1024));
+    CHECK(moe_split_cold_can_grow_plan(100, 0, 200, 200, 1024));   // replace_old frees its bytes
+    CHECK(moe_split_cold_can_grow_plan(100, 0, 50, 200, 1024));    // replace_old > live clamps to 0
+    CHECK(moe_split_cold_record_alloc_fail_plan(0, 0) == 0);
+    CHECK(moe_split_cold_record_alloc_fail_plan(0, 100) == 100);
+    CHECK(moe_split_cold_record_alloc_fail_plan(100, 200) == 100);
+    CHECK(moe_split_cold_record_alloc_fail_plan(100, 50) == 50);
+    CHECK(moe_split_cold_popcount32_plan(0) == 0);
+    CHECK(moe_split_cold_popcount32_plan(1) == 1);
+    CHECK(moe_split_cold_popcount32_plan(0x80000001u) == 2);
+    CHECK(moe_split_cold_popcount32_plan(0xffffffffu) == 32);
+    // Victim selection: drained only, priority idle_fit -> idle_small -> live_done -> live_pending.
+    {
+        moe_split_cold_slot_meta s[5] = {};
+        s[0] = { true, true, true, 512, 0x3u, 0x1u, 5 };   // live_pending, 1 unserved, newer
+        s[1] = { true, true, true, 512, 0x3u, 0x3u, 9 };   // live_done
+        s[2] = { true, false, true, 256, 0, 0, 1 };        // idle_small (too small)
+        s[3] = { true, false, true, 512, 0, 0, 7 };        // idle_fit
+        s[4] = { false, true, true, 512, 0x3u, 0x3u, 0 };  // not drained
+        const auto vp = moe_split_cold_pick_victim_plan(s, 5, 512);
+        CHECK(vp.idle_fit == 3 && vp.idle_small == 2 && vp.live_done == 1 && vp.live_pending == 0);
+        s[3].seq = 0; s[3].drained = false;
+        const auto vp2 = moe_split_cold_pick_victim_plan(s, 5, 512);
+        CHECK(vp2.idle_fit == -1 && vp2.idle_small == 2 && vp2.live_done == 1);
+        // Fewest unserved wins, then oldest seq.
+        s[0] = { true, true, true, 512, 0x7u, 0x1u, 10 };  // 2 unserved
+        s[1] = { true, true, true, 512, 0x7u, 0x3u, 20 };  // 1 unserved
+        s[2] = { true, true, true, 512, 0x7u, 0x1u, 5 };   // 2 unserved, older
+        const auto vp3 = moe_split_cold_pick_victim_plan(s, 3, 512);
+        CHECK(vp3.live_pending == 1 && vp3.live_done == -1);
+        s[1].seq = 30; s[2].want_mask = 0x7u; s[2].done_mask = 0x3u; // s[2] also 1 unserved, older
+        const auto vp4 = moe_split_cold_pick_victim_plan(s, 3, 512);
+        CHECK(vp4.live_pending == 2);
+        const auto vp5 = moe_split_cold_pick_victim_plan(nullptr, 0, 1024);
+        CHECK(vp5.idle_fit == -1 && vp5.live_pending == -1);
+    }
+    CHECK(moe_split_cold_should_reset_global_plan(0) && !moe_split_cold_should_reset_global_plan(1));
+    std::printf("[PASS] test_split_cold_plan\n");
+}
+
+static void test_split_sink_plan() {
+    // Slice geometry accepts the two representable split shapes and refuses everything else.
+    {
+        size_t rows = 0, row = 0;
+        CHECK(moe_sink_slice_geom_ok_plan(0, 4096, 4096, 2048, 0, 3, 2048, 1, 0, &rows, &row));
+        CHECK(moe_sink_slice_geom_ok_plan(0, 4096, 4096, 2048, 0, 3, 32, 0, 64, &rows, &row));
+        CHECK(rows == 64 && row == 32);
+        CHECK(!moe_sink_slice_geom_ok_plan(1, 4096, 4096, 2048, 0, 3, 2048, 1, 0, &rows, &row));
+        CHECK(!moe_sink_slice_geom_ok_plan(0, 4096, 2048, 2048, 0, 3, 0, 1, 0, &rows, &row));
+        CHECK(!moe_sink_slice_geom_ok_plan(0, 4096, 4096, 4096, 0, 3, 0, 1, 0, &rows, &row));
+        CHECK(!moe_sink_slice_geom_ok_plan(0, 4096, 4096, 2048, 3, 3, 2048, 1, 0, &rows, &row));
+        CHECK(!moe_sink_slice_geom_ok_plan(0, 4096, 4096, 2048, 0, 3, 2048, 1, 64, &rows, &row));
+        CHECK(!moe_sink_slice_geom_ok_plan(0, 4096, 4096, 2048, 0, 3, 0, 0, 0, &rows, &row));
+        CHECK(!moe_sink_slice_geom_ok_plan(0, 4096, 4096, 2048, 0, 3, 2048, -1, 0, &rows, &row));
+    }
+    // Coverage: complete/uneven/axis-0/gap/overlap/mismatch.
+    {
+        moe_sink_slice_meta s[3] = {};
+        s[0] = { 0, 1, 0,    2048, 0, 0, 0 };
+        s[1] = { 1, 1, 2048, 2048, 0, 0, 0 };
+        auto c = moe_sink_evaluate_coverage_plan(s, 2, 1, 0, 4096);
+        CHECK(c.valid && c.complete);
+        s[1] = { 1, 1, 2048, 1024, 0, 0, 0 };
+        s[2] = { 2, 1, 3072, 1024, 0, 0, 0 };
+        c = moe_sink_evaluate_coverage_plan(s, 3, 1, 0, 4096);
+        CHECK(c.valid && c.complete);
+        s[1] = { 1, 1, 2048, 512, 0, 0, 0 };    // gap before s[2]
+        c = moe_sink_evaluate_coverage_plan(s, 3, 1, 0, 4096);
+        CHECK(c.valid && !c.complete);
+        s[1] = { 1, 1, 0, 2048, 0, 0, 0 };      // overlap with s[0]
+        c = moe_sink_evaluate_coverage_plan(s, 2, 1, 0, 4096);
+        CHECK(!c.valid);
+        s[1] = { 1, 0, 2048, 2048, 0, 0, 0 };   // axis/pitch mismatch
+        c = moe_sink_evaluate_coverage_plan(s, 2, 1, 0, 4096);
+        CHECK(!c.valid);
+        c = moe_sink_evaluate_coverage_plan(s, 0, 1, 0, 4096);
+        CHECK(!c.valid);
+        // Axis-0 (row-strided) coverage: column slices tile host_pitch.
+        moe_sink_slice_meta r[2] = {};
+        r[0] = { 0, 0, 0,  2048, 64, 64, 32 };
+        r[1] = { 1, 0, 32, 2048, 64, 64, 32 };
+        c = moe_sink_evaluate_coverage_plan(r, 2, 0, 64, 4096);
+        CHECK(c.valid && c.complete);
+        c = moe_sink_evaluate_coverage_plan(r, 1, 0, 64, 4096);
+        CHECK(c.valid && !c.complete);
+    }
+    CHECK(moe_sink_partial_cap_plan(0, 24) == 0);
+    CHECK(moe_sink_partial_cap_plan(1, 24) == 0);
+    CHECK(moe_sink_partial_cap_plan(2, 24) == 1);
+    CHECK(moe_sink_partial_cap_plan(4, 24) == 1);
+    CHECK(moe_sink_partial_cap_plan(8, 24) == 2);
+    CHECK(moe_sink_partial_cap_plan(100, 24) == 24);
+    CHECK(moe_sink_partial_cap_plan(100, 0) == 0);
+    CHECK(moe_sink_stale_age_plan(0, 0) == 64);
+    CHECK(moe_sink_stale_age_plan(4, 3) == 96);
+    CHECK(moe_sink_stale_age_plan(20, 3) == 120);
+    CHECK(!moe_sink_retire_blocks_lru_plan(0, 10, 11, 5, true));
+    CHECK(moe_sink_retire_blocks_lru_plan(1, 10, 11, 5, true));
+    CHECK(!moe_sink_retire_blocks_lru_plan(1, 10, 15, 5, true));  // stale
+    CHECK(!moe_sink_retire_blocks_lru_plan(1, 10, 11, 5, false)); // no active waiting peer
+    // Event-ring picker never overwrites an unsignaled event.
+    {
+        moe_sink_ring_entry_meta r[3] = {};
+        r[0] = { 1, true, false };
+        r[1] = { 2, true, true };
+        r[2] = { 3, false, false };
+        CHECK(moe_sink_ring_pick_slot_plan(r, 3) == 2);
+        r[2] = { 3, true, false };
+        CHECK(moe_sink_ring_pick_slot_plan(r, 3) == 1);
+        r[1].ready = false;
+        CHECK(moe_sink_ring_pick_slot_plan(r, 3) == -1);
+    }
+    // Post-compute drain gates are conservative: dirty / overflow / null stream / old epoch all refuse.
+    {
+        moe_sink_ring_entry_meta r[2] = {};
+        r[0] = { 5, true, true };
+        moe_sink_dev_stream_meta ss = { false, { r[0], r[1] } };
+        CHECK(moe_sink_stream_ring_drained_plan(4, ss));
+        CHECK(!moe_sink_stream_ring_drained_plan(5, ss));
+        ss.dirty = true;
+        CHECK(!moe_sink_stream_ring_drained_plan(4, ss));
+        ss.dirty = false;
+        CHECK(moe_sink_dev_post_compute_drained_plan(4, 5, false, 0, 1, &ss));
+        CHECK(!moe_sink_dev_post_compute_drained_plan(4, 5, true, 0, 1, &ss));
+        CHECK(!moe_sink_dev_post_compute_drained_plan(4, 5, false, 1, 1, &ss));
+        CHECK(!moe_sink_dev_post_compute_drained_plan(4, 5, false, 0, 0, &ss));
+        CHECK(!moe_sink_dev_post_compute_drained_plan(4, 5, false, 0, 1, nullptr));
+        CHECK(!moe_sink_dev_post_compute_drained_plan(5, 5, false, 0, 1, &ss));
+        r[1] = { 1, true, true };
+        moe_sink_dev_stream_meta bad = { false, { r[1], r[1] } };
+        CHECK(!moe_sink_dev_post_compute_drained_plan(4, 5, false, 0, 2, &bad));
+        uint64_t ev[2] = { 4, 4 }, ep[2] = { 5, 5 };
+        bool dirty[2] = { false, false };
+        int ovf[2] = { 0, 0 }, ns[2] = { 1, 1 };
+        const moe_sink_dev_stream_meta * ptrs[2] = { &ss, &ss };
+        CHECK(moe_sink_post_compute_drained_plan(0x3u, 2, ev, ep, dirty, ovf, ns, ptrs));
+        dirty[1] = true;
+        CHECK(!moe_sink_post_compute_drained_plan(0x3u, 2, ev, ep, dirty, ovf, ns, ptrs));
+        CHECK(moe_sink_post_compute_drained_plan(0x1u, 2, ev, ep, dirty, ovf, ns, ptrs));
+    }
+    CHECK(moe_sink_can_release_on_copy_fail_plan(false, 0u, true, true, true));
+    CHECK(!moe_sink_can_release_on_copy_fail_plan(true, 0u, true, true, true));
+    CHECK(!moe_sink_can_release_on_copy_fail_plan(false, 1u, true, true, true));
+    CHECK(!moe_sink_can_release_on_copy_fail_plan(false, 0u, false, true, true));
+    CHECK(!moe_sink_can_release_on_copy_fail_plan(false, 0u, true, false, true));
+    CHECK(!moe_sink_can_release_on_copy_fail_plan(false, 0u, true, true, false));
+    CHECK(moe_sink_should_reset_global_plan(0) && !moe_sink_should_reset_global_plan(1));
+    std::printf("[PASS] test_split_sink_plan\n");
+}
+
+
+static void test_host_pool_overflow_plan() {
+    // Full-VRAM tensors need no L2 slots; an overflowing tensor may use up to a full mirror.
+    CHECK(moe_pool_overflow_max_useful_plan(512, 0) == 0);
+    CHECK(moe_pool_overflow_max_useful_plan(512, -3) == 0);
+    CHECK(moe_pool_overflow_max_useful_plan(0, 1) == 0);
+    CHECK(moe_pool_overflow_max_useful_plan(512, 1) == 512);
+    CHECK(moe_pool_overflow_max_useful_plan(512, 512) == 512);
+
+    // Late budget cap: explicit, derived and ram-cap paths.
+    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, false, 0, 0, 0, 0, 0) == 100);
+    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, true, 10 * 1024, 0, 0, 0, 0) == 10);
+    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, true, 0, 0, 0, 0, 0) == 0);
+    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, true, -1, 0, 0, 0, 0) == 0);
+    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, false, 0, 5 * 1024, 0, 2048, 0) == 3);
+    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, false, 0, 100 * 1024, 4 * 1024, 0, 0) == 4);
+    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, true, 10 * 1024, 0, 0, 2048, 5 * 1024) == 5);
+    CHECK(moe_pool_overflow_late_cap_plan(100, 1024, true, 4 * 1024, 0, 0, 4 * 1024, 0) == 0);
+    CHECK(moe_pool_overflow_late_cap_plan(0, 1024, false, 0, 10 * 1024, 0, 0, 0) == 0);
+    CHECK(moe_pool_overflow_late_cap_plan(100, 0, false, 0, 10 * 1024, 0, 0, 0) == 0);
+
+    // Water-fill: full mirror when budget allows, proportional otherwise, cap redistribution, budget bound.
+    {
+        moe_pool_overflow_item_t items[2] = { { 1024, 512, 1.0 }, { 1024, 512, 1.0 } };
+        int slots[2] = { 0, 0 };
+        moe_pool_overflow_waterfill_plan(items, 2, 100 * 1024, slots);
+        CHECK(slots[0] == 50 && slots[1] == 50);
+        moe_pool_overflow_waterfill_plan(items, 2, 2000 * 1024, slots);
+        CHECK(slots[0] == 512 && slots[1] == 512);
+        moe_pool_overflow_waterfill_plan(items, 2, 1024, slots);
+        CHECK(slots[0] == 1 && slots[1] == 1);
+    }
+    {
+        moe_pool_overflow_item_t items[2] = { { 1024, 2, 1.0 }, { 1024, 10, 1.0 } };
+        int slots[2] = { 0, 0 };
+        moe_pool_overflow_waterfill_plan(items, 2, 8 * 1024, slots);
+        CHECK(slots[0] == 2 && slots[1] == 6);
+        int64_t used = (int64_t) slots[0] * items[0].host_bytes + (int64_t) slots[1] * items[1].host_bytes;
+        CHECK(used <= 8 * 1024);
+    }
+    {
+        // Unequal host bytes: every slot allocation stays within the byte budget and its cap.
+        moe_pool_overflow_item_t items[3] = { { 4096, 100, 3.0 }, { 1024, 50, 1.0 }, { 2048, 20, 2.0 } };
+        int slots[3] = { 0, 0, 0 };
+        const int64_t budget = 300 * 1024;
+        moe_pool_overflow_waterfill_plan(items, 3, budget, slots);
+        int64_t used = 0;
+        for (int i = 0; i < 3; ++i) {
+            CHECK(slots[i] >= 1 && slots[i] <= items[i].max_useful);
+            used += (int64_t) slots[i] * (int64_t) items[i].host_bytes;
+        }
+        CHECK(used <= budget);
+    }
+    CHECK(moe_pool_overflow_should_reset_global_plan(0));
+    CHECK(!moe_pool_overflow_should_reset_global_plan(1));
+    CHECK(!moe_pool_overflow_should_reset_global_plan(5));
+    std::printf("[PASS] test_host_pool_overflow_plan\n");
+}
+
+static void test_span_ring_plan() {
+    CHECK(MOE_SPAN_RING_MAX == 32);
+    CHECK(MOE_SPAN_RING_SPLIT_LARGE == 16 && MOE_SPAN_RING_SPLIT_COMPACT == 64);
+    CHECK(MOE_SPAN_RING_UNSPLIT_LARGE == 16 && MOE_SPAN_RING_UNSPLIT_COMPACT == 64);
+    CHECK(MOE_SPAN_RING_CAP == 80);
+    CHECK(MOE_SPAN_RING_SPLIT_LARGE * 4 + MOE_SPAN_RING_SPLIT_COMPACT == 128);
+
+    // Pinned-byte budget ceiling: 32 * full_alloc, saturating on overflow.
+    CHECK(moe_span_ring_budget_bytes_plan(0) == 0);
+    CHECK(moe_span_ring_budget_bytes_plan(1024) == 32 * 1024);
+    CHECK(moe_span_ring_budget_bytes_plan(std::numeric_limits<size_t>::max() / 2) ==
+          std::numeric_limits<size_t>::max());
+
+    // Tier classification is strictly raw_bytes <= compact_alloc under two-tier mode.
+    CHECK(!moe_span_ring_reclassify_compact_plan(4096, 8192, false));
+    CHECK(!moe_span_ring_reclassify_compact_plan(4096, 0, true));
+    CHECK(!moe_span_ring_reclassify_compact_plan(0, 8192, true));
+    CHECK(moe_span_ring_reclassify_compact_plan(8192, 8192, true));
+    CHECK(moe_span_ring_reclassify_compact_plan(4096, 8192, true));
+    CHECK(!moe_span_ring_reclassify_compact_plan(8193, 8192, true));
+
+    // Budget guard: shrinking/same-size is free; growth must stay within 32 * full_alloc.
+    const size_t full = 1024 * 1024;
+    CHECK(moe_span_ring_budget_allows_plan(32 * full, full, full, full));
+    CHECK(moe_span_ring_budget_allows_plan(0, full, full / 2, full));
+    CHECK(!moe_span_ring_budget_allows_plan(0, 0, 32 * full + 1, full));
+    CHECK(!moe_span_ring_budget_allows_plan(32 * full, 0, full, full));
+    CHECK(moe_span_ring_budget_allows_plan(29 * full, 0, 3 * full, full));
+    CHECK(moe_span_ring_budget_allows_plan(0, 0, full, 0) == false);
+
+    // Two-tier growth: 16L + 64c = 128 units, per-tier caps, byte ceiling, CAP.
+    CHECK(!moe_span_ring_can_grow_tier_plan(MOE_SPAN_RING_CAP, 0, 0, 40, 80, true, 0, full, full));
+    CHECK(!moe_span_ring_can_grow_tier_plan(-1, 0, 0, 16, 64, true, 0, full, full));
+    CHECK(!moe_span_ring_can_grow_tier_plan(80, 16, 64, 16, 64, false, 0, full, full));
+    CHECK(!moe_span_ring_can_grow_tier_plan(80, 16, 64, 16, 64, true, 0, full, full));
+    // Unit ceiling: 32 large = 128 units; another large would be 132.
+    CHECK(!moe_span_ring_can_grow_tier_plan(32, 32, 0, 40, 64, false, 0, full, full));
+    CHECK(!moe_span_ring_can_grow_tier_plan(32, 31, 4, 40, 64, true, 0, full, full));
+    CHECK(moe_span_ring_can_grow_tier_plan(31, 30, 4, 40, 64, true, 0, full, full));
+    CHECK(moe_span_ring_can_grow_tier_plan(31, 30, 4, 40, 64, false, 0, full, full));
+    // Byte budget: full ring already at the ceiling cannot grow; empty ring can.
+    CHECK(!moe_span_ring_can_grow_tier_plan(1, 0, 1, 16, 64, true, 32 * full, full / 4, full));
+    CHECK(moe_span_ring_can_grow_tier_plan(1, 0, 1, 16, 64, true, 0, full / 4, full));
+    CHECK(moe_span_ring_can_grow_tier_plan(0, 0, 0, 16, 64, false, 0, full, full));
+
+    // Promote-compact guard: only below the large cap and only inside the byte ceiling.
+    CHECK(!moe_span_ring_can_promote_compact_plan(16, 16, 0, 0, full, full));
+    CHECK(!moe_span_ring_can_promote_compact_plan(-1, 16, 0, 0, full, full));
+    CHECK(moe_span_ring_can_promote_compact_plan(9, 16, full, full / 4, full, full));
+    CHECK(!moe_span_ring_can_promote_compact_plan(9, 16, 32 * full, full / 4, full, full));
+    CHECK(moe_span_ring_can_promote_compact_plan(9, 16, 32 * full, full, full / 2, full));
+    std::printf("[PASS] test_span_ring_plan\n");
+}
+
+
+static void test_moe_arena_fit_noncliff_plan() {
+    // Full fit is reported unchanged.
+    {
+        moe_arena_fit_layer l0; l0.layer = 0; l0.n_experts = 4; l0.min_slots = 1;
+        l0.tables.push_back({0, 100});
+        moe_arena_fit_layer l1 = l0; l1.layer = 1;
+        const moe_arena_fit_result r = moe_arena_fit_plan_noncliff({l0, l1}, {1000});
+        CHECK(r.all_full && !r.applied && r.zero_drop);
+        CHECK(r.slots.size() == 2 && r.slots[0] == 4 && r.slots[1] == 4);
+        CHECK(r.n_zero == 0);
+    }
+    // Shortfall: proportional fill, no layer dropped to zero when a 1-slot floor fits.
+    {
+        moe_arena_fit_layer l0; l0.layer = 0; l0.n_experts = 4; l0.min_slots = 1; l0.weight = 10;
+        l0.tables.push_back({0, 100});
+        moe_arena_fit_layer l1 = l0; l1.layer = 1; l1.weight = 5;
+        const moe_arena_fit_result r = moe_arena_fit_plan_noncliff({l0, l1}, {700});
+        CHECK(r.applied && !r.all_full && r.zero_drop && r.n_zero == 0);
+        CHECK(r.slots[0] >= 1 && r.slots[1] >= 1);
+        CHECK(r.slots[0] <= 4 && r.slots[1] <= 4);
+        CHECK(r.used_bytes[0] <= 700);
+        CHECK(r.slots[0] + r.slots[1] == 7);
+    }
+    // Connected components are independent: a shortfall on device 0 never shrinks device 1.
+    {
+        moe_arena_fit_layer l0; l0.layer = 0; l0.n_experts = 4; l0.min_slots = 1;
+        l0.tables.push_back({0, 100});
+        moe_arena_fit_layer l1 = l0; l1.layer = 1;
+        l1.tables[0].device = 1;
+        const moe_arena_fit_result r = moe_arena_fit_plan_noncliff({l0, l1}, {200, 800});
+        CHECK(r.applied && r.slots[0] == 2 && r.slots[1] == 4);
+        CHECK(r.used_bytes[0] <= 200 && r.used_bytes[1] <= 800);
+    }
+    // Slab head_pad / alignment accounting: 100 B expert + 64 B head_pad aligned to 64 = 192 B.
+    CHECK(moe_arena_fit_table_bytes(1, 100, 64) == 256);
+    CHECK(moe_arena_fit_table_bytes(2, 100, 64) == 320);
+    CHECK(moe_arena_fit_table_bytes(1, 100, 0) == 100);
+    {
+        moe_arena_fit_layer l0; l0.layer = 0; l0.n_experts = 2; l0.min_slots = 1;
+        l0.tables.push_back({0, 100});
+        const moe_arena_fit_result a = moe_arena_fit_plan_noncliff({l0}, {256}, {64});
+        CHECK(a.applied && a.slots[0] == 1 && a.zero_drop);
+        const moe_arena_fit_result b = moe_arena_fit_plan_noncliff({l0}, {255}, {64});
+        CHECK(b.applied && b.n_zero == 1 && !b.zero_drop);
+    }
+    // Zero budget drops to zero rather than over-committing.
+    {
+        moe_arena_fit_layer l0; l0.layer = 0; l0.n_experts = 4; l0.min_slots = 1;
+        l0.tables.push_back({0, 100});
+        const moe_arena_fit_result r = moe_arena_fit_plan_noncliff({l0}, {0});
+        CHECK(r.slots[0] == 0 && r.n_zero == 1 && !r.zero_drop);
+    }
+    std::printf("[PASS] test_moe_arena_fit_noncliff_plan\n");
+}
+
+static void test_identity_graduation_pass() {
+    // Leftover budget: promote=off keeps the legacy n_experts-1 cap; promote=on reaches full identity.
+    auto make_layers = [](int n_layers, int n_experts, int uniform_s, int min_s) {
+        std::vector<moe_cache_layer_plan_input> v;
+        for (int i = 0; i < n_layers; ++i) {
+            moe_cache_layer_plan_input in;
+            in.layer = i;
+            in.n_experts = n_experts;
+            in.uniform_s = uniform_s;
+            in.min_s = min_s;
+            in.dev_bytes = {100};
+            in.heat.assign((size_t) n_experts, 100);
+            v.push_back(std::move(in));
+        }
+        return v;
+    };
+    {
+        auto layers = make_layers(3, 8, 7, 1);
+        const auto legacy = moe_cache_plan_marginal_slots(layers, {1400}, false, 0.15);
+        CHECK(legacy.applied);
+        CHECK(legacy.n_identity == 0 && legacy.n_promoted == 0);
+        int legacy_sum = 0;
+        for (int s : legacy.slots) { CHECK(s >= 1 && s <= 7); legacy_sum += s; }
+        CHECK(legacy_sum == 14);
+        const auto promo = moe_cache_plan_marginal_slots(layers, {2400}, true, 0.15);
+        CHECK(promo.applied);
+        CHECK(promo.n_identity == 3 && promo.n_promoted == 3);
+        for (int s : promo.slots) CHECK(s == 8);
+        CHECK(promo.promote_enabled);
+    }
+    // Loss budget: a promotion that costs prior mass is refused at 0 pp and accepted with a wide cap.
+    {
+        auto layers = make_layers(2, 8, 7, 1);
+        // Make layer 0's tail cheap and layer 1's tail expensive so donating from 1 to finish 0 loses mass.
+        layers[0].heat = {1000, 1000, 100, 1, 1, 1, 1, 1};
+        layers[1].heat = {100, 100, 100, 100, 100, 100, 100, 100};
+        // Budget holds 14 slots: floors consume 2, heap fills 12; check loss bound is respected.
+        const auto strict = moe_cache_plan_marginal_slots(layers, {1400}, true, 0.0);
+        CHECK(strict.promote_loss_pp <= 1e-9);
+        const auto loose = moe_cache_plan_marginal_slots(layers, {1400}, true, 100.0);
+        CHECK(loose.promote_loss_pp <= 100.0 + 1e-9);
+        for (size_t i = 0; i < loose.slots.size(); ++i) {
+            CHECK(loose.slots[i] >= 1 && loose.slots[i] <= 8);
+        }
+    }
+    std::printf("[PASS] test_identity_graduation_pass\n");
+}
+
 int main() {
     test_cold_start();
     test_single_gpu_48_layers_skewed_and_determinism();
@@ -1104,6 +1551,13 @@ int main() {
     test_alloc_initial_shortfall_shadow_sync();
     test_shadow_settle_evict_per_table_and_bytes();
     test_noop_plan_not_applied();
+    test_split_prefill_plan();
+    test_split_cold_plan();
+    test_split_sink_plan();
+    test_host_pool_overflow_plan();
+    test_span_ring_plan();
+    test_moe_arena_fit_noncliff_plan();
+    test_identity_graduation_pass();
     std::printf("ALL CPU UNIT + STANDALONE-LEGACY RANDOMIZED PROPERTY TESTS PASSED\n");
     return 0;
 }

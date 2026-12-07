@@ -1,6 +1,37 @@
 #include "models.h"
+#include "ggml-ext.h"
+#include "llama-ext.h"
+#include "ggml-meta.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-loader-convert.h"
+
+#include <vector>
+
+// RDNA3 or RDNA4 device (gfx11xx / gfx12xx): the AMD WMMA4 indexer kernels (any device of a meta layer)
+static bool nemochonk_dev_rdna_wmma(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return false;
+    }
+    if (ggml_backend_dev_is_meta(dev)) {
+        const size_t n = ggml_backend_meta_dev_n_devs(dev);
+        for (size_t i = 0; i < n; ++i) {
+            if (nemochonk_dev_rdna_wmma(ggml_backend_meta_dev_simple_dev(dev, i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    const char * desc = ggml_backend_dev_description(dev);
+    if (desc == nullptr) {
+        return false;
+    }
+    const char * p = strstr(desc, "gfx");
+    if (p == nullptr) {
+        return false;
+    }
+    return strtol(p + 3, nullptr, 16) >= 0x1100;
+}
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -87,8 +118,25 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
     const int64_t n_stream = hparams.dsv4_hc_mult;
 
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
     const auto nf = nextn_flags(ml);
+    // LLAMA_NC_DRAFT_HEAD=q3_K | q4_K | q5_K | q6_K: a separate MTP draft file keeps its output head in this type.  Drafts are
+    // verified by the trunk, and the head (262144 rows) is most of a draft pass.
+    if (const char * e = getenv("LLAMA_NC_DRAFT_HEAD"); e != nullptr && nf.trunk) {
+        ggml_type want = GGML_TYPE_COUNT;
+        for (const ggml_type type : { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+            if (strcmp(ggml_type_name(type), e) == 0) {
+                want = type;
+                break;
+            }
+        }
+        if (want == GGML_TYPE_COUNT) {
+            LLAMA_LOG_WARN("%s: LLAMA_NC_DRAFT_HEAD=%s ignored (expected q3_K, q4_K, q5_K or q6_K)\n", __func__, e);
+        } else if (!llama_model_tensor_convert_on_load(ml, tn(LLM_TENSOR_OUTPUT, "weight").str(), want)) {
+            LLAMA_LOG_WARN("%s: LLAMA_NC_DRAFT_HEAD=%s ignored: output.weight is already %s or cannot be converted\n",
+                    __func__, e, ggml_type_name(want));
+        }
+    }
+    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
     if (nf.trunk && !ml.load_mtp) {
         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
     }
@@ -239,21 +287,42 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
-    auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
+    auto read_pre = [&](ggml_tensor * weights) {
         auto * sum = build_lora_mm(weights, streams);
-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+        return ggml_reshape_2d(ctx0, sum, n_embd, n_tokens);
+    };
+    auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
+        return build_norm(read_pre(weights), norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        // the update first: the graph then holds the update product, the stream mix and their sum back to back
+        // (one fused kernel on CUDA); the sum is the same either way
         auto * upd = build_lora_mm(w, u);
         streams = ggml_add(ctx0, upd, build_lora_mm(mix, streams));
     };
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
-        auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
+        // DFlash/DFlash2 target tap (matches the reference NemoChonk extractor): tap 0 is the
+        // unmodified embedding, later taps are the wide-residual attention read before its RMS
+        // norm.  Gated per layer so a graph that taps nothing keeps the same node sequence.
+        const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        ggml_tensor * attn_pre = nullptr;
+        if (tap_layer_inp) {
+            if (il == 0) {
+                res->t_layer_inp[il] = x;
+            } else {
+                attn_pre = read_pre(l.hc_attn_read);
+                res->t_layer_inp[il] = attn_pre;
+            }
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+        auto * cur      = attn_pre
+            ? build_norm(attn_pre, l.attn_norm, nullptr, LLM_NORM_RMS, il)
+            : read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
@@ -278,6 +347,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
         cb(streams, "l_out", il);
+    }
+    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+        // a tap at end_layer is the final wide-residual readout before output_norm
+        ggml_tensor * final_pre = read_pre(model.hc_head_read);
+        res->t_layer_inp[n_layer] = final_pre;
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+        return build_norm(final_pre, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     }
     return read(model.hc_head_read, model.output_norm, -1);
 }
@@ -346,6 +423,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
 // WIP NemoChonk prefill campaign (STEP 2): default-off filtered/streamed indexer + exact top-k
 // switch.  0 = dense ggml_lightning_indexer + ggml_top_k (reference); 1 = fused filtered op.
 // Never enabled by the delivery default.
+static int llama_nemochonk_indexer_topk_mode() {
+    static const int mode = [] {
+        const char * e = getenv("LLAMA_NEMOCHONK_FILTERED_INDEXER");
+        return (e != nullptr && e[0] != '\0' && atoi(e) == 0) ? 0 : 1;
+    }();
+    return mode;
+}
+
+// WIP decode-width fused indexer: the fused filtered op uses the decode-width sample/filter/merge path
+// (warp-cooperative score arithmetic matching lightning_indexer_kernel_vec, parallel merge, sorted select
+// output) when the token count is <= 7, so decode/verify width can use it again instead of the dense
+// reference score matrix + generic radix top-k.  LLAMA_NEMOCHONK_DECODE_INDEXER=0 restores the dense
+// reference path at decode width (r657's fallback).
+static bool llama_nemochonk_decode_indexer_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_NEMOCHONK_DECODE_INDEXER");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return v;
+}
+
 ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
@@ -371,8 +469,150 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
     weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
 
     auto * mask = attn->self_attn_mask.raw;
-    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
-            mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
+    auto * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
+    // The STEP 2 arithmetic matches the dense generic tile kernel used for the quantized/BF16 key
+    // caches.  F16/F32 dense keys take the RDNA4 WMMA4 kernel on this tree (different rounding), so
+    // those key types stay on the dense reference path under the switch.
+    // Q8_0 keys take the same WMMA4 kernel on RDNA3/3.5 and RDNA4 at decode/verify width (tokens <= 8),
+    // where the score matrix is small, so decode/verify scores them with the WMMA rounding.  Prefill does
+    // too where it scores in parts (dense_parts below: at most 512 tokens per device, 0.5 GiB at 262144
+    // cells); the whole [n_kv, tokens] matrix would OOM a 2x R9700 262144-context -ub 2048 shape.
+    // 2026-12-30 I2: admitted RDNA3_5/RDNA3_0 too (halo NemoChonk GSQ tg128 d8192 +0.2 %, d32768 +0.6 %
+    // dense decode vs the filtered decode indexer).
+    // GGML_CUDA_LIGHTNING_INDEXER4_Q8=0 (or GGML_CUDA_LIGHTNING_INDEXER4_GFX1201=0) restores the
+    // filtered/generic path.
+    static const bool q8_wmma = [] {
+        for (const char * name : { "GGML_CUDA_LIGHTNING_INDEXER4_Q8", "GGML_CUDA_LIGHTNING_INDEXER4_GFX1201" }) {
+            const char * e = getenv(name);
+            if (e != nullptr && atoi(e) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }();
+    const auto it = kq_derived.find(mask);
+    bool dense_parts = llama_nemochonk_derived_mask_enabled() && llama_nemochonk_sparse_topk_mode() == 3 && tokens > 8 &&
+            streams == 1 && mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && nemochonk_dev_rdna_wmma(model.dev_layer(il)) &&
+            it != kq_derived.end() && it->second.cell_pos != nullptr;
+    if (dense_parts) {
+        auto * probe = ggml_lightning_indexer(ctx0, q, keys, weights, mask);
+        ggml_lightning_indexer_add_kq_derived(probe, it->second.cell_pos, it->second.tok_lo, it->second.tok_hi);
+        dense_parts = ggml_backend_dev_supports_op(model.dev_layer(il), probe);
+    }
+    const bool q8_dense = q8_wmma && keys->type == GGML_TYPE_Q8_0 &&
+            ((tokens <= 8 && nemochonk_dev_rdna_wmma(model.dev_layer(il))) || dense_parts);
+    const bool indexer_topk_key_ok = keys->type != GGML_TYPE_F16 && keys->type != GGML_TYPE_F32 && !q8_dense;
+    // The fused filtered op parallelises its sample/filter passes over token rows (8 tokens per
+    // block, one warp per row).  At decode/verify widths (and short ubatch tails) that collapses to
+    // a handful of blocks, each scanning the whole KV cache serially, so deep-context decode fell
+    // from ~80 t/s to ~20 t/s at 65K.  Use the dense reference indexer + generic top_k for narrow
+    // batches, where its [n_kv, tokens] score matrix is negligible; keep the fused op for prefill
+    // widths where it is the measured win.
+    const bool indexer_filtered_ok = tokens >= 64 || (tokens <= 7 && llama_nemochonk_decode_indexer_enabled());
+    if (llama_nemochonk_indexer_topk_mode() != 0 && indexer_topk_key_ok && indexer_filtered_ok) {
+        // WIP STEP 2: filtered/streamed indexer + exact top-k.  No full [n_kv, n_tokens] score tensor.
+        auto * indices = ggml_lightning_indexer_top_k(ctx0, q, keys, weights, mask_f16,
+                (int) hparams.indexer_top_k);
+        // WIP derived kq mask: when the sparse direct form owns the derived visibility state, feed it
+        // to the indexer too and detach the packed mask (no consumer -> never allocated/filled/read).
+        if (llama_nemochonk_derived_mask_enabled() && llama_nemochonk_sparse_topk_mode() == 3 &&
+                mask->type == GGML_TYPE_F16 && mask->ne[3] == 1 && streams == 1) {
+            if (it != kq_derived.end() && it->second.cell_pos != nullptr) {
+                ggml_lightning_indexer_top_k_add_kq_derived(indices,
+                        it->second.cell_pos, it->second.tok_lo, it->second.tok_hi);
+            }
+        }
+        cb(indices, "indexer_top_k", il);
+        return indices;
+    }
+    // The dense form where its kernel takes the derived state (RDNA4): no packed mask in prefill, and the scores of at most
+    // 512 tokens per device at a time, so their buffer (1 MiB per token at 262144 cells) does not grow with the ubatch.
+    // -sm tensor: every device scores and sorts its own tokens, then the index lists are gathered.  The rows do not depend
+    // on each other, so the lists are the same.  LLAMA_NC_TP_INDEXER=0: every device does all tokens.
+    if (dense_parts) {
+        static const bool tp_indexer = [] { const char * e = getenv("LLAMA_NC_TP_INDEXER"); return e == nullptr || atoi(e) != 0; }();
+        auto * dev = model.dev_layer(il);
+        const int64_t n_devs = tp_indexer && llm_split_mode_is_tensor_like(model.split_mode()) && ggml_backend_dev_is_meta(dev) ?
+            (int64_t) ggml_backend_meta_dev_n_devs(dev) : 1;
+        const bool    split    = n_devs > 1 && tokens >= 32*n_devs;
+        // at most half the ubatch: the scores are never larger than the packed mask a reserve graph may hold instead
+        const int64_t rows_max = std::min<int64_t>(512, std::max<int64_t>(32, (tokens + 1)/2))*(split ? n_devs : 1);
+        const int64_t n_parts  = (tokens + rows_max - 1)/rows_max;
+        static const bool nc_tp_census = [] {
+            const char * e = getenv("LLAMA_NC_TP_CENSUS");
+            return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+        }();
+        if (nc_tp_census) {
+            static int64_t lt = -1, ld = -1, ls = -1, lr = -1, lp = -1;
+            if (tokens != lt || n_devs != ld || split != ls || rows_max != lr || n_parts != lp) {
+                lt = tokens; ld = n_devs; ls = split; lr = rows_max; lp = n_parts;
+                LLAMA_LOG_INFO("%s: NemoChonk indexer prefill: derived=1 tokens=%lld devs=%lld split=%d rows_max=%lld parts=%lld\n",
+                               __func__, (long long) tokens, (long long) n_devs, split ? 1 : 0,
+                               (long long) rows_max, (long long) n_parts);
+            }
+        }
+
+        // WIP W2: concat the part index lists as a balanced tree when there are several parts.  The
+        // old left-to-right chain copied 2+3+...+n_parts part units (8.4x the final list at 16 parts);
+        // the tree copies 4x an n-th power of two.  Values are unchanged (ggml_concat of the same
+        // lists in order); LLAMA_NEMOCHONK_INDEXER_CONCAT_TREE=0 restores the linear chain.
+        static const bool concat_tree = [] {
+            const char * e = getenv("LLAMA_NEMOCHONK_INDEXER_CONCAT_TREE");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (nc_tp_census && n_parts > 1) {
+            static int64_t lt = -1, lp = -1;
+            static int lt_tree = -1;
+            if (tokens != lt || n_parts != lp || (int) concat_tree != lt_tree) {
+                lt = tokens; lp = n_parts; lt_tree = concat_tree ? 1 : 0;
+                LLAMA_LOG_INFO("%s: NemoChonk indexer concat: tree=%d parts=%lld\n",
+                               __func__, concat_tree ? 1 : 0, (long long) n_parts);
+            }
+        }
+        std::vector<ggml_tensor *> part_idx;
+        part_idx.reserve((size_t) n_parts);
+        ggml_tensor * indices = nullptr;
+        for (int64_t ip = 0, t0 = 0, nt = 0; ip < n_parts; ++ip, t0 += nt) {
+            nt = tokens/n_parts + (ip < tokens % n_parts ? 1 : 0); // no part larger than the one before
+            // the tokens of this part, and of them this device's slice
+            auto part = [&](ggml_tensor * t, int axis) {
+                if (n_parts > 1) {
+                    int64_t ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
+                    ne[axis] = nt;
+                    t = ggml_view_4d(ctx0, t, ne[0], ne[1], ne[2], ne[3], t->nb[1], t->nb[2], t->nb[3], t0*t->nb[axis]);
+                }
+                return split ? ggml_token_scatter(ctx0, t, false) : t;
+            };
+            auto * m = ggml_view_2d(ctx0, mask, mask->ne[0], nt, mask->nb[1], t0*mask->nb[1]); // the shape only
+            auto * scores = ggml_lightning_indexer(ctx0, part(q, 2), keys, part(weights, 1), m);
+            ggml_lightning_indexer_add_kq_derived(scores, it->second.cell_pos, part(it->second.tok_lo, 0), part(it->second.tok_hi, 0));
+            cb(scores, "indexer_score", il);
+            auto * idx = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+            if (split) {
+                idx = ggml_all_gather(ctx0, idx);
+            }
+            ggml_build_forward_expand(gf, idx); // before the next part, which reuses the memory of the scores
+            if (!concat_tree) {
+                indices = indices ? ggml_concat(ctx0, indices, idx, 1) : idx;
+            } else {
+                part_idx.push_back(idx);
+            }
+        }
+        if (concat_tree) {
+            while (part_idx.size() > 1) {
+                std::vector<ggml_tensor *> next;
+                next.reserve((part_idx.size() + 1) / 2);
+                for (size_t j = 0; j < part_idx.size(); j += 2) {
+                    next.push_back(j + 1 < part_idx.size() ? ggml_concat(ctx0, part_idx[j], part_idx[j + 1], 1) : part_idx[j]);
+                }
+                part_idx.swap(next);
+            }
+            indices = part_idx.empty() ? nullptr : part_idx[0];
+        }
+        cb(indices, "indexer_top_k", il);
+        return indices;
+    }
+    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask_f16);
     cb(scores, "indexer_score", il);
     auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
     cb(indices, "indexer_top_k", il);
@@ -390,8 +630,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    // Launch grouping (LLAMA_NC_GDN_ORDER=0: the plain build order): the output gate and the alpha / beta projections
+    // first with their chains right after them, then q, k, v right before their concats.  The backend's row concat then
+    // runs {wg, alpha, beta} (with the gate / beta epilogue) and {q, k, v} as one launch each.  Only the node order
+    // changes, every value is the same.
     static const bool order = [] { const char * e = getenv("LLAMA_NC_GDN_ORDER"); return e == nullptr || atoi(e) != 0; }();
     auto * z     = build_lora_mm(l.wg, x);
     auto * alpha = build_lora_mm(l.ssm_alpha, x);
@@ -431,18 +673,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
 
     // the head axis (dim 1) sits inside the r steps, so the split dim is given, not read from the strides
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
-        return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
+        auto * view = ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
                 width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+        ggml_set_split_hint(view, 1);
+        return view;
     };
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
-    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
-    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
-    g = ggml_mul(ctx0, g, l.ssm_a);
-    if (hparams.ssm_decay_min < 0.0f) {
-        g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
-    }
 
     // decay on the first update, read on the last one
     q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
@@ -450,6 +688,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
 
     // the delta-net kernel expects a square state
     value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
+    auto * beta_4d = ggml_reshape_4d(ctx0, beta, 1, h, t*r, s); // [r][h] per token: heads, not steps
+    ggml_set_split_hint(beta_4d, 1);
     auto * states = inp->mctx->get_s_l(il);
     auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
     auto * out = build_recurrent_attn(inp, states,
@@ -457,10 +697,26 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+            beta_4d, state, il);
+    // WIP STEP 5 bit 1: record the real value width (v=64; the op's v/state stay padded to d=128 for the
+    // square-state contract).  Default off; the backend only reads op param 3 when the bit is set.
+    // WIP STEP 6 bit 8 (256) implies the same real width so its BV=32 rectangular scan is self-contained.
+    static const bool rect_scan = [] {
+        const char * e = getenv("GGML_CUDA_GDN_SCAN_BV32");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    if (rect_scan && v < d) {
+        ggml_tensor * gdn = out;
+        while (gdn->view_src != nullptr) {
+            gdn = gdn->view_src;
+        }
+        if (gdn->op == GGML_OP_GATED_DELTA_NET) {
+            gdn->op_params[3] = (int32_t) v;
+        }
+    }
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+    ggml_set_split_hint(out, 1);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, z));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);

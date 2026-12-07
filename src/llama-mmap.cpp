@@ -1,6 +1,8 @@
 #include "llama-mmap.h"
 
 #include "llama-impl.h"
+#include "llama-host-prefetch.h"
+#include "llama-ple-prefetch-plan.h"
 
 #include "ggml.h"
 
@@ -654,7 +656,6 @@ const std::string & llama_file::path() const { return pimpl->fname; }
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
 
-
 int llama_file::file_id() const {
 #ifdef _WIN32
     return _fileno(pimpl->fp);
@@ -707,10 +708,12 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+    int fd = -1;   // r273: kept so a released range's page-cache copy can be dropped (see `unmap_fragment`)
 
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
         int fd = file->file_id();
+        this->fd = fd;   // r273: retained for the post-unmap DONTNEED
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
@@ -782,22 +785,38 @@ struct llama_mmap::impl {
         GGML_ASSERT(last % page_size == 0);
         GGML_ASSERT(last > first);
 
-        void * next_page_start = (uint8_t *) addr + first;
-
-        if (munmap(next_page_start, len)) {
-            LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
-        }
-
+        // Only munmap the parts that are still mapped: a tensor whose data has been uploaded to a
+        // device is unmapped as soon as it is loaded, so the final offload cleanup must not munmap
+        // the same range twice (munmap of an unmapped range fails) and must keep the fragments
+        // pointing into the mapping intact.
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
-            if (frag.first < first && frag.second > last) {
-                new_mapped_fragments.emplace_back(frag.first, first);
-                new_mapped_fragments.emplace_back(last, frag.second);
-            } else if (frag.first < first && frag.second > first) {
-                new_mapped_fragments.emplace_back(frag.first, first);
-            } else if (frag.first < last && frag.second > last) {
-                new_mapped_fragments.emplace_back(last, frag.second);
-            } else if (frag.first >= first && frag.second <= last) {
+            const size_t lo = std::max(frag.first, first);
+            const size_t hi = std::min(frag.second, last);
+            if (lo < hi) {
+                if (munmap((char *) addr + lo, hi - lo)) {
+                    LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+                }
+#ifdef __linux__
+                // r273: drop the page-cache copy of a tensor that has just been uploaded to a device and
+                // UNMAPPED.  It is read exactly once and never again, so those pages are pure overhead next
+                // to the device copy -- and while the range was MAPPED, `posix_fadvise` could not drop them at
+                // all (it skips mapped pages, which is why the delivered path left them to reclaim).  This is
+                // the cheap half of "do not flush the system page cache for weights that are already placed":
+                // the release is per tensor and already exists, the drop just was not asked for.  It does not
+                // change the read transport (a mapped upload stays mapped and fast); it removes what is left
+                // behind afterwards.  `MOE_LAZY`/host-expert tensors never reach here (they are not released).
+                if (fd >= 0 && posix_fadvise(fd, (off_t) lo, (off_t) (hi - lo), POSIX_FADV_DONTNEED)) {
+                    LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_DONTNEED) failed: %s\n",
+                            strerror(errno));
+                }
+#endif
+                if (frag.first < first) {
+                    new_mapped_fragments.emplace_back(frag.first, first);
+                }
+                if (frag.second > last) {
+                    new_mapped_fragments.emplace_back(last, frag.second);
+                }
             } else {
                 new_mapped_fragments.push_back(frag);
             }
@@ -865,8 +884,24 @@ struct llama_mmap::impl {
     }
 
     void unmap_fragment(size_t first, size_t last) {
-        GGML_UNUSED(first);
-        GGML_UNUSED(last);
+        // A view cannot be unmapped in part, so drop the range's pages from the working set
+        // instead: the range has been copied to a device (or a non-mapping host buffer), and
+        // its clean file pages otherwise stay resident next to that copy for as long as the
+        // process lives.  VirtualUnlock on pages that are not locked does exactly that (and
+        // reports ERROR_NOT_LOCKED); the pages move to the standby list.
+        static const size_t page_size = [] {
+            SYSTEM_INFO info;
+            GetSystemInfo(&info);
+            return (size_t) info.dwPageSize;
+        }();
+        first = (first + page_size - 1) / page_size * page_size;
+        last  = std::min(last, size) / page_size * page_size;
+        if (last <= first) {
+            return;
+        }
+        if (!VirtualUnlock((char *) addr + first, last - first) && GetLastError() != ERROR_NOT_LOCKED) {
+            LLAMA_LOG_WARN("warning: VirtualUnlock failed: %s\n", llama_format_win_err(GetLastError()).c_str());
+        }
     }
 
     ~impl() {
@@ -928,8 +963,8 @@ struct llama_mlock::impl {
         return (size_t) sysconf(_SC_PAGESIZE);
     }
 
-    bool raw_lock(const void * addr, size_t size) const {
-        if (!mlock(addr, size)) {
+    bool raw_lock(const void * addr_l, size_t size_l) const {
+        if (!mlock(addr_l, size_l)) {
             return true;
         }
 
@@ -953,13 +988,13 @@ struct llama_mlock::impl {
         if (suggest && getrlimit(RLIMIT_MEMLOCK, &lock_limit)) {
             suggest = false;
         }
-        if (suggest && ((uint64_t)lock_limit.rlim_max > (uint64_t)lock_limit.rlim_cur + size)) {
+        if (suggest && ((uint64_t)lock_limit.rlim_max > (uint64_t)lock_limit.rlim_cur + size_l)) {
             suggest = false;
         }
 #endif
 
         LLAMA_LOG_WARN("warning: failed to mlock %zu-byte buffer (after previously locking %zu bytes): %s\n%s",
-                size, this->size, errmsg, suggest ? MLOCK_SUGGESTION : "");
+                size_l, this->size, errmsg, suggest ? MLOCK_SUGGESTION : "");
         return false;
     }
 
@@ -1045,6 +1080,26 @@ struct llama_mlock::impl {
         }
     }
 
+    // one range at a time, so a range that must stay unlocked can be left out (see the header); `size` counts
+    // the bytes pinned, which is what the caller reports
+    void lock_range(size_t offset, size_t len) {
+        GGML_ASSERT(addr);
+        if (failed_already || len == 0) {
+            return;
+        }
+        size_t granularity = lock_granularity();
+        const size_t first = offset & ~(granularity - 1);
+        const size_t last  = (offset + len + granularity - 1) & ~(granularity - 1);
+        if (last <= first) {
+            return;
+        }
+        if (raw_lock((uint8_t *) addr + first, last - first)) {
+            size += last - first;
+        } else {
+            failed_already = true;
+        }
+    }
+
     void * addr;
     size_t size;
 
@@ -1056,6 +1111,7 @@ llama_mlock::~llama_mlock() = default;
 
 void llama_mlock::init(void * ptr) { pimpl->init(ptr); }
 void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
+void llama_mlock::lock_range(size_t offset, size_t len) { pimpl->lock_range(offset, len); }
 size_t llama_mlock::size() const { return pimpl->size; }
 
 size_t llama_mlock::granularity() { return impl::lock_granularity(); }
@@ -1066,79 +1122,181 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
-void llama_prefetch(llama_memory_ranges mr) {
+size_t llama_os_page_size() {
+#if defined(_WIN32)
+    static const size_t page_size = [] {
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return static_cast<size_t>(info.dwPageSize);
+    }();
+    return page_size;
+#elif defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+    static const size_t page_size = [] {
+        const long p = sysconf(_SC_PAGESIZE);
+        return p > 0 ? static_cast<size_t>(p) : 0;
+    }();
+    return page_size;
+#else
+    return 0;
+#endif
+}
+
+bool llama_os_memory_pressure() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) {
+        return true;
+    }
+    return llama_ple_win_memory_pressure(
+            static_cast<uint64_t>(ms.ullAvailPhys),
+            static_cast<uint64_t>(ms.ullTotalPhys),
+            static_cast<uint32_t>(ms.dwMemoryLoad));
+#else
+    return true;
+#endif
+}
+
+llama_prefetch_result llama_prefetch_checked_ex(llama_memory_ranges mr) {
+    llama_prefetch_result res{};
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {
-        return;
+        res.ok = true;
+        return res;
     }
 
 #if defined(_WIN32)
     using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
     static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
     if (!pPrefetchVirtualMemory) {
-        return;
+        return res;
     }
 
-    static const long page_size = [] {
-        SYSTEM_INFO info;
-        GetSystemInfo(&info);
-        return (long) info.dwPageSize;
-    }();
+    static const size_t page = llama_os_page_size();
 #else
-    static const long page_size = sysconf(_SC_PAGESIZE);
+    static const size_t page = llama_os_page_size();
 #endif
-    if (page_size <= 0) {
-        return;
+    if (page == 0 || !llama_ple_is_pow2(static_cast<uint64_t>(page))) {
+        return res;
     }
 
-    const size_t page = (size_t) page_size;
-    std::sort(mr.begin(), mr.end(), [](const llama_memory_range & a, const llama_memory_range & b) {
-        return (uintptr_t) a.addr < (uintptr_t) b.addr;
-    });
-
-    uintptr_t begin = 0, end = 0;
-    size_t n_ranges = 0;
+    // Fast path: skip sort/merge when the caller already passed sorted,
+    // disjoint, page-aligned non-empty ranges (e.g. llama_ple_plan_prefetch).
+    bool already_merged = true;
+    uintptr_t prev_end = 0;
     for (const auto & range : mr) {
         if (!range.addr || range.size == 0) {
-            continue;
+            already_merged = false;
+            break;
         }
-        const uintptr_t pointer = (uintptr_t) range.addr;
-        const uintptr_t first = pointer / page * page;
-        const uintptr_t last = (pointer + range.size + page - 1) / page * page;
-        if (end && first > end) {
+        const uintptr_t ptr = (uintptr_t) range.addr;
+        if ((ptr & (page - 1)) != 0 || (range.size & (page - 1)) != 0) {
+            already_merged = false;
+            break;
+        }
+        if (ptr > UINTPTR_MAX - range.size) {
+            already_merged = false;
+            break;
+        }
+        if (prev_end != 0 && ptr <= prev_end) {
+            already_merged = false;
+            break;
+        }
+        prev_end = ptr + range.size;
+    }
+
+    if (!already_merged) {
+        std::sort(mr.begin(), mr.end(), [](const llama_memory_range & a, const llama_memory_range & b) {
+            return (uintptr_t) a.addr < (uintptr_t) b.addr;
+        });
+
+        uintptr_t begin = 0, end = 0;
+        size_t n_ranges = 0;
+        const uintptr_t mask = ~((uintptr_t) page - 1);
+        for (const auto & range : mr) {
+            if (!range.addr || range.size == 0) {
+                continue;
+            }
+            const uintptr_t pointer = (uintptr_t) range.addr;
+            if (range.size > UINTPTR_MAX - pointer) {
+                continue;
+            }
+            const uintptr_t raw_end = pointer + range.size;
+            const uintptr_t first   = pointer & mask;
+            const uintptr_t last_pg = (raw_end - 1) & mask;
+            if (last_pg > UINTPTR_MAX - page) {
+                continue;
+            }
+            const uintptr_t last = last_pg + page;
+            if (end && first > end) {
+                mr[n_ranges++] = { (const void *) begin, end - begin };
+                end = 0;
+            }
+            if (!end) {
+                begin = first;
+            }
+            end = std::max(end, last);
+        }
+        if (end) {
             mr[n_ranges++] = { (const void *) begin, end - begin };
-            end = 0;
         }
-        if (!end) {
-            begin = first;
-        }
-        end = std::max(end, last);
+        mr.resize(n_ranges);
     }
-    if (end) {
-        mr[n_ranges++] = { (const void *) begin, end - begin };
+    if (mr.empty()) {
+        return res;
     }
-    mr.resize(n_ranges);
+
 #if defined(_WIN32)
+    uint64_t distinct_pages = 0;
+    for (const auto & range : mr) {
+        distinct_pages += static_cast<uint64_t>(range.size / page);
+    }
+
     // prefetch the merged ranges in one call, so the reads can be issued concurrently
     std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
     entries.reserve(mr.size());
     for (const auto & range : mr) {
         entries.push_back({ const_cast<PVOID>(range.addr), (SIZE_T) range.size });
     }
-    if (!entries.empty() && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
+    if (!pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
         LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
                 llama_format_win_err(GetLastError()).c_str());
+        return res;
     }
+    res.ok              = true;
+    res.os_calls        = 1;
+    res.submitted_pages = distinct_pages;
+    return res;
 #else
+    uint64_t ok_calls = 0;
+    uint64_t ok_pages = 0;
     for (const auto & range : mr) {
         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
         if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
             LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
-            return;
+            res.ok              = false;
+            res.os_calls        = ok_calls;
+            res.submitted_pages = ok_pages;
+            return res;
         }
+        ++ok_calls;
+        ok_pages += static_cast<uint64_t>(range.size / page);
     }
+    res.ok              = true;
+    res.os_calls        = ok_calls;
+    res.submitted_pages = ok_pages;
+    return res;
 #endif
 #else
     GGML_UNUSED(mr);
+    return res;
 #endif
+}
+
+bool llama_prefetch_checked(llama_memory_ranges mr) {
+    return llama_prefetch_checked_ex(std::move(mr)).ok;
+}
+
+void llama_prefetch(llama_memory_ranges mr) {
+    (void) llama_prefetch_checked_ex(std::move(mr));
 }

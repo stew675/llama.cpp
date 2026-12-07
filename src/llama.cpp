@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
@@ -61,6 +62,8 @@ const char * llama_load_mode_name(enum llama_load_mode load_mode) {
             return "mmap+mlock";
         case LLAMA_LOAD_MODE_DIRECT_IO:
             return "dio";
+        case LLAMA_LOAD_MODE_BUFFERED:
+            return "buffered";
     }
     GGML_ABORT("fatal error");
 }
@@ -72,6 +75,7 @@ enum llama_load_mode llama_load_mode_from_str(const char * str) {
     if (std::strcmp(str, "mlock")      == 0) { return LLAMA_LOAD_MODE_MLOCK;      }
     if (std::strcmp(str, "mmap+mlock") == 0) { return LLAMA_LOAD_MODE_MMAP_MLOCK; }
     if (std::strcmp(str, "dio")        == 0) { return LLAMA_LOAD_MODE_DIRECT_IO;  }
+    if (std::strcmp(str, "buffered")   == 0) { return LLAMA_LOAD_MODE_BUFFERED;   }
     GGML_ABORT("unknown load mode: %s", str);
 }
 
@@ -154,22 +158,97 @@ int64_t llama_time_us(void) {
     return ggml_time_us();
 }
 
+// r490 (TODO #455): an INTEGRATED (APU) device is not a split rank this delivery can vouch for, and as a
+// SECONDARY rank of a row (-sm tensor / -sm relaxed-tensor) split it faults.
+//
+// Measured on a gfx1100 (7900 XTX) + gfx1036 (Raphael 610M iGPU) box built one library per architecture, with
+// the DISCRETE card first in `-dev`: the split aborts inside a split-prefill `mul_mat_q` on the APU rank with
+// `HSA_STATUS_ERROR_MEMORY_FAULT` (the kernel stores past its compute buffer, into process memory the GPU holds
+// no mapping for), 3 of 5 fresh processes at `-ub 64` and 4 of 4 with `HIP_LAUNCH_BLOCKING=1`, on Q8_0 and on
+// IQ3_S weights alike.  With the APU FIRST the same split read clean 7 of 7, so the defect follows the APU's
+// RANK, not the model, the quant, the transport or the graph (`INVARIANTS.md` r490).
+//
+// Everything the delivery could own is refuted on that record: staging every cross-device copy through pinned
+// host memory (the peer-copy admission), `GGML_CUDA_AR_MIXED_CE=0` (and both together), `GGML_CUDA_DISABLE_GRAPHS=1`,
+// `GGML_CUDA_DISABLE_FUSION=1`, `GGML_CUDA_ASYNC_INPUT=0`, `GGML_CUDA_NO_PINNED=1`, `GGML_CUDA_P2P=1`,
+// `GGML_SCHED_PIPELINE=0` and `GGML_FORCE_NO_INTEGRATED=1` all still fault; `HSA_XNACK` does not exist on these
+// GPUs.  So the shape is REFUSED rather than handed to a user: this fault kills the process and has wedged the
+// card.  The refusal is a correctness guard, not a performance claim, which is why it may default to OFF
+// (AGENTS.md -> *Default-on policy*), and it is overridable: `LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1` runs the
+// shape anyway and says so, so an arm can prove it ran.  `-sm layer` is the configuration that serves both
+// devices correctly (one device per layer: no collective, no split copies).
+//
+// The refusal is keyed on the integrated device's ARCHITECTURE, not on "integrated": this delivery VALIDATES one
+// APU (gfx1151, RDNA3.5 Strix Halo) as a compute device and must not change behaviour on an architecture it has
+// measured, so a rank of one of those arches is a split rank like any other.  Everything else integrated (the
+// 610M/Phoenix class: gfx1036, gfx1103, ...) is unvalidated here -- and the shape measured above is refused.
+// The arch comes from the device description, which the CUDA backend already exposes as `(gfxNNNN)` for exactly
+// this kind of host-side per-arch policy (`ggml_cuda_device_description`).
+//
+// An integrated device whose description carries NO AMD arch token is left alone: this delivery's scope is RDNA
+// (`AGENTS.md` -> *Scope policy*), so a non-AMD integrated device is not its to judge and breaking one would be a
+// scope violation.  The rule bites only on an IDENTIFIED AMD integrated arch the delivery does not validate.
+    static const char * const validated[] = { "(gfx1151)", nullptr };   // the APU architectures this delivery validates
+        return true;   // not an AMD arch token this rule can judge: out of scope, never refused
+        if (std::strstr(description, validated[i]) != nullptr) {
+            return true;
+    }
+    return false;
+}
+
+static bool llama_tensor_split_igpu_rank_ok(ggml_backend_dev_t * devs, size_t n_devs) {
+    if (n_devs < 2) {
+        return true;   // one device: nothing is split, so no rank can be secondary
+    }
+    const bool allow = getenv("LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED") != nullptr;
+    for (size_t i = 1; i < n_devs; ++i) {
+        if (ggml_backend_dev_type(devs[i]) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        const char * description = ggml_backend_dev_description(devs[i]);
+        if (llama_igpu_arch_validated(description)) {
+            continue;   // a validated APU is a split rank like any other; nothing below applies to it
+        }
+        if (allow) {
+                    "delivery does not validate as a split rank, and LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED is set: "
+                    "running it anyway.  This shape faults in a split prefill on the record this guard exists for "
+                    "(`mul_mat_q`, HSA_STATUS_ERROR_MEMORY_FAULT); `-sm layer` avoids the split copies.\n",
+                    __func__, i, ggml_backend_dev_name(devs[i]), description);
+            return true;
+        }
+                "does not validate as a split rank, and it is not supported as a SECONDARY rank of a row split: on a "
+                "mixed discrete + integrated box that shape faults in a split prefill (`mul_mat_q`, "
+                "HSA_STATUS_ERROR_MEMORY_FAULT) and takes the process with it (TODO #455).\n",
+                __func__, i, ggml_backend_dev_name(devs[i]), description);
+                __func__);
+        LLAMA_LOG_ERROR("%s:   the split copies), or put the integrated device FIRST in -dev (it is a working rank\n",
+                __func__);
+        LLAMA_LOG_ERROR("%s:   there on the one box this was measured on), or set\n", __func__);
+        LLAMA_LOG_ERROR("%s:   LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1 to run it anyway.\n", __func__);
+        return false;
+    }
+    return true;
+}
+
 // returns true on success
 static bool llama_prepare_model_devices(const llama_model_params & params, llama_model * model) {
     // create list of devices to use with this model
     if (params.devices) {
         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        if (llm_split_mode_is_tensor_like(params.split_mode)) {
             size_t n_devs = 0;
             while (params.devices[n_devs]) {
                 n_devs++;
             }
             if (n_devs == 0) {
                 LLAMA_LOG_ERROR("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices\n", __func__);
+                LLAMA_LOG_ERROR("%s: %s needs >= 1 devices\n", __func__,
                 return false;
             }
             LLAMA_LOG_INFO("%s: creating a Meta device with %zu devices\n", __func__, n_devs);
             for (size_t i = 0; i < n_devs; ++i) {
                 LLAMA_LOG_INFO("%s: - device %zu: %s\n", __func__, i, ggml_backend_dev_name(params.devices[i]));
+                return false;
             }
             model->get_split_state_ud.n_devices = n_devs;
             model->get_split_state_ud.model = model;
@@ -177,6 +256,18 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 true, ggml_backend_meta_device(
                 params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
             });
+                model->devices.push_back({false, params.devices[0]});
+                LLAMA_LOG_INFO("%s: creating a Meta device with %zu devices\n", __func__, n_devs);
+                for (size_t i = 0; i < n_devs; ++i) {
+                    LLAMA_LOG_INFO("%s: - device %zu: %s\n", __func__, i, ggml_backend_dev_name(params.devices[i]));
+                }
+                model->get_split_state_ud.n_devices = n_devs;
+                model->get_split_state_ud.model = model;
+                model->devices.push_back({
+                    true, ggml_backend_meta_device(
+                    params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
+                });
+        } else {
             for (ggml_backend_dev_t * dev = params.devices; *dev; ++dev) {
                 model->devices.push_back({false, *dev});
             }
@@ -202,6 +293,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             }
             if (devs.empty()) {
                 LLAMA_LOG_ERROR("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices\n", __func__);
+            if (!llama_tensor_split_igpu_rank_ok(devs.data(), devs.size())) {
                 return false;
             }
 
@@ -217,6 +309,17 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 true, ggml_backend_meta_device(
                 devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_ud)
             });
+            if (devs.size() == 1) {
+                // single device: no tensor splitting is possible, skip the Meta wrapper
+                gpus.push_back({false, devs[0]});
+            } else {
+                model->get_split_state_ud.n_devices = devs.size();
+                model->get_split_state_ud.model     = model;
+                gpus.push_back({
+                    true, ggml_backend_meta_device(
+                    devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_ud)
+                });
+            }
         } else {
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
                 ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -315,10 +418,19 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
     try {
+        if (params.lazy_size_mib < 0 || params.lazy_threshold_mib < 0) {
+            LLAMA_LOG_ERROR("%s: lazy_size_mib and lazy_threshold_mib must be non-negative (got %lld / %lld)\n",
+                    __func__, (long long) params.lazy_size_mib, (long long) params.lazy_threshold_mib);
+            return {-1, nullptr};
+        }
+
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
 
         ml.lazy.mode = params.lazy_mode;
+        ml.lazy.mode            = params.lazy_mode;
+        ml.lazy.size_bytes      = (size_t) params.lazy_size_mib * 1024 * 1024;
+        ml.lazy.threshold_bytes = (size_t) params.lazy_threshold_mib * 1024 * 1024;
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
@@ -347,6 +459,10 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         } catch(const std::exception & e) {
             throw std::runtime_error("error loading model hyperparameters: " + std::string(e.what()));
         }
+        // TODO #58/#78: a DFlash2 drafter with a selector builds `ggml_top_k` over its draft logits, and
+        // `-sm tensor` vocabulary-splits those (the lm_head is the target's, placed by the target's split
+        // policy).  `build_dflash2_selector()` all-gathers the logits on the meta backend before the
+        // selector runs, so the combination is supported: no rejection here any more.
         if (model->arch == LLM_ARCH_CLIP) {
             throw std::runtime_error("CLIP cannot be used as main model, use it with --mmproj instead");
         }
@@ -439,6 +555,20 @@ static struct llama_model * llama_model_load_from_file_impl(
         return nullptr;
     }
 
+    // Preflight the MoE expert cache / movable-boundary slab HERE so every consumer arms it.  This used
+    // to run only from `common_init_from_params`, which `llama-bench` (and tests, and API users) bypass,
+    // so llama-bench never armed the slab for ANY host-layer placement.  The draft/MTP aux estimate is
+    // only known from `common`, which calls the preflight again with the real value (the floor re-runs
+    // when the aux grows); the embedded MTP head is known here via `params.load_mtp`.
+    if (model != nullptr) {
+        size_t aux_bytes = 0;
+        if (params.load_mtp) {
+            const char * e = getenv("MOE_EXPERT_CACHE_AUX_RESERVE_MIB");
+            aux_bytes = (size_t) (e != nullptr ? atoll(e) : LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT) * 1024 * 1024;
+        }
+        llama_model_moe_cache_preflight(model, aux_bytes);
+    }
+
     return model;
 }
 
@@ -488,6 +618,18 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, file, params);
 }
 
+void llama_model_prefetch_ple(const struct llama_model * model, const struct llama_ple_prefetch * prefetch) {
+    if (model == nullptr || prefetch == nullptr) {
+        return;
+    }
+    model->ple_prefetch(*prefetch);
+}
+
+void llama_context_prefetch_ple(struct llama_context * ctx, const struct llama_ple_prefetch * prefetch) {
+    if (ctx == nullptr) {
+        return;
+    }
+    llama_model_prefetch_ple(llama_get_model(ctx), prefetch);
 }
 
 void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {

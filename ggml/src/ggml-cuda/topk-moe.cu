@@ -131,8 +131,11 @@ static void topk_moe_trace(const bool router, const ggml_tensor * logits, const 
 static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
     float norm_bias = 0.0f;
     if (denom) {
+        if (denom->op == GGML_OP_SCALE) {
             norm_bias = ggml_get_op_params_f32(denom, 1);
+        } else {
             clamp_val = ggml_get_op_params_f32(denom, 0);
+        }
     }
 
     topk_moe_config config;
@@ -264,8 +267,8 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
 // Router MUL_MAT (1..4 token columns) + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused
 // router is mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed
-// softmax.  F32 weights with 64/128/256 experts and 1 token on every 32-wide arch, and 2..4 token columns on RDNA3_0 too;
-// BF16 weights, 512 experts and the 2..4-token verify columns (MTP) on RDNA4.
+// softmax.  F32 weights with 64/128/256 experts and 1 token on every 32-wide arch, and 2..4 token columns on RDNA3 too;
+// BF16 weights, 512 experts and the 1..4-token verify columns (MTP) on RDNA4 and RDNA3 (RDNA3_5 + RDNA3_0).
 // The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
 // the FWHT path there and a compute-buffer src0 with padding is cleared through cuBLAS, so neither may fold here.
 // GGML_CUDA_ROUTER_TOPK=0: off; =2: on also where the RDNA4 gate declines (A/B).
@@ -278,10 +281,13 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
     const ggml_tensor * y = router->src[1];
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
         ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
-    if (!on || router->op != GGML_OP_MUL_MAT || router != logits || bias != nullptr || args.delayed_softmax ||
+    if (!on || router->op != GGML_OP_MUL_MAT || router != logits || args.delayed_softmax ||
             ggml_get_op_params_i32(router, 1) == GGML_HINT_SRC0_IS_HADAMARD || bad_padding_clear ||
             ggml_cuda_mm_scaled(router) ||   // its weight-scale post-pass would be lost
-            (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) || y->type != GGML_TYPE_F32 ||
+            (bias != nullptr && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
+                                 ggml_nelements(bias) != x->ne[1])) ||
+            (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) ||
+            (y->type != GGML_TYPE_F32 && !(y->type == GGML_TYPE_BF16 && (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16))) ||
             router->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[0] % 2 != 0 || !ggml_is_contiguous(y) ||
             !ggml_is_contiguous(router) || y->ne[1] < 1 || y->ne[1] > 4 || y->ne[2] != 1 || y->ne[3] != 1 ||
@@ -295,11 +301,13 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
             !ggml_cuda_should_use_mmvf(x, y, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
         return false;
     }
-    // the BF16 router, 512 experts and 2..4 token columns: RDNA4, and the 2..4 token columns of an F32 router with up to
-    // 256 experts on RDNA3_0 (every other arch keeps the F32 1-token fold)
-    // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3_0 keeps the 1-token fold only
+    // the BF16 router and 1..4 token columns: RDNA4 and RDNA3 (512 experts; the RDNA4-only BF16 cluster
+    // was the old gate; the RDNA3 512-expert verify fold is exact, and the BF16 router arm uses the same
+    // generic mmvf dot/reduce helpers)
+    // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3 keeps the pre-fold gate
     static const bool rdna3_verify_on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY"); return e == nullptr || atoi(e) != 0; }();
-    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3_0(dev.cc) && x->type == GGML_TYPE_F32 && x->ne[1] <= 256;
+    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3(dev.cc) &&
+        (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) && x->ne[1] <= 512;
     if (!GGML_CUDA_CC_IS_RDNA4(dev.cc) && !rdna3_verify && (x->type != GGML_TYPE_F32 || x->ne[1] > 256 || y->ne[1] > 1)) {
         return false;
     }
@@ -334,6 +342,7 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
                                        ggml_tensor *                   ids,
                                        const ggml_tensor *             denom,
                                        const ggml_tensor *             scale,
+                                       const ggml_tensor *             bias,
                                        const ggml_cuda_topk_moe_args & args,
                                        ggml_cuda_router_topk_launch &  L) {
     GGML_ASSERT(weights->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
@@ -366,7 +375,9 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
     L.ids        = (int32_t *) ids->data;
     L.x          = x->data;
     L.x_type     = x->type;
-    L.y          = (const float *) router->src[1]->data;
+    L.y          = router->src[1]->data;
+    L.y_type     = router->src[1]->type;
+    L.bias       = bias ? (const float *) bias->data : nullptr;
     L.ncols2     = (int) (x->ne[0] / 2);
     L.stride_row = (int64_t) (x->nb[1] / ggml_type_size(x->type));   // = nb[1] / sizeof(x_t)
 }
@@ -375,22 +386,38 @@ void ggml_cuda_router_topk_moe_launch(ggml_backend_cuda_context & ctx, const ggm
     const dim3 grid(L.grid_x, 1, 1);
     const dim3 block(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
-    const auto launch_t = [&](auto ne_c, auto x_c, auto t_c) {
+    const auto launch_t = [&](auto ne_c, auto x_c, auto t_c, auto y_c) {
         constexpr int NE = decltype(ne_c)::value;
         constexpr int T  = decltype(t_c)::value;
         using x_t = typename decltype(x_c)::type;
-        ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T>, launch_params,
-            L.logits, L.weights, L.ids, (float *) nullptr, T,
-            L.n_expert_used, L.clamp_val, L.scale_val, L.config,
-            (const x_t *) L.x, L.y, L.ncols2, L.stride_row, L.cnt);
+        using y_t = typename decltype(y_c)::type;
+        if (L.bias != nullptr) {
+            ggml_cuda_kernel_launch(topk_moe_cuda<NE, true, true, x_t, T, y_t>, launch_params,
+                L.logits, L.weights, L.ids, (float *) L.bias, T,
+                L.n_expert_used, L.clamp_val, L.scale_val, L.config,
+                (const x_t *) L.x, (const y_t *) L.y, L.ncols2, L.stride_row, L.cnt);
+        } else {
+            ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T, y_t>, launch_params,
+                L.logits, L.weights, L.ids, (float *) nullptr, T,
+                L.n_expert_used, L.clamp_val, L.scale_val, L.config,
+                (const x_t *) L.x, (const y_t *) L.y, L.ncols2, L.stride_row, L.cnt);
+        }
+    };
+    const auto launch_xy = [&](auto ne_c, auto x_c, auto y_c) {
+        switch (L.n_tokens) {
+            case 1: launch_t(ne_c, x_c, std::integral_constant<int, 1>{}, y_c); break;
+            case 2: launch_t(ne_c, x_c, std::integral_constant<int, 2>{}, y_c); break;
+            case 3: launch_t(ne_c, x_c, std::integral_constant<int, 3>{}, y_c); break;
+            case 4: launch_t(ne_c, x_c, std::integral_constant<int, 4>{}, y_c); break;
+            default: GGML_ABORT("fatal error");
+        }
     };
     const auto launch_x = [&](auto ne_c, auto x_c) {
-        switch (L.n_tokens) {
-            case 1: launch_t(ne_c, x_c, std::integral_constant<int, 1>{}); break;
-            case 2: launch_t(ne_c, x_c, std::integral_constant<int, 2>{}); break;
-            case 3: launch_t(ne_c, x_c, std::integral_constant<int, 3>{}); break;
-            case 4: launch_t(ne_c, x_c, std::integral_constant<int, 4>{}); break;
-            default: GGML_ABORT("fatal error");
+        if (L.y_type == GGML_TYPE_BF16) {
+            launch_xy(ne_c, x_c, topk_moe_type_tag<nv_bfloat16>{});
+        } else {
+            GGML_ASSERT(L.y_type == GGML_TYPE_F32);
+            launch_xy(ne_c, x_c, topk_moe_type_tag<float>{});
         }
     };
     const auto launch = [&](auto ne_c) {
@@ -416,8 +443,9 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
                                   ggml_tensor *                   ids,
                                   const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
                                   const ggml_tensor *             scale,
+                                  const ggml_tensor *             bias,
                                   const ggml_cuda_topk_moe_args & args) {
     ggml_cuda_router_topk_launch L;
-    ggml_cuda_router_topk_moe_prepare(ctx, router, weights, ids, denom, scale, args, L);
+    ggml_cuda_router_topk_moe_prepare(ctx, router, weights, ids, denom, scale, bias, args, L);
     ggml_cuda_router_topk_moe_launch(ctx, L);
 }

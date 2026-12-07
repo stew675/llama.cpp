@@ -700,6 +700,7 @@ void ggml_compute_forward_add(
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_Q4_K_STRIPS:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -9835,7 +9836,12 @@ static void ggml_compute_forward_flash_attn_qsa_f32(
     GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
     GGML_TENSOR_LOCALS(int64_t, nei, idx, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbi, idx, nb)
     GGML_TENSOR_LOCALS(int64_t, nem, mask, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbm, mask, nb)
+
+    GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
+
     const int ith = params->ith;
     const int nth = params->nth;
 
@@ -13711,6 +13717,8 @@ static void ggml_compute_forward_indexer_topk_impl(
     const ggml_tensor * blk_tail = dst->src[6];
     const ggml_tensor * blk_cells = dst->src[7];
     // issue #445: the per-token cell_pos COLUMN of a batch with more than one sequence
+    const ggml_tensor * q_col    = dst->src[8];
+
     GGML_ASSERT(score->type    == GGML_TYPE_F32);
     GGML_ASSERT(cell_blk->type == GGML_TYPE_I32);
     GGML_ASSERT(additive == nullptr || additive->type == GGML_TYPE_F16 || additive->type == GGML_TYPE_F32);
@@ -13733,6 +13741,16 @@ static void ggml_compute_forward_indexer_topk_impl(
     const int    * cell_d    = (const int    *) cell_blk->data;
     int          * dst_d     = (int          *) dst->data;
 
+    const size_t blk_idx_s  = blk_idx  != nullptr ? blk_idx->nb[1]  / sizeof(int) : 0;
+    const size_t blk_tail_s = blk_tail != nullptr ? blk_tail->nb[1] / sizeof(int) : 0;
+    const size_t q_pos_s    = q_pos    != nullptr ? q_pos->nb[1]    / sizeof(int) : 0;
+    const size_t q_col_s    = q_col    != nullptr ? q_col->nb[1]    / sizeof(int) : 0;
+    const size_t add_ts     = additive != nullptr ? ggml_type_size(additive->type) : 1;
+    const size_t add_s1     = additive != nullptr ? additive->nb[1] / add_ts : 0;
+    const size_t add_ss     = additive != nullptr
+            ? ((additive->ne[2] == 1 && additive->ne[3] == n_stream ? additive->nb[3] : additive->nb[2]) / add_ts)
+            : 0;
+
     std::vector<float> vals(n_cells);
 
     // cell_blk is [n_kv, n_stream]: stream s rows at c + s*n_kv, s = row/n_tps
@@ -13748,9 +13766,9 @@ static void ggml_compute_forward_indexer_topk_impl(
         if (blk_idx != nullptr) {
             const int    * blk_d = (const int *) blk_idx->data;
             const int    * tail_d = (const int *) blk_tail->data;
-            const int bi = blk_d[b + s*n_blocks];
+            const int bi = blk_d[b + (size_t) s*blk_idx_s];
 
-            sc += bi < 0 ? -INFINITY : (bi >= tail_d[t + s*n_tps] ? 1e9f : 0.0f);
+            sc += bi < 0 ? -INFINITY : (bi >= tail_d[t + (size_t) s*blk_tail_s] ? 1e9f : 0.0f);
         }
 
         // derived visibility: same predicate as set_input_kq_mask_impl
@@ -13759,15 +13777,19 @@ static void ggml_compute_forward_indexer_topk_impl(
             const int    * q_d   = (const int *) q_pos->data;
             // cell_pos is [n_kv, n_col, n_stream]: one cell column per distinct sequence of the
             // ubatch, and the token names its own (q_col, null = one sequence, column 0)
-            return sc + (cp >= 0 && cp <= q_d[t + s*n_tps] ? 0.0f : -INFINITY);
+            const int64_t n_col = cell_pos->ne[1];
+            const int64_t col   = q_col != nullptr ? (int64_t) ((const int *) q_col->data)[t + (size_t) s*q_col_s] : 0;
+            const int cp = pos_d[c + col*n_kv + s*n_kv*n_col];
+
+            return sc + (cp >= 0 && cp <= q_d[t + (size_t) s*q_pos_s] ? 0.0f : -INFINITY);
         }
 
         if (additive->type == GGML_TYPE_F32) {
             const float * add_d = (const float *) additive->data;
-            return sc + add_d[c + row*n_kv];
+            return sc + add_d[c + (size_t) t*add_s1 + (size_t) s*add_ss];
         }
         const ggml_fp16_t * add_d = (const ggml_fp16_t *) additive->data;
-        return sc + GGML_FP16_TO_FP32(add_d[c + row*n_kv]);
+        return sc + GGML_FP16_TO_FP32(add_d[c + (size_t) t*add_s1 + (size_t) s*add_ss]);
     };
 
     // dst is [k, n_tps, 1, n_stream]; cell_blk is [n_kv, n_stream], so the

@@ -1853,6 +1853,240 @@ struct test_indexer_topk_block : public test_case {
     }
 };
 
+// QSA indexer top-k with the NON-CONTIGUOUS views the qwen4exp query-strip graph builds:
+// q_pos/q_col/blk_tail are slice views of full-width [n_tokens, n_stream] roots (stream stride =
+// the root's row count, not the view's), blk_idx is a row-sliced view, and the additive is a
+// leading-token view of a 4D F16 mask or a 3D F32 bias (stream stride = the root's full token
+// count).  The CPU reference and the GPU backend must read the same bytes; a stride regression in
+// either implementation (the pre-PR assumption was `s * n_tps`) fails this case.
+struct test_indexer_topk_strided : public test_case {
+    const int64_t n_blocks;
+    const int64_t n_kv;
+    const int64_t n_tps;
+    const int64_t n_stream;
+    const int64_t n_col;
+    const int     r;
+    const int     k;
+    const int     additive_mode;   // 0 = derived visibility, 1 = F16 4D mask view, 2 = F32 3D bias view
+
+    ggml_tensor * score_t {};
+    ggml_tensor * cell_blk_t {};
+    ggml_tensor * cell_pos_t {};
+    ggml_tensor * blk_cells_t {};
+    ggml_tensor * q_pos_root {};
+    ggml_tensor * q_col_root {};
+    ggml_tensor * blk_idx_root {};
+    ggml_tensor * blk_tail_root {};
+    ggml_tensor * additive_root {};
+    ggml_tensor * out {};
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "INDEXER_TOPK";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR8(n_blocks, n_kv, n_tps, n_stream, n_col, r, k, additive_mode);
+    }
+
+    test_indexer_topk_strided(int64_t n_blocks = 64, int64_t n_kv = 256, int64_t n_tps = 6,
+            int64_t n_stream = 2, int64_t n_col = 2, int r = 4, int k = 32, int additive_mode = 0)
+        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), n_col(n_col),
+          r(r), k(k), additive_mode(additive_mode) {}
+
+    double max_err() override { return 0.0; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t pad_t = 2;
+        const int64_t pad_b = 1;
+
+        score_t    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, n_stream);
+        cell_blk_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
+        blk_cells_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r*n_blocks, n_stream);
+        if (additive_mode == 0) {
+            cell_pos_t = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, n_kv, n_col, n_stream);
+        }
+
+        const int64_t tok_rows = n_tps + pad_t;
+        q_pos_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tok_rows, n_stream);
+        ggml_tensor * q_pos_t = ggml_view_2d(ctx, q_pos_root, n_tps, n_stream,
+                q_pos_root->nb[1], (size_t) pad_t*sizeof(int32_t));
+        ggml_tensor * q_col_t = nullptr;
+        if (additive_mode == 0 && n_col > 1) {
+            q_col_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tok_rows, n_stream);
+            q_col_t = ggml_view_2d(ctx, q_col_root, n_tps, n_stream,
+                    q_col_root->nb[1], (size_t) pad_t*sizeof(int32_t));
+        }
+        blk_idx_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blocks + pad_b, n_stream);
+        ggml_tensor * blk_idx_t = ggml_view_2d(ctx, blk_idx_root, n_blocks, n_stream,
+                blk_idx_root->nb[1], (size_t) pad_b*sizeof(int32_t));
+        blk_tail_root = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tok_rows, n_stream);
+        ggml_tensor * blk_tail_t = ggml_view_2d(ctx, blk_tail_root, n_tps, n_stream,
+                blk_tail_root->nb[1], (size_t) pad_t*sizeof(int32_t));
+
+        ggml_tensor * additive_t = nullptr;
+        if (additive_mode == 1) {
+            additive_root = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, tok_rows, 1, n_stream);
+            additive_t = ggml_view_4d(ctx, additive_root, n_kv, n_tps, 1, n_stream,
+                    additive_root->nb[1], additive_root->nb[2], additive_root->nb[3],
+                    (size_t) pad_t*additive_root->nb[1]);
+        } else if (additive_mode == 2) {
+            additive_root = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_kv, tok_rows, n_stream);
+            additive_t = ggml_view_3d(ctx, additive_root, n_kv, n_tps, n_stream,
+                    additive_root->nb[1], additive_root->nb[2],
+                    (size_t) pad_t*additive_root->nb[1]);
+        }
+
+        ggml_tensor * cell_pos_arg = additive_mode == 0 ? cell_pos_t : nullptr;
+        ggml_tensor * q_pos_arg    = additive_mode == 0 ? q_pos_t    : nullptr;
+        ggml_tensor * blk_idx_arg  = additive_mode == 2 ? nullptr    : blk_idx_t;
+        ggml_tensor * blk_tail_arg = additive_mode == 2 ? nullptr    : blk_tail_t;
+
+        out = ggml_indexer_top_k(ctx, score_t, cell_blk_t, additive_t,
+                cell_pos_arg, q_pos_arg, blk_idx_arg, blk_tail_arg, blk_cells_t, k);
+        if (q_col_t != nullptr) {
+            ggml_indexer_top_k_set_vis_col(out, q_col_t);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const int64_t pad_t = 2;
+        const int64_t pad_b = 1;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t == score_t) {
+                std::vector<float> data(ggml_nelements(t));
+                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
+                    data[i] = (float) (((uint32_t) (i * 2654435761u) % 1000003u) / 1000.0f);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (t == cell_blk_t) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t c = 0; c < n_kv; ++c) {
+                        data[c + s*n_kv] = (int32_t) (((c / r) + s*3) % n_blocks);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == cell_pos_t) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t col = 0; col < n_col; ++col) {
+                        for (int64_t c = 0; c < n_kv; ++c) {
+                            const bool own = ((c / 2) % n_col) == col;
+                            data[c + col*n_kv + s*n_kv*n_col] = own ? (int32_t) (c % n_kv) : -1;
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == blk_cells_t) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
+                    data[i] = (int32_t) (i % r);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == q_pos_root) {
+                std::vector<int32_t> data(ggml_nelements(t), -1);
+                const int64_t rows = t->ne[0];
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t row = 0; row < rows; ++row) {
+                        const int64_t v = row - pad_t;
+                        data[row + s*rows] = (v >= 0 && v < n_tps)
+                                ? (int32_t) ((n_kv/2 + (v*7 + s*13) % (n_kv/2)) % (n_kv + 1)) : -1;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == q_col_root) {
+                std::vector<int32_t> data(ggml_nelements(t), -1);
+                const int64_t rows = t->ne[0];
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t row = 0; row < rows; ++row) {
+                        const int64_t v = row - pad_t;
+                        data[row + s*rows] = (v >= 0 && v < n_tps)
+                                ? (int32_t) ((v*3 + s) % n_col) : -1;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == blk_idx_root) {
+                std::vector<int32_t> data(ggml_nelements(t), -1);
+                const int64_t rows = t->ne[0];
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t row = 0; row < rows; ++row) {
+                        const int64_t b = row - pad_b;
+                        if (b >= 0 && b < n_blocks) {
+                            data[row + s*rows] = (b % 7 == 0) ? -1 : (int32_t) (b * r);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == blk_tail_root) {
+                std::vector<int32_t> data(ggml_nelements(t), -1);
+                const int64_t rows = t->ne[0];
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t row = 0; row < rows; ++row) {
+                        const int64_t v = row - pad_t;
+                        data[row + s*rows] = (v >= 0 && v < n_tps)
+                                ? (int32_t) (((v*3 + s*5) % n_blocks) * r) : -1;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t == additive_root) {
+                const int64_t rows = t->ne[1];
+                if (t->type == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> data(ggml_nelements(t));
+                    for (int64_t s = 0; s < n_stream; ++s) {
+                        for (int64_t row = 0; row < rows; ++row) {
+                            for (int64_t c = 0; c < n_kv; ++c) {
+                                const int64_t v = row - pad_t;
+                                const bool inf = v < 0 || v >= n_tps || ((c*3 + v*5 + s*7) % 17) == 0;
+                                const float f = inf ? -INFINITY
+                                        : (float) (((c % 9) - 4)*0.125 + (v % 5)*0.25 + s*0.5);
+                                data[c + row*n_kv + s*n_kv*rows] = ggml_fp32_to_fp16(f);
+                            }
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+                } else {
+                    std::vector<float> data(ggml_nelements(t), -INFINITY);
+                    for (int64_t s = 0; s < n_stream; ++s) {
+                        for (int64_t row = 0; row < rows; ++row) {
+                            const int64_t v = row - pad_t;
+                            if (v < 0 || v >= n_tps) {
+                                continue;
+                            }
+                            for (int64_t c = 0; c < n_kv; ++c) {
+                                const bool inf = ((c*3 + v*5 + s*7) % 17) == 0;
+                                data[c + row*n_kv + s*n_kv*rows] = inf ? -INFINITY
+                                        : (float) (((c % 9) - 4)*0.125 + (v % 5)*0.25 + s*0.5);
+                            }
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    // top-k output order is unspecified; compare as a set of indices
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<int32_t> ia(n), ib(n);
+        double diff = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            ia[i] = (int32_t) a[i];
+            ib[i] = (int32_t) b[i];
+            diff += std::fabs(a[i] - ia[i]) + std::fabs(b[i] - ib[i]);
+        }
+        return diff + jdst(ia.data(), ib.data(), n);
+    }
+};
+
 // GGML_OP_HC_COMBINE -> GGML_OP_HC_MIX as one whole graph: the combine+norm fusion the qwen4exp band runs
 // by default (ggml_cuda_hc_combine_mix_try_fuse, GGML_CUDA_FUSE_HC_COMBINE_MIX).  The fused kernel writes the
 // combine result and the mixer's grouped norm in one launch, so the pair needs its own case: a single-op
@@ -5340,6 +5574,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         tc->q_override = 1000;          test_cases.emplace_back(tc); }   // k above the visible count
     {   auto * tc = new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 0);
         tc->neg_every = 8;              test_cases.emplace_back(tc); }   // derived bias -1 blocks
+    // QSA query-strip non-contiguous views: derived visibility, F16 4D mask view, F32 3D bias view
+    test_cases.emplace_back(new test_indexer_topk_strided(64, 256, 6, 2, 2, 4, 32, 0));
+    test_cases.emplace_back(new test_indexer_topk_strided(64, 256, 6, 2, 1, 4, 32, 1));
+    test_cases.emplace_back(new test_indexer_topk_strided(64, 256, 6, 2, 1, 4, 32, 2));
     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}));
     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {9, 9, 1280, 1}));
     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 2}));
