@@ -114,12 +114,15 @@ static __device__ __forceinline__ float indexer_score_norm_col(
 static constexpr int IDX_SCORE_BLOCK = 256;   // rms_norm geometry for ncols < 1024
 static constexpr int IDX_SCORE_WARP  = 32;    // wave32 (RDNA): mmvf's F32 vec reduce width
 
+static __global__ void indexer_score_kernel(
         const char   * __restrict__ K,       // raw cache [idx_dim, n_kv, n_stream]
         const int    * __restrict__ BLK,     // blk_cells [r*n_blocks, n_stream]
         const int32_t* __restrict__ POS,     // blk_pos [4*nrows]
         const float  * __restrict__ Q,       // q_rot [idx_dim, n_idx_h*n_tps, n_stream]
         const float  * __restrict__ W,       // norm weights [idx_dim]
+        const float  * __restrict__ B,       // per-block bias [n_blocks, n_tps, n_stream] (nullable: derived bias)
         float        * __restrict__ dst,     // [n_blocks, n_tps, n_stream]
+        const int    n_tps,                  // query tokens per stream (decode/verify band, <= 8)
         const int    idx_dim,                // 128
         const int    r,
         const float  rinv,
@@ -137,6 +140,16 @@ static constexpr int IDX_SCORE_WARP  = 32;    // wave32 (RDNA): mmvf's F32 vec r
         const int    ktype,
         const float  eps,
         const float  freq_scale, const float ext_factor, const float attn_factor,
+        const float  theta_scale, const float corr_v0, const float corr_v1,
+        const int    tail_only) {
+    // tail_only (derived cache present): grid (n, n_stream) walks only this stream's raw rows [lim, n_blocks)
+    // from the end; the derived rows are scored by indexer_score_derived_kernel.  Otherwise one block per row.
+    const int s_t   = tail_only ? (int) blockIdx.y : 0;
+    const int b_end = tail_only ? LIM[n_stream + s_t] : 0;
+    for (int b_t = tail_only ? n_blocks - 1 - (int) blockIdx.x : (int) blockIdx.x;
+         tail_only ? b_t >= b_end : b_t == (int) blockIdx.x;
+         b_t = tail_only ? b_t - (int) gridDim.x : -1) {
+    const int r0    = tail_only ? b_t + s_t * n_blocks : b_t;   // merged (block, stream) row
     const int s     = r0 / n_blocks;
     const int b     = r0 - s * n_blocks;
     const int tid   = threadIdx.x;
@@ -236,6 +249,14 @@ static constexpr int IDX_SCORE_WARP  = 32;    // wave32 (RDNA): mmvf's F32 vec r
 
     // the block vector is pooled/normed/rotated once and scored against every query token of the band;
     // token t's heads are columns [t*n_idx_h, (t+1)*n_idx_h) of the query (the per-op chain's q3 layout)
+    for (int t = 0; t < n_tps; ++t) {
+    const float * Qt = Q + ((int64_t) s * n_tps + t) * n_idx_h * idx_dim;
+    const int64_t o  = (int64_t) b + (int64_t) n_blocks * (t + (int64_t) n_tps * s);
+
+    // --- pass 4: per-block dot vs each query head (mmvf F32 vec kernel order) -------
+    // mmvf for ne00 == 128 on wave32: block of 64 threads, lane t owns float2 (2t,2t+1)
+    // of the src0 row, accumulating `acc += v*u` twice; then per-warp xor-tree reduce
+    // and the two 32-lane warp totals added.  Replicate exactly (idx_dim == 128).
     float psum[8] = {0.0f};
     if (tid < 64) {
         // scalar loads (values identical to mmvf's float2 path; no alignment constraint)
@@ -244,6 +265,8 @@ static constexpr int IDX_SCORE_WARP  = 32;    // wave32 (RDNA): mmvf's F32 vec r
         for (int h = 0; h < n_idx_h; ++h) {
             const int64_t qo = (int64_t) h * idx_dim + 2 * tid;
             float acc = 0.0f;
+            acc += xa * Qt[qo];
+            acc += xb * Qt[qo + 1];
             psum[h] = acc;
         }
     }
@@ -270,12 +293,92 @@ static constexpr int IDX_SCORE_WARP  = 32;    // wave32 (RDNA): mmvf's F32 vec r
     __syncthreads();
 
     // --- epilogue on thread 0: total = w0 + w1, relu, head sum in h order, + bias ---
+    if (tid == 0) {
         float acc = 0.0f;
         for (int h = 0; h < n_idx_h; ++h) {
             const float dot = psum[h] + w1[h];
             const float rv  = fmaxf(dot, 0.0f);
             acc = (h == 0) ? rv : acc + rv;
         }
+        if (B != nullptr) {
+            acc += B[o];
+        }
+        dst[o] = acc;
+    }
+    // w1 / the warp totals are reused by the next token
+    __syncthreads();
+    }
+    // smem (vec) is rewritten by the next row
+    __syncthreads();
+    }
+}
+
+// Derived rows (b < lim): the pool row is already pooled + normed + rotated, so all that is left is the dot
+// against each token's heads.  One WARP per row (8 rows per block) instead of a 256-thread block: lane l owns
+// float pairs l and l+32 -- exactly the pairs mmvf's warp 0 and warp 1 own -- so each partial, each xor-tree
+// reduce and the final w0 + w1 are the same operations in the same order as indexer_score_kernel's (byte-
+// identical).  The queries of the band are staged in shared memory once per block.
+static constexpr int IDX_DERIVED_ROWS = 8;   // warps (rows) per block
+
+static __global__ void indexer_score_derived_kernel(
+        const float  * __restrict__ Q,       // [idx_dim(128), n_idx_h*n_tps, n_stream]
+        const float  * __restrict__ B,       // [n_blocks, n_tps, n_stream] (nullable)
+        float        * __restrict__ dst,     // [n_blocks, n_tps, n_stream]
+        const char   * __restrict__ P,       // derived pool [128, n_blocks, n_stream]
+        const int    * __restrict__ LIM,     // [2*n_stream]
+        const int64_t nb0P, const int64_t nb1P, const int64_t nb2P,
+        const int    n_blocks, const int n_stream, const int n_tps, const int n_idx_h) {
+    extern __shared__ float qs[];             // [128 * n_idx_h * n_tps] of this stream
+    const int s    = blockIdx.y;
+    const int nq   = 128 * n_idx_h * n_tps;
+    const float * Qs = Q + (int64_t) s * nq;
+    for (int i = threadIdx.x; i < nq; i += blockDim.x) {
+        qs[i] = Qs[i];
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x % IDX_SCORE_WARP;
+    const int b    = blockIdx.x * IDX_DERIVED_ROWS + threadIdx.x / IDX_SCORE_WARP;
+    if (b >= LIM[n_stream + s]) {
+        return;                               // raw row (or past the end): indexer_score_kernel's tail pass
+    }
+    const char * row = P + (int64_t) s * nb2P + (int64_t) b * nb1P;
+    const float xa0 = *(const float *) (row + (int64_t) (2 * lane)      * nb0P);
+    const float xb0 = *(const float *) (row + (int64_t) (2 * lane + 1)  * nb0P);
+    const float xa1 = *(const float *) (row + (int64_t) (64 + 2 * lane)     * nb0P);
+    const float xb1 = *(const float *) (row + (int64_t) (64 + 2 * lane + 1) * nb0P);
+
+    for (int t = 0; t < n_tps; ++t) {
+        const float * Qt = qs + t * n_idx_h * 128;
+        float acc_out = 0.0f;
+        for (int h = 0; h < n_idx_h; ++h) {
+            const float * q = Qt + h * 128;
+            float a0 = 0.0f;
+            a0 += xa0 * q[2 * lane];
+            a0 += xb0 * q[2 * lane + 1];
+            float a1 = 0.0f;
+            a1 += xa1 * q[64 + 2 * lane];
+            a1 += xb1 * q[64 + 2 * lane + 1];
+#pragma unroll
+            for (int off = IDX_SCORE_WARP / 2; off > 0; off >>= 1) {
+                a0 += ggml_cuda_shfl_xor(a0, off, IDX_SCORE_WARP);
+                a1 += ggml_cuda_shfl_xor(a1, off, IDX_SCORE_WARP);
+            }
+            const float rv = fmaxf(a0 + a1, 0.0f);
+            acc_out = (h == 0) ? rv : acc_out + rv;
+        }
+        if (lane == 0) {
+            const int64_t o = (int64_t) b + (int64_t) n_blocks * (t + (int64_t) n_tps * s);
+            float acc = acc_out;
+            if (B != nullptr) {
+                acc += B[o];
+            }
+            dst[o] = acc;
+        }
+    }
+}
+
+// host: cache key type -> the kernel's ktype code (-1 = not supported by the fused path)
 static int indexer_score_ktype(ggml_type t) {
     switch (t) {
         case GGML_TYPE_F32:   return 0;
@@ -312,6 +415,7 @@ static void qsa_score_log(int id, const char * what, const ggml_tensor * dst, in
     }
 }
 
+static void ggml_cuda_indexer_score_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K   = dst->src[0];
     const ggml_tensor * BLK = dst->src[1];
     const ggml_tensor * POS = dst->src[2];
@@ -340,10 +444,16 @@ static void qsa_score_log(int id, const char * what, const ggml_tensor * dst, in
     const int idx_dim  = (int) K->ne[0];
     const int n_kv     = (int) K->ne[1];
     const int n_stream = (int) K->ne[2];
+    const int n_tps    = std::max(1, ggml_get_op_params_i32(dst, 15));
+    const int n_idx_h  = (int) Q->ne[1] / n_tps;
+
     GGML_ASSERT(idx_dim == 128);                       // dot geometry assumes 64 float2 pairs
     GGML_ASSERT(idx_dim < 1024);                       // 256-thread norm block
     GGML_ASSERT(r > 0);
     GGML_ASSERT(n_dims <= idx_dim && n_dims % 2 == 0);
+    GGML_ASSERT(B == nullptr || (B->ne[0] == dst->ne[0] && B->ne[1] == n_tps));
+    GGML_ASSERT(Q->ne[1] == (int64_t) n_idx_h * n_tps && dst->ne[1] == n_tps);
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_IMROPE);        // fused path targets the IMROPE model
     GGML_ASSERT(n_idx_h <= 8);                         // the mmvf F32 oracle's bound
 
     const int64_t n_cells = BLK->ne[0];
@@ -378,8 +488,26 @@ static void qsa_score_log(int id, const char * what, const ggml_tensor * dst, in
 
     cudaStream_t stream = ctx.stream();
     // GGML_CUDA_QSA_SCORE_WARP=0: the derived rows go through the 256-thread kernel too (A/B; byte-identical)
+    static const bool warp_rows = [] { const char * e = getenv("GGML_CUDA_QSA_SCORE_WARP"); return e == nullptr || atoi(e) != 0; }();
+    const bool split = P != nullptr && warp_rows;
+    qsa_score_log(0, "fused-score", dst, ktype, P == nullptr ? "full-read" : split ? "derived-cache warp-rows" : "derived-cache");
+    if (split) {
+        const dim3 dgrid((n_blocks + IDX_DERIVED_ROWS - 1) / IDX_DERIVED_ROWS, n_stream);
+        const size_t dsmem = (size_t) idx_dim * n_idx_h * n_tps * sizeof(float);
+        const ggml_cuda_kernel_launch_params dparams = {dgrid, dim3(IDX_DERIVED_ROWS * IDX_SCORE_WARP, 1, 1), dsmem, stream};
+        ggml_cuda_kernel_launch(indexer_score_derived_kernel, dparams,
+            (const float *) Q->data, B != nullptr ? (const float *) B->data : nullptr, (float *) dst->data,
+            (const char *) P->data, (const int *) LIM->data, P->nb[0], P->nb[1], P->nb[2],
+            n_blocks, n_stream, n_tps, n_idx_h);
+    }
+    // tail pass: a handful of raw rows per stream (the partial/spare block), walked from the end
+    const dim3 blocks_num = split ? dim3(std::min(n_blocks, 32), n_stream) : dim3(nrows);
+    const size_t smem = (idx_dim + 32 + 32) * sizeof(float);
     const ggml_cuda_kernel_launch_params launch_params = {blocks_num, dim3(IDX_SCORE_BLOCK, 1, 1), smem, stream};
+    ggml_cuda_kernel_launch(indexer_score_kernel, launch_params,
         (const char *) K->data, (const int *) BLK->data, (const int32_t *) POS->data,
+        (const float *) Q->data, (const float *) W->data, B != nullptr ? (const float *) B->data : nullptr,
+        (float *) dst->data, n_tps,
         idx_dim, r, 1.0f / (float) r, n_blocks, n_stream, nrows, n_idx_h, n_dims,
         mode == GGML_ROPE_TYPE_IMROPE ? 1 : 0,
         sect_v[0], sect_v[1], sect_v[2], sect_v[3],
@@ -388,6 +516,9 @@ static void qsa_score_log(int id, const char * what, const ggml_tensor * dst, in
         P != nullptr ? (const int *) LIM->data : nullptr,
         P != nullptr ? P->nb[0] : 4, P != nullptr ? P->nb[1] : (int64_t) idx_dim * 4,
         P != nullptr ? P->nb[2] : 0,
+        ktype, eps, freq_scale, ext_factor, attn_factor, theta_scale, corr_v[0], corr_v[1], split ? 1 : 0);
+}
+
 void ggml_cuda_indexer_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_indexer_score_impl(ctx, dst);
 }
@@ -449,6 +580,20 @@ static __global__ void indexer_fill_kernel(
 
     // grid-stride over the active (block, stream) rows: for the common single-stream case jump
     // straight into [from, lim) so incremental prefill/decode touches only newly completed blocks.
+    const int r0_begin = (n_stream == 1) ? max(0, RNG[0]) : 0;
+    const int r0_end   = (n_stream == 1) ? min(n_blocks, RNG[1]) : nrows;
+    for (int r0 = r0_begin + blockIdx.x; r0 < r0_end; r0 += gridDim.x) {
+        const int s   = (n_stream == 1) ? 0 : (r0 / n_blocks);
+        const int b   = (n_stream == 1) ? r0 : (r0 - s * n_blocks);
+
+        if (n_stream != 1) {
+            const int from = RNG[s];
+            const int lim  = RNG[n_stream + s];
+            if (b < from || b >= lim) {
+                continue;                        // not part of this step's completed range
+            }
+        }
+
     const char  * Ks = K + (int64_t) s * nb2K;
     const int   * blk_row = (const int *) ((const char *) BLK + (int64_t) s * nb1B) + (int64_t) r * b;
     const int32_t p0 = POS[r0];
@@ -534,6 +679,7 @@ static __global__ void indexer_fill_kernel(
     }
     // the next grid-stride iteration reuses the shared vec: make the writes visible first
     __syncthreads();
+    }   // end grid-stride loop
 }
 
 static void ggml_cuda_indexer_fill_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -567,6 +713,7 @@ static void ggml_cuda_indexer_fill_impl(ggml_backend_cuda_context & ctx, ggml_te
     GGML_ASSERT(idx_dim < 1024);                       // 256-thread norm block
     GGML_ASSERT(r > 0);
     GGML_ASSERT(n_dims <= idx_dim && n_dims % 2 == 0);
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_IMROPE);        // fused rope path targets the IMROPE model
     GGML_ASSERT(RNG->type == GGML_TYPE_I32 && RNG->ne[0] == 2 * n_stream);
 
     const int64_t n_cells = BLK->ne[0];
@@ -595,6 +742,7 @@ static void ggml_cuda_indexer_fill_impl(ggml_backend_cuda_context & ctx, ggml_te
     // a post-prefill backfill strides through the whole range with the same capped grid
     const int grid = std::min(nrows, 512);
     const dim3 blocks_num(grid);
+    const size_t smem = (idx_dim + 32) * sizeof(float);
     const ggml_cuda_kernel_launch_params launch_params = {blocks_num, dim3(IDX_SCORE_BLOCK, 1, 1), smem, stream};
     ggml_cuda_kernel_launch(indexer_fill_kernel, launch_params,
         (const char *) K->data, (const int *) BLK->data, (const int32_t *) POS->data,
@@ -676,9 +824,12 @@ int ggml_cuda_match_idx_relu_sum(const ggml_cgraph * g, int i, ggml_cuda_idx_rel
     if (H < 2 || H > 32 || nb < 64 || nt * ns < 64 || j + 1 >= g->n_nodes) {
         return 0;
     }
+    auto is_slice = [&](const ggml_tensor * v, int64_t h) {
         return v->op == GGML_OP_VIEW && v->view_src == relu && v->type == GGML_TYPE_F32 &&
                v->ne[0] == nb && v->ne[1] == nt && v->ne[2] == ns && v->ne[3] == 1 &&
                v->nb[0] == sizeof(float) && v->nb[1] == sc->nb[2] && v->nb[2] == sc->nb[3] &&
+               v->view_offs == (size_t) h * sc->nb[1];
+    };
     const ggml_tensor * cont = g->nodes[j + 1];
     if (!is_slice(g->nodes[j], 0) || cont->op != GGML_OP_CONT || cont->src[0] != g->nodes[j]) {
         return 0;

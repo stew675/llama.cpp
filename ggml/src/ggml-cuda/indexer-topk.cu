@@ -48,9 +48,26 @@ static __global__ void indexer_topk_radix_init(indexer_topk_radix_state * states
 // value(c) for row r: score[cell_blk(c, s), t, s] + bias(b, t, s) + additive(c, t, s)
 // the per-block bias is already folded into score unless extra.blk_idx is set, and the
 // per-cell additive is the mask (or the bias when blk_bias is off) unless extra.cell_pos is
+struct indexer_topk_extra {
+    const int * cell_pos;   // I32 [n_kv, n_col, n_stream], -1 for an empty or foreign cell
     const int * q_pos;      // I32 [n_tps, n_stream]
+    const int * q_col;      // I32 [n_tps, n_stream] -- this token's cell_pos column (null = 0)
     const int * blk_idx;    // I32 [n_blocks, n_stream], -1 incomplete, INT32_MAX for the spare
     const int * blk_tail;   // I32 [n_tps, n_stream]
+    int         n_col;      // sequences of the batch: a unified cache puts them all in one stream
+};
+
+// cell_pos row of a query: one column per DISTINCT SEQUENCE of the ubatch, because a unified cache
+// (`--kv-unified`) holds every sequence of the batch in one stream -- the cells of the token's own
+// sequence are a per-sequence property, and `q_col` names the token's column (null = one sequence).
+static __device__ __forceinline__ const int * indexer_topk_vis_row(
+        const indexer_topk_extra extra, int t, int s, int n_kv, int n_tps) {
+    const int col = extra.q_col != nullptr ? extra.q_col[t + s*n_tps] : 0;
+    return extra.cell_pos + col*n_kv + s*n_kv*extra.n_col;
+}
+
+// ordered key of a whole block when the additive is null: value = score[block] + derived bias.
+// every cell of the block shares it, so the histogram/gather evaluate it once per block.
 static __device__ __forceinline__ uint32_t indexer_topk_block_key(
         const float * __restrict__ score,
         const indexer_topk_extra extra,
@@ -86,6 +103,7 @@ static __device__ __forceinline__ float indexer_topk_value(
 
     if (extra.cell_pos != nullptr) {
         // same predicate as set_input_kq_mask_impl: empty, foreign and future cells are -inf
+        const int cp = indexer_topk_vis_row(extra, t, s, n_kv, n_tps)[c];
         return sc + (cp >= 0 && cp <= extra.q_pos[t + s*n_tps] ? 0.0f : -INFINITY);
     }
 
@@ -133,6 +151,8 @@ static __global__ void indexer_topk_radix_histogram(
     }
     __syncthreads();
 
+    const size_t histogram_offset =
+        ((size_t) row * blocks_per_row + row_block) * NBINS;
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
 
@@ -171,6 +191,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
     const int q    = extra.q_pos    != nullptr ? extra.q_pos[t + s*n_tps]    : 0;
     const int nskv = s*n_kv;
     // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
+    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
+
     const int chunk = (ncols + blocks_per_row - 1) / blocks_per_row;
     const int col0 = row_block * chunk;
     const int col1 = min(col0 + chunk, ncols);
@@ -190,6 +212,7 @@ static __global__ void indexer_topk_radix_histogram_grouped(
             }
             uint32_t key = cur_key;
             if (extra.cell_pos != nullptr) {
+                const int cp = cv_row[c];
                 if (cp < 0 || cp > q) {
                     key = key_inf;
                 }
@@ -201,6 +224,8 @@ static __global__ void indexer_topk_radix_histogram_grouped(
     }
     __syncthreads();
 
+    const size_t histogram_offset =
+        ((size_t) row * blocks_per_row + row_block) * NBINS;
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
 
@@ -220,6 +245,7 @@ static __global__ void indexer_topk_radix_select(
     for (int i = tid; i < NBINS; i += BLOCK_SIZE) {
         count = 0;
         for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
+            const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
             count += block_histograms[offset + i];
         }
         histogram[i] = count;
@@ -264,6 +290,9 @@ static __global__ void indexer_topk_hist_accum(
     const int row = idx / blocks_per_row;
     const int bin = threadIdx.x;
     const int sel = (int) ((states[row].prefix >> shift) & (NBINS - 1));
+    const int * hist = block_histograms + (size_t) idx * NBINS;
+
+    // coalesced read of the block's bins, summed with a warp shuffle reduction
     const int v = (bin > sel) ? hist[bin] : 0;
     __shared__ int warpsum[NBINS / 32];
     int s = v;
@@ -351,6 +380,7 @@ static __global__ void indexer_topk_write_blocks(
     const int col0  = b * chunk;
     const int col1  = min(col0 + chunk, ncols);
 
+    int * row_dst = dst + (size_t) row*k;
     const int g_base_b = g_base[row*blocks_per_row + b];
     const int e_base_b = e_base[row*blocks_per_row + b];
     const int rank = states[row].rank;
@@ -486,6 +516,7 @@ static __device__ __forceinline__ void indexer_topk_write_regular(
     const int B0    = col0 / r;
     const int B1    = (col1 + r - 1) / r;
 
+    int * row_dst = dst + (size_t) row*k;
     const int g_base_b = g_base[row*blocks_per_row + hb];
     const int e_base_b = e_base[row*blocks_per_row + hb];
     const int rank = states[row].rank;
@@ -657,6 +688,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
     const int col0  = b * chunk;
     const int col1  = min(col0 + chunk, ncols);
 
+    int * row_dst = dst + (size_t) row*k;
     const int g_base_b = g_base[row*blocks_per_row + b];
     const int e_base_b = e_base[row*blocks_per_row + b];
     const int rank = states[row].rank;
@@ -665,6 +697,8 @@ static __global__ void indexer_topk_write_blocks_grouped(
     const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
     const int nskv = s*n_kv;
     // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
+    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
+
     __shared__ int sg[BLOCK_SIZE], se[BLOCK_SIZE];
     __shared__ int carry_g, carry_e;
     if (tid == 0) { carry_g = 0; carry_e = 0; }
@@ -689,6 +723,7 @@ static __global__ void indexer_topk_write_blocks_grouped(
                 }
                 uint32_t key = cur_key;
                 if (extra.cell_pos != nullptr) {
+                    const int cp = cv_row[c];
                     if (cp < 0 || cp > q) {
                         key = key_inf;
                     }
@@ -787,6 +822,9 @@ static __global__ void indexer_topk_histogram_pass1(
     const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
     const int nskv = s*n_kv;
     // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
+    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
+    int * row_wvis = wvis + (size_t) row * n_blocks;
+
     if (reg != nullptr && reg->ok) {
         // regular layout - per block (see indexer_topk_regular_check); wvis is not written,
         // the block passes derive w analytically the same way
@@ -811,6 +849,7 @@ static __global__ void indexer_topk_histogram_pass1(
             atomicAdd(&histogram[(key_inf >> shift) & (NBINS - 1)], inv);
         }
         __syncthreads();
+        const size_t off = ((size_t) row * blocks_per_row + hb) * NBINS;
         block_histograms[off + tid] = histogram[tid];
         return;
     }
@@ -854,6 +893,7 @@ static __global__ void indexer_topk_histogram_pass1(
             }
             bool vis = true;
             if (extra.cell_pos != nullptr) {
+                const int cp = cv_row[c];
                 vis = (cp >= 0 && cp <= q);
             }
             if (vis) {
@@ -876,6 +916,7 @@ static __global__ void indexer_topk_histogram_pass1(
         atomicAdd(&histogram[inf_bin], inf_pending);
     }
     __syncthreads();
+    const size_t off = ((size_t) row * blocks_per_row + hb) * NBINS;
     block_histograms[off + tid] = histogram[tid];
 }
 
@@ -910,6 +951,8 @@ static __global__ void indexer_topk_histogram_blocks(
     const indexer_topk_radix_state state = states[row];
     const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
     const int nsblk = s*n_blocks;
+    const int * row_wvis = wvis + (size_t) row * n_blocks;
+
     const int B0 = hb * bchunk;
     const int B1 = min(B0 + bchunk, n_blocks);
     int mysum = 0;
@@ -953,6 +996,7 @@ static __global__ void indexer_topk_histogram_blocks(
         }
     }
     __syncthreads();
+    const size_t off = ((size_t) row * blocks_per_row + hb) * NBINS;
     block_histograms[off + tid] = histogram[tid];
 }
 
@@ -970,6 +1014,11 @@ static void indexer_topk_radix_cuda(
     const int blocks_per_row = std::min((ncols + 1023) / 1024, 8);
 
     ggml_cuda_pool_alloc<indexer_topk_radix_state> states_alloc(pool, nrows);
+    ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) nrows * blocks_per_row * NBINS);
+    ggml_cuda_pool_alloc<int> gc_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> ec_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> gb_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> eb_alloc(pool, (size_t) nrows * blocks_per_row);
     indexer_topk_radix_state * states = states_alloc.get();
     int * histograms = histograms_alloc.get();
     int * g_cnt  = gc_alloc.get();
@@ -978,6 +1027,8 @@ static void indexer_topk_radix_cuda(
     int * e_base = eb_alloc.get();
 
     indexer_topk_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
+    (void) cudaMemsetAsync(g_cnt, 0, (size_t) nrows * blocks_per_row * sizeof(int), stream);
+
     const dim3 row_grid(blocks_per_row * nrows);
     for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
         if (grouped) {
@@ -1032,6 +1083,9 @@ static __global__ void indexer_topk_count_cells_grouped(
         int ncols, int n_tps, int n_blocks, int n_kv,
         int blocks_per_row, int chunk, const indexer_topk_reg * __restrict__ reg) {
     constexpr int BLOCK_SIZE = 256;
+    if (reg != nullptr && reg->ok) {
+        return;   // block b's cells are [b*r, b*r+r), so the hist_accum counts already follow the gather ranges
+    }
     const int row = blockIdx.x / blocks_per_row;
     const int b   = blockIdx.x % blocks_per_row;
     const int tid = threadIdx.x;
@@ -1045,6 +1099,8 @@ static __global__ void indexer_topk_count_cells_grouped(
     const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
     const int nskv = s*n_kv;
     // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
+    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
+
     int lg = 0, le = 0;
     for (int c0 = col0 + tid*VEC; c0 < col1; c0 += BLOCK_SIZE*VEC) {
         int cur_b = -1;
@@ -1062,6 +1118,7 @@ static __global__ void indexer_topk_count_cells_grouped(
             }
             uint32_t key = cur_key;
             if (extra.cell_pos != nullptr) {
+                const int cp = cv_row[c];
                 if (cp < 0 || cp > q) {
                     key = key_inf;
                 }
@@ -1112,6 +1169,12 @@ static void indexer_topk_radix_cuda_blocks(
     const int n_cells = std::min(n_kv, n_blocks*r);
 
     ggml_cuda_pool_alloc<indexer_topk_radix_state> states_alloc(pool, nrows);
+    ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) nrows * blocks_per_row * NBINS);
+    ggml_cuda_pool_alloc<int> wvis_alloc(pool, (size_t) nrows * n_blocks);
+    ggml_cuda_pool_alloc<int> gc_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> ec_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> gb_alloc(pool, (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int> eb_alloc(pool, (size_t) nrows * blocks_per_row);
     indexer_topk_radix_state * states = states_alloc.get();
     int * histograms = histograms_alloc.get();
     int * wvis = wvis_alloc.get();
@@ -1128,6 +1191,7 @@ static void indexer_topk_radix_cuda_blocks(
     // kernel validates column 0 only -- so the fast path stays on the one-sequence layout it was
     // derived for, which is the prefill shape it exists for
     const bool reg_checked = reg_on && nrows == n_tps && extra.cell_pos != nullptr &&
+            extra.q_col == nullptr && extra.q_pos != nullptr && r > 0;
     if (reg_checked) {
         static indexer_topk_reg_census census;
         indexer_topk_reg * census_dev = (indexer_topk_reg_log_lv >= 1 && census.alloc()) ? census.dev : nullptr;
@@ -1138,6 +1202,10 @@ static void indexer_topk_radix_cuda_blocks(
     }
 
     indexer_topk_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
+    (void) cudaMemsetAsync(wvis,  0, (size_t) nrows * n_blocks * sizeof(int), stream);
+    (void) cudaMemsetAsync(g_cnt, 0, (size_t) nrows * blocks_per_row * sizeof(int), stream);
+
+    const dim3 row_grid((size_t) blocks_per_row * nrows);
     for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
         if (shift == 32 - RADIX_BITS) {
             indexer_topk_histogram_pass1<BLOCK_SIZE, RADIX_BITS, 4>
@@ -1180,15 +1248,21 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const ggml_tensor * blk_idx  = dst->src[5];
     const ggml_tensor * blk_tail = dst->src[6];
     const ggml_tensor * blk_cells = dst->src[7];
+    const ggml_tensor * q_col    = dst->src[8];   // per-token cell_pos column (null = one sequence)
     const float * score_d    = (const float *) score->data;
     const int   * cell_blk_d = (const int  *) cell_blk->data;
     int *         dst_d      = (int *) dst->data;
     cudaStream_t  stream     = ctx.stream();
 
+    const indexer_topk_extra extra = {
         cell_pos != nullptr ? (const int *) cell_pos->data : nullptr,
         q_pos    != nullptr ? (const int *) q_pos->data    : nullptr,
+        q_col    != nullptr ? (const int *) q_col->data    : nullptr,
         blk_idx  != nullptr ? (const int *) blk_idx->data  : nullptr,
         blk_tail != nullptr ? (const int *) blk_tail->data : nullptr,
+        cell_pos != nullptr ? (int) cell_pos->ne[1]         : 1,
+    };
+
     GGML_ASSERT(score->type == GGML_TYPE_F32);
     GGML_ASSERT(cell_blk->type == GGML_TYPE_I32);
     GGML_ASSERT(additive == nullptr || additive->type == GGML_TYPE_F16 || additive->type == GGML_TYPE_F32);
@@ -1199,6 +1273,8 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     GGML_ASSERT(cell_pos == nullptr || (ggml_is_contiguous(cell_pos) && ggml_is_contiguous(q_pos)));
     // q_col is the per-token sequence column into cell_pos; it is only present when the batch holds
     // more than one sequence, and then cell_pos must be too
+    GGML_ASSERT(q_col == nullptr || (cell_pos != nullptr && ggml_is_contiguous(q_col) &&
+            q_col->ne[0] == score->ne[1] && q_col->ne[1] == score->ne[2]));
     GGML_ASSERT(blk_idx  == nullptr || (ggml_is_contiguous(blk_idx)  && ggml_is_contiguous(blk_tail)));
     GGML_ASSERT(blk_cells == nullptr || blk_cells->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_contiguous(dst));

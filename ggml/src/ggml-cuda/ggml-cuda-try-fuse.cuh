@@ -35,8 +35,21 @@ struct ggml_cuda_gdn_gather_index {
         int  n_concat     = 0;
         // the rs_replay window gather: a GET_ROWS whose source (src[0]) roots at the gather.  It still sets other_reader
         // (the deferrals above stay as they were); other_nonwin: a non-view reader other than that GDN and the window gathers
+        int  win          = -1;
+        int  n_win        = 0;
+        bool other_nonwin = false;
+    };
+    // the non-view readers of a window gather (above): the window form's CONT (through its TRANSPOSE) and the tail store's
+    // CONCAT (through a VIEW, its src[0])
+    struct win_info {
+        int  cont     = -1;
+        int  n_cont   = 0;
+        int  concat   = -1;
+        int  n_concat = 0;
+        bool other    = false;
     };
     std::unordered_map<const ggml_tensor *, gather_info>      gathers; // keyed by the candidate GET_ROWS
+    std::unordered_map<const ggml_tensor *, win_info>         wins;    // keyed by the window GET_ROWS
     std::unordered_map<const ggml_tensor *, std::vector<int>> writers; // cache root -> non-view nodes rooted at it
     bool built = false;
 };

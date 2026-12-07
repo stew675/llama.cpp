@@ -32,7 +32,8 @@ static inline bool ggml_match_moe_weighted_reduction(
         int node_idx,
         ggml_moe_weighted_reduction_match & match) {
     const ggml_tensor * first = cgraph->nodes[node_idx];
-    if (first->op != GGML_OP_MUL || first->type != GGML_TYPE_F32 || !ggml_is_contiguous(first)) {
+    if (first->op != GGML_OP_MUL || (first->type != GGML_TYPE_F32 && first->type != GGML_TYPE_BF16) ||
+            !ggml_is_contiguous(first)) {
         return false;
     }
 
@@ -42,7 +43,7 @@ static inline bool ggml_match_moe_weighted_reduction(
                 tensor->ne[1] == mul->ne[1] && tensor->ne[2] == mul->ne[2] && tensor->ne[3] == mul->ne[3];
         };
         auto is_experts = [mul](const ggml_tensor * tensor) {
-            return tensor && tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor) &&
+            return tensor && tensor->type == mul->type && ggml_is_contiguous(tensor) &&
                 ggml_are_same_shape(tensor, mul);
         };
 
@@ -69,7 +70,7 @@ static inline bool ggml_match_moe_weighted_reduction(
     //   (experts * expert_scale) * router_weight
     //   experts * router_weight
     // The matcher does not depend on the model or quantization type.
-    if (node_idx + 1 < cgraph->n_nodes) {
+    if (first->type == GGML_TYPE_F32 && node_idx + 1 < cgraph->n_nodes) {
         const ggml_tensor * second = cgraph->nodes[node_idx + 1];
         const ggml_tensor * scaled = nullptr;
         const ggml_tensor * route  = nullptr;
@@ -116,7 +117,7 @@ static inline bool ggml_match_moe_weighted_reduction(
         if (candidate->op == GGML_OP_VIEW) {
             const int expert = (int) views.size();
             if (expert >= n_expert_used || candidate->src[0] != weighted || candidate->view_src != weighted ||
-                    candidate->type != GGML_TYPE_F32 || candidate->ne[0] != weighted->ne[0] ||
+                    candidate->type != weighted->type || candidate->ne[0] != weighted->ne[0] ||
                     candidate->ne[1] != n_tokens || candidate->ne[2] != 1 || candidate->ne[3] != 1 ||
                     candidate->nb[0] != weighted->nb[0] || candidate->nb[1] != weighted->nb[2] ||
                     candidate->view_offs != (size_t) expert * weighted->nb[1]) {
@@ -126,10 +127,12 @@ static inline bool ggml_match_moe_weighted_reduction(
             continue;
         }
 
+        if (candidate->op != GGML_OP_ADD || views.size() < 2 || n_adds + 1 >= (int) views.size()) {
             return false;
+        }
         const ggml_tensor * lhs = n_adds == 0 ? views[0] : previous;
         const ggml_tensor * rhs = views[n_adds + 1];
-        if (candidate->src[0] != lhs || candidate->src[1] != rhs || candidate->type != GGML_TYPE_F32) {
+        if (candidate->src[0] != lhs || candidate->src[1] != rhs || candidate->type != weighted->type) {
             return false;
         }
         previous = candidate;

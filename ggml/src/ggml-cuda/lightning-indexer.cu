@@ -4,6 +4,7 @@
 #include "common-reduce.cuh"
 #include "common-math.cuh"
 #include "lightning-indexer.cuh"
+#include "ggml-ext.h"
 #include "mma.cuh"
 #include "fattn-vec-quant.cuh"
 #include "convert.cuh"
@@ -781,12 +782,14 @@ static bool ggml_cuda_lightning_indexer_generic_supported(int device, const ggml
 // sum_h relu(q_h . k) * w_h + mask in one WMMA pass (weights all-ones / mask zero reproduces the
 // chain), which is the fused op the QSA prefill scorer wants.
 struct indexer_layout {
+    size_t q1, q2, q3, k2, k3, w1, w3, m1, m3, d1, d3;
     int nq, nk, nm;
 };
 
 template <typename K>
 __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
         const char * q, const char * k, const char * w, const char * mask,
+        const int * cell_pos, const int * tok_lo, const int * tok_hi,
         char * dst, indexer_layout s) {
 #if defined(AMD_WMMA_AVAILABLE) && (defined(RDNA3) || defined(RDNA4))
     using namespace ggml_cuda_mma;
@@ -806,6 +809,7 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
         const int row=i/128,col=4*(i%128),token=qfirst+row;
         float4 value=make_float4(0,0,0,0);
         if(token<s.nq) {
+            const float * src=(const float *)(q+size_t(stream)*s.q3+size_t(token)*s.q2+size_t(col/128)*s.q1);
             const int d=col%128;
             value=make_float4(src[d],src[d+1],src[d+2],src[d+3]);
         }
@@ -820,7 +824,17 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
             const int key=kfirst+warp*16+AB::get_i(l),d=part*16+2*AB::get_j(l);
             float2 value=make_float2(0,0);
             if(key<s.nk) {
-                value=make_float2(float(src[d]),float(src[d+1]));
+                const char * row=k+size_t(stream)*s.k3+size_t(key)*s.k2;
+                if constexpr(std::is_same_v<K,block_q8_0>) {
+                    // d is even, so the pair is one aligned 16-bit load
+                    const block_q8_0 & b=((const block_q8_0 *)row)[d/QK8_0];
+                    const int v=*(const int16_t *)(b.qs+d%QK8_0);
+                    const float scale=float(*(const half *)&b.d);
+                    value=make_float2(float(int8_t(v))*scale,float(v>>8)*scale);
+                } else {
+                    const K * src=(const K *)row;
+                    value=make_float2(float(src[d]),float(src[d+1]));
+                }
             }
             keys[part].x[l]=__float22half2_rn(value);
         }
@@ -846,10 +860,19 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
     for(int l=0;l<C::ne;++l) {
         const int token=qfirst+C::get_i(l),key=kfirst+warp*16+C::get_j(l);
         if(token<s.nq && key<s.nk) {
+            const float * wr=(const float *)(w+size_t(stream)*s.w3+size_t(token)*s.w1);
             float value=0.0f;
 #pragma unroll
             for(int head=0;head<4;++head) value+=fmaxf(acc[head].x[l],0.0f)*wr[head];
-            out[key]=value+float(mr[key]);
+            if(cell_pos) {
+                const int p=cell_pos[key];
+                if(p < tok_lo[token] || p > tok_hi[token]) value=-INFINITY;
+            } else {
+                const half * mr=(const half *)(mask+size_t(stream%s.nm)*s.m3+size_t(token)*s.m1);
+                value+=float(mr[key]);
+            }
+            float * out=(float *)(dst+size_t(stream)*s.d3+size_t(token)*s.d1);
+            out[key]=value;
         }
     }
 #else
@@ -857,17 +880,338 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
 #endif
 }
 
-// The 4-head WMMA kernel is the RDNA3_5 (gfx1151) shipped arm.  RDNA3_0 (gfx1100) shares the gfx11
-// WMMA builtin, so the kernel compiles there; it is gated OPT-IN via
-// GGML_CUDA_LIGHTNING_INDEXER4_GFX1100 until a gfx1151 session A/Bs qwen4exp prefill end-to-end.
-// RDNA4 (gfx1201) uses the same ggml_cuda_mma tile abstraction but the gfx12 fragment layout
+// RDNA4 arms of the kernel above, bit-identical to it: every score is the same chain of WMMAs (parts 0..7 of one
+// head), relu, head sum and mask add, only the tile a (token, head) row lands in and the memory accesses differ.
+//   qsa_indexer_gfx12_batch: a warp keeps KT tiles of 16 keys in registers and walks TT tiles of 16 tokens
+//   qsa_indexer_gfx12_pack:  at most 16 tokens, a WMMA tile holds 4 tokens x 4 heads, no shared memory
+#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+using qsa_ab=ggml_cuda_mma::tile<16,8,half2,ggml_cuda_mma::DATA_LAYOUT_I_MAJOR>;
+using qsa_c =ggml_cuda_mma::tile<16,16,float,ggml_cuda_mma::DATA_LAYOUT_J_MAJOR>;
+
+// one lane's share of a 16 key tile: the 8 dims part*16+8*(lane/16).. of key lane%16 for the 8 parts, kept as loaded
+template <typename K> struct qsa_key_raw {
+    uint4 x[8*sizeof(K)/2];
+    __device__ __forceinline__ void load(const char * row,int seg) {
+#pragma unroll
+        for(int i=0;i<8;++i) {
+#pragma unroll
+            for(int j=0;j<int(sizeof(K)/2);++j) x[i*(sizeof(K)/2)+j]=*(const uint4 *)(row+(i*16+seg*8)*sizeof(K)+j*16);
+        }
+    }
+    __device__ __forceinline__ void get(int part,qsa_ab & t) const {
+        if constexpr(std::is_same_v<K,half>) {
+            reinterpret_cast<uint4 &>(t.x[0])=x[part];
+        } else {
+            const float4 a=reinterpret_cast<const float4 &>(x[2*part]),b=reinterpret_cast<const float4 &>(x[2*part+1]);
+            t.x[0]=__float22half2_rn(make_float2(a.x,a.y));
+            t.x[1]=__float22half2_rn(make_float2(a.z,a.w));
+            t.x[2]=__float22half2_rn(make_float2(b.x,b.y));
+            t.x[3]=__float22half2_rn(make_float2(b.z,b.w));
+        }
+    }
+};
+template <> struct qsa_key_raw<block_q8_0> {
+    uint2 x[8];
+    half d[4];
+    __device__ __forceinline__ void load(const char * row,int seg) {
+#pragma unroll
+        for(int b=0;b<4;++b) {
+            const char * p=row+b*sizeof(block_q8_0);
+            d[b]=*(const half *)p;
+            x[2*b  ]=*(const uint2 *)(p+2+seg*8);
+            x[2*b+1]=*(const uint2 *)(p+2+seg*8+16);
+        }
+    }
+    __device__ __forceinline__ void get(int part,qsa_ab & t) const {
+        const float scale=float(d[part/2]);
+        const int v[2]={int(x[part].x),int(x[part].y)};
+#pragma unroll
+        for(int i=0;i<4;++i) {
+            const int s=v[i/2]>>(16*(i%2));
+            t.x[i]=__float22half2_rn(make_float2(float(int8_t(s))*scale,float(int8_t(s>>8))*scale));
+        }
+    }
+};
+
+// 8 mask values (read once, so loaded with the non-temporal hint) or 4 scores
+using qsa_u4=unsigned __attribute__((ext_vector_type(4)));
+
+// stores a lane's 8 scores of 4 key tiles (64 bytes apart) back to back, as regular data for the near caches and
+// non-temporal for the far one: the kernel never reads them again. A cache hint only, 2.40 instead of 2.46 ms for 1024
+// tokens x 221184 keys. In assembly as no builtin emits it: __builtin_nontemporal_store is TH_STORE_NT, 3.28 ms
+static __device__ __forceinline__ void qsa_store_scores(char * out,const qsa_u4 (&r)[4][2]) {
+    __asm__ volatile(
+        "s_clause 0x7\n\t"
+        "global_store_b128 %0, %1, off offset:0 th:TH_STORE_RT_NT\n\t"
+        "global_store_b128 %0, %2, off offset:16 th:TH_STORE_RT_NT\n\t"
+        "global_store_b128 %0, %3, off offset:64 th:TH_STORE_RT_NT\n\t"
+        "global_store_b128 %0, %4, off offset:80 th:TH_STORE_RT_NT\n\t"
+        "global_store_b128 %0, %5, off offset:128 th:TH_STORE_RT_NT\n\t"
+        "global_store_b128 %0, %6, off offset:144 th:TH_STORE_RT_NT\n\t"
+        "global_store_b128 %0, %7, off offset:192 th:TH_STORE_RT_NT\n\t"
+        "global_store_b128 %0, %8, off offset:208 th:TH_STORE_RT_NT"
+        ::"v"(out),"v"(r[0][0]),"v"(r[0][1]),"v"(r[1][0]),"v"(r[1][1]),"v"(r[2][0]),"v"(r[2][1]),"v"(r[3][0]),"v"(r[3][1]):"memory");
+}
+
+// orders shared memory only, global loads and stores stay in flight
+static __device__ __forceinline__ void qsa_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE,"workgroup","local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"workgroup","local");
+}
+#endif
+
+// DERIVED: no mask, a key is visible to a token when tok_lo <= cell_pos <= tok_hi (one stream)
+template <typename K,int W,int KT,int TT,bool DERIVED>
+__global__ __launch_bounds__(W*32) void qsa_indexer_gfx12_batch(
+        const char * q, const char * k, const char * w, const char * mask,
+        const int * cell_pos, const int * tok_lo, const int * tok_hi,
+        char * dst, indexer_layout s) {
+#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+    static_assert(W>=4 && 32%W==0); // a warp stages query parts of one head
+    static_assert(KT==4);           // qsa_store_scores
+    constexpr int HPW=32/W;
+    // the warp index is the same for the whole wave: in a scalar register all tile addresses are scalar too
+    const int warp=__builtin_amdgcn_readfirstlane(threadIdx.y),lane=threadIdx.x,row=lane%16,seg=lane/16;
+    const int kfirst=(int(blockIdx.y)*W+warp)*KT*16,stream=blockIdx.z;
+    const int tfirst=int(blockIdx.x)*TT*16,tlast=min(tfirst+TT*16,s.nq);
+    const bool kfull=kfirst+KT*16<=s.nk;
+    q+=size_t(stream)*s.q3; k+=size_t(stream)*s.k3; w+=size_t(stream)*s.w3;
+    if constexpr(!DERIVED) mask+=size_t(stream%s.nm)*s.m3+size_t(kfirst)*sizeof(half);
+    dst+=size_t(stream)*s.d3+size_t(kfirst)*sizeof(float);
+
+    // [head*8+part][lane]: a lane's query fragment is one aligned 16 byte load
+    __shared__ uint4 query_tile[32][32];
+
+    // rows past the last key or token repeat it, their scores are never stored
+    qsa_ab keys[KT][8];
+    {
+        qsa_key_raw<K> raw[KT];
+#pragma unroll
+        for(int t=0;t<KT;++t) raw[t].load(k+size_t(min(kfirst+t*16+row,s.nk-1))*s.k2,seg);
+#pragma unroll
+        for(int t=0;t<KT;++t) {
+#pragma unroll
+            for(int part=0;part<8;++part) raw[t].get(part,keys[t][part]);
+        }
+    }
+
+    // A = keys, B = queries of one head: a lane holds the scores of keys 8*seg.. (8 in a row) for token row
+    for(int t0=tfirst;t0<tlast;t0+=16) {
+        const int rowc=t0+16<=s.nq?row:min(row,s.nq-1-t0);
+        const char * msrc=DERIVED?nullptr:mask+size_t(t0)*s.m1+(size_t(rowc)*s.m1+size_t(seg*16));
+        const int lo=DERIVED?tok_lo[t0+rowc]:0,hi=DERIVED?tok_hi[t0+rowc]:0;
+        const char * qsrc=q+size_t(t0)*s.q2+size_t(warp*HPW/8)*s.q1+size_t(warp*HPW%8*64)+(size_t(rowc)*s.q2+size_t(seg*32));
+        float4 qraw[HPW][2];
+#pragma unroll
+        for(int i=0;i<HPW;++i) {
+            qraw[i][0]=*(const float4 *)(qsrc+i*64);
+            qraw[i][1]=*(const float4 *)(qsrc+i*64+16);
+        }
+        const auto visible=[&](const int pos) { return pos>=lo && pos<=hi ? 0.0f : -INFINITY; };
+        const float4 wv=*(const float4 *)(w+size_t(t0)*s.w1+size_t(rowc)*s.w1);
+
+        // every warp is done with the previous query tile
+        if(t0>tfirst) qsa_lds_barrier();
+#pragma unroll
+        for(int i=0;i<HPW;++i) {
+            const float4 a=qraw[i][0],b=qraw[i][1];
+            const half2 h[4]={__float22half2_rn(make_float2(a.x,a.y)),__float22half2_rn(make_float2(a.z,a.w)),
+                              __float22half2_rn(make_float2(b.x,b.y)),__float22half2_rn(make_float2(b.z,b.w))};
+            query_tile[warp*HPW+i][lane]=reinterpret_cast<const uint4 &>(h[0]);
+        }
+        qsa_lds_barrier();
+
+        uint4 mraw[KT];
+        int4 praw[KT][2];
+        float value[KT][8];
+#pragma unroll
+        for(int t=0;t<KT;++t) {
+#pragma unroll
+            for(int l=0;l<8;++l) value[t][l]=0.0f;
+        }
+#pragma unroll
+        for(int head=0;head<4;++head) {
+            // only needed after the last head: loaded here they overlap the products (measured best of 10 positions)
+            if(head==1 && kfull) {
+#pragma unroll
+                for(int t=0;t<KT;++t) {
+                    if constexpr(DERIVED) {
+                        praw[t][0]=*(const int4 *)(cell_pos+kfirst+t*16+seg*8);
+                        praw[t][1]=*(const int4 *)(cell_pos+kfirst+t*16+seg*8+4);
+                        continue;
+                    }
+                    const qsa_u4 z=__builtin_nontemporal_load((const qsa_u4 *)(msrc+t*32));
+                    mraw[t]=make_uint4(z.x,z.y,z.z,z.w);
+                }
+            }
+            qsa_c acc[KT];
+#pragma unroll
+            for(int t=0;t<KT;++t) {
+#pragma unroll
+                for(int l=0;l<8;++l) acc[t].x[l]=0.0f;
+            }
+#pragma unroll
+            for(int part=0;part<8;++part) {
+                qsa_ab query;
+                reinterpret_cast<uint4 &>(query.x[0])=query_tile[head*8+part][lane];
+#pragma unroll
+                for(int t=0;t<KT;++t) ggml_cuda_mma::mma(acc[t],keys[t][part],query);
+            }
+            const float hw=head==0?wv.x:head==1?wv.y:head==2?wv.z:wv.w;
+#pragma unroll
+            for(int t=0;t<KT;++t) {
+#pragma unroll
+                for(int l=0;l<8;++l) {
+                    value[t][l]+=fmaxf(acc[t].x[l],0.0f)*hw;
+                    // ends the live range of the accumulator here: the compiler would keep all four heads
+                    __asm__ volatile("":"+v"(value[t][l]));
+                }
+            }
+        }
+        if(t0+row<s.nq) {
+            char * out=dst+size_t(t0)*s.d1+(size_t(row)*s.d1+size_t(seg*32));
+            if(kfull) {
+                qsa_u4 r[KT][2];
+#pragma unroll
+                for(int t=0;t<KT;++t) {
+#pragma unroll
+                    for(int l=0;l<8;++l) reinterpret_cast<float *>(&r[t][0])[l]=value[t][l]+(DERIVED?visible(((const int *)&praw[t][0])[l]):float(((const half *)&mraw[t])[l]));
+                }
+                qsa_store_scores(out,r);
+            } else {
+#pragma unroll
+                for(int t=0;t<KT;++t) {
+#pragma unroll
+                    for(int l=0;l<8;++l) {
+                        const int key=kfirst+t*16+seg*8+l;
+                        if(key<s.nk) ((float *)(out+t*64))[l]=value[t][l]+(DERIVED?visible(cell_pos[key]):float(((const half *)(msrc+t*32))[l]));
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q,k,w,mask,cell_pos,tok_lo,tok_hi,dst,s);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <typename K,int W,int KT>
+__global__ __launch_bounds__(W*32) void qsa_indexer_gfx12_pack(
+        const char * q, const char * k, const char * w, const char * mask,
+        char * dst, indexer_layout s) {
+#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+    const int warp=threadIdx.y,lane=threadIdx.x,row=lane%16,seg=lane/16;
+    const bool one=s.nq<=4; // the grid has the keys in x, otherwise the token packs, see the launch
+    const int kfirst=(int(one?blockIdx.x:blockIdx.y)*W+warp)*KT*16,tfirst=one?0:int(blockIdx.x)*4,stream=blockIdx.z;
+    if(kfirst>=s.nk) return;
+    q+=size_t(stream)*s.q3; k+=size_t(stream)*s.k3; w+=size_t(stream)*s.w3;
+    mask+=size_t(stream%s.nm)*s.m3; dst+=size_t(stream)*s.d3;
+
+    // WMMA row 4*token+head; rows past the last key or token repeat it, their scores are never stored
+    float4 qraw[8][2],wr[2];
+    qsa_key_raw<K> raw[KT];
+    half mraw[KT][2];
+#pragma unroll
+    for(int t=0;t<KT;++t) raw[t].load(k+size_t(min(kfirst+t*16+row,s.nk-1))*s.k2,seg);
+    const char * qrow=q+size_t(min(tfirst+row/4,s.nq-1))*s.q2+size_t(row%4)*s.q1+size_t(seg*32);
+#pragma unroll
+    for(int part=0;part<8;++part) {
+        qraw[part][0]=*(const float4 *)(qrow+part*64);
+        qraw[part][1]=*(const float4 *)(qrow+part*64+16);
+    }
+#pragma unroll
+    for(int i=0;i<2;++i) {
+        const int token=min(tfirst+seg*2+i,s.nq-1);
+        wr[i]=*(const float4 *)(w+size_t(token)*s.w1);
+#pragma unroll
+        for(int t=0;t<KT;++t) mraw[t][i]=((const half *)(mask+size_t(token)*s.m1))[min(kfirst+t*16+row,s.nk-1)];
+    }
+
+    qsa_c acc[KT];
+#pragma unroll
+    for(int t=0;t<KT;++t) {
+#pragma unroll
+        for(int l=0;l<8;++l) acc[t].x[l]=0.0f;
+    }
+#pragma unroll
+    for(int part=0;part<8;++part) {
+        const float4 a=qraw[part][0],b=qraw[part][1];
+        qsa_ab query;
+        query.x[0]=__float22half2_rn(make_float2(a.x,a.y));
+        query.x[1]=__float22half2_rn(make_float2(a.z,a.w));
+        query.x[2]=__float22half2_rn(make_float2(b.x,b.y));
+        query.x[3]=__float22half2_rn(make_float2(b.z,b.w));
+#pragma unroll
+        for(int t=0;t<KT;++t) {
+            qsa_ab key;
+            raw[t].get(part,key);
+            ggml_cuda_mma::mma(acc[t],query,key);
+        }
+    }
+#pragma unroll
+    for(int t=0;t<KT;++t) {
+        const int key=kfirst+t*16+row;
+#pragma unroll
+        for(int i=0;i<2;++i) {
+            const int token=tfirst+seg*2+i;
+            const float hw[4]={wr[i].x,wr[i].y,wr[i].z,wr[i].w};
+            float value=0.0f;
+#pragma unroll
+            for(int head=0;head<4;++head) value+=fmaxf(acc[t].x[4*i+head],0.0f)*hw[head];
+            if(token<s.nq && key<s.nk) ((float *)(dst+size_t(token)*s.d1))[key]=value+float(mraw[t][i]);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q,k,w,mask,dst,s);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <typename K>
+static void qsa_indexer_gfx12_launch(ggml_backend_cuda_context & ctx,const ggml_tensor * dst,const indexer_layout & s) {
+    const char * q=(const char *)dst->src[0]->data, * k=(const char *)dst->src[1]->data;
+    const ggml_tensor * mask=dst->src[3];
+    const char * w=(const char *)dst->src[2]->data, * m=mask?(const char *)mask->data:nullptr;
+    const int ns=int(dst->src[0]->ne[3]);
+    // the token index runs first in both grids: blocks that share their keys run together and find them in the cache
+    if(mask && s.nq<=16) {
+        constexpr int W=1,KT=2;
+        const int nkb=(s.nk+W*KT*16-1)/(W*KT*16);
+        const dim3 grid(s.nq<=4?nkb:(s.nq+3)/4,s.nq<=4?1:nkb,ns),block(32,W);
+        // 10.5 KB of shared memory per block, not used: it caps a WGP at 12 waves. The registers allow four
+        // times as many, but these spread the DRAM accesses and are slower
+        ggml_cuda_kernel_launch_params launch(grid,block,10752,ctx.stream());
+        ggml_cuda_kernel_launch(qsa_indexer_gfx12_pack<K,W,KT>,launch,q,k,w,m,(char *)dst->data,s);
+    } else {
+        constexpr int W=8,KT=4,TT=32;
+        const dim3 grid((s.nq+TT*16-1)/(TT*16),(s.nk+W*KT*16-1)/(W*KT*16),ns),block(32,W);
+        ggml_cuda_kernel_launch_params launch(grid,block,0,ctx.stream());
+        if(mask) {
+            ggml_cuda_kernel_launch(qsa_indexer_gfx12_batch<K,W,KT,TT,false>,launch,q,k,w,m,
+                (const int *)nullptr,(const int *)nullptr,(const int *)nullptr,(char *)dst->data,s);
+        } else {
+            ggml_cuda_kernel_launch(qsa_indexer_gfx12_batch<K,W,KT,TT,true>,launch,q,k,w,m,
+                (const int *)dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS]->data,
+                (const int *)dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO]->data,
+                (const int *)dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI]->data,(char *)dst->data,s);
+        }
+    }
+}
+
+// The 4-head WMMA kernel is default ON for RDNA3_5 (gfx1151), RDNA3_0 (gfx1100) and RDNA4
+// (gfx1201).  RDNA3_0 shares the gfx11 WMMA builtin and its gfx11 WMMA4 keyreg arm gained the
+// derived-mask visibility branch and Q8_0 keys; GGML_CUDA_LIGHTNING_INDEXER4_GFX1100=0 restores
+// the pre-flip gfx1100 fallback (kill switch).
+// RDNA4 uses the same ggml_cuda_mma tile abstraction but the gfx12 fragment layout
 // (DATA_LAYOUT_I_MAJOR A/B instead of the gfx11 MIRRORED one) -- ported 2026-09-23, default ON;
 // GGML_CUDA_LIGHTNING_INDEXER4_GFX1201=0 forces the generic vec fallback for an A/B.
 static bool indexer4_arch_enabled(int cc) {
     if (GGML_CUDA_CC_IS_RDNA3_5(cc)) { return true; }
     if (GGML_CUDA_CC_IS_RDNA3_0(cc)) {
         static const int v = getenv("GGML_CUDA_LIGHTNING_INDEXER4_GFX1100")
-            ? atoi(getenv("GGML_CUDA_LIGHTNING_INDEXER4_GFX1100")) : 0;
+            ? atoi(getenv("GGML_CUDA_LIGHTNING_INDEXER4_GFX1100")) : 1;
         return v != 0;
     }
     if (GGML_CUDA_CC_IS_RDNA4(cc)) {
@@ -880,15 +1224,31 @@ static bool indexer4_arch_enabled(int cc) {
 
 static bool supports_indexer4(int device, const ggml_tensor * dst) {
     const auto * q=dst->src[0], * k=dst->src[1], * w=dst->src[2], * m=dst->src[3];
-    if (!q || !k || !w || !m || !indexer4_arch_enabled(ggml_cuda_info().devices[device].cc)) { return false; }
-    if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16) ||
-            w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32 ||
+    if (!q || !k || !w || !indexer4_arch_enabled(ggml_cuda_info().devices[device].cc)) { return false; }
+    if (!m) {
+        // the mask as cell positions and visible ranges: RDNA4 gfx12 kernels and the gfx11 WMMA4 kernel, one stream
+        const auto * cp=dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS];
+        const auto * lo=dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO], * hi=dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI];
+        if (!cp || !lo || !hi || (!GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc) && !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc)) || q->ne[3] != 1 ||
+                cp->type != GGML_TYPE_I32 || lo->type != GGML_TYPE_I32 || hi->type != GGML_TYPE_I32 ||
+                !ggml_is_contiguous(cp) || !ggml_is_contiguous(lo) || !ggml_is_contiguous(hi) ||
+                ggml_nelements(cp) != k->ne[2] || ggml_nelements(lo) != q->ne[2] || ggml_nelements(hi) != q->ne[2]) { return false; }
+    }
+    // Q8_0 keys: RDNA4 (measured on gfx1201) and RDNA3 (gfx11 WMMA4 keyreg block_q8_0 arm);
+    // GGML_CUDA_LIGHTNING_INDEXER4_Q8=0: the generic kernel
+    static const bool q8_keys = [] { const char * e = getenv("GGML_CUDA_LIGHTNING_INDEXER4_Q8"); return e == nullptr || atoi(e) != 0; }();
+    const bool k_q8 = q8_keys && k->type == GGML_TYPE_Q8_0 &&
+            (GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc) || GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc));
+    if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16 && !k_q8) ||
+            w->type != GGML_TYPE_F32 || (m && m->type != GGML_TYPE_F16) || dst->type != GGML_TYPE_F32 ||
             q->ne[0] != 128 || q->ne[1] != 4 || k->ne[0] != 128 || k->ne[1] != 1 ||
             q->ne[2] < 1 || q->ne[2] > 262140 || q->ne[3] > 65535 || k->ne[2] > INT_MAX ||
             q->ne[3] != k->ne[3] || w->ne[0] != 4 || w->ne[1] != q->ne[2] ||
-            w->ne[2] != 1 || w->ne[3] != q->ne[3] || m->ne[0] != k->ne[2] ||
-            m->ne[1] != q->ne[2] || m->ne[2] != 1 || m->ne[3] < 1 || q->ne[3] % m->ne[3] != 0) { return false; }
+            w->ne[2] != 1 || w->ne[3] != q->ne[3] || (m && (m->ne[0] != k->ne[2] ||
+            m->ne[1] != q->ne[2] || m->ne[2] != 1 || m->ne[3] < 1 || q->ne[3] % m->ne[3] != 0))) { return false; }
     for (const auto * t : {q, k, w, m, dst}) {
+        if (!t) { continue; }
+        const size_t ts=ggml_type_size(t->type);
         if (t->nb[0] != ts) { return false; }
         for (int j=1;j<4;++j) { if (t->nb[j]%ts != 0) { return false; } }
     }
@@ -902,13 +1262,30 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
     const auto * q=dst->src[0], * k=dst->src[1], * w=dst->src[2], * m=dst->src[3];
     indexer_layout s{q->nb[1],q->nb[2],q->nb[3],k->nb[2],k->nb[3],w->nb[1],w->nb[3],
-        m->nb[1],m->nb[3],dst->nb[1],dst->nb[3],int(q->ne[2]),int(k->ne[2]),int(m->ne[3])};
+        m?m->nb[1]:0,m?m->nb[3]:0,dst->nb[1],dst->nb[3],int(q->ne[2]),int(k->ne[2]),m?int(m->ne[3]):1};
+    if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) {
+        if (k->type==GGML_TYPE_F32) {
+            qsa_indexer_gfx12_launch<float>(ctx,dst,s);
+        } else if (k->type==GGML_TYPE_Q8_0) {
+            qsa_indexer_gfx12_launch<block_q8_0>(ctx,dst,s);
+        } else {
+            qsa_indexer_gfx12_launch<half>(ctx,dst,s);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const dim3 grid((s.nk+63)/64,(s.nq+15)/16,q->ne[3]), block(32,4);
     ggml_cuda_kernel_launch_params launch(grid,block,0,ctx.stream());
+    const int * dcp = m ? nullptr : (const int *)dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS]->data;
+    const int * dlo = m ? nullptr : (const int *)dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO]->data;
+    const int * dhi = m ? nullptr : (const int *)dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI]->data;
+    const char * mdata = m ? (const char*)m->data : nullptr;
     if (k->type==GGML_TYPE_F32) {
-        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<float>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
+        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<float>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,mdata,dcp,dlo,dhi,(char*)dst->data,s);
+    } else if (k->type==GGML_TYPE_Q8_0) {
+        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<block_q8_0>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,mdata,dcp,dlo,dhi,(char*)dst->data,s);
     } else {
-        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<half>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
+        ggml_cuda_kernel_launch(qsa_indexer_wmma16_keyreg<half>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,mdata,dcp,dlo,dhi,(char*)dst->data,s);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -916,8 +1293,9 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
     // The op always has a generic per-backend fallback, so support is the WMMA4 arm where it is
     // enabled or the generic predicate everywhere else.  The *policy* of whether the model should
     // prefer this fused op over the unfused mul_mat+relu+head_sum chain (issue #59/#60) lives in
-    // the model's use_wmma, not here: RDNA3_0's WMMA4 arm is opt-in (indexer4_arch_enabled) and its
-    // generic vec fallback is slower than the chain at shallow/medium prefill but is what keeps a
-    // deep prefill inside the compute-graph reserve, so the caller decides by geometry.
-    return supports_indexer4(device, dst) || ggml_cuda_lightning_indexer_generic_supported(device, dst);
+    // the model's use_wmma, not here: the WMMA4 arm is default ON on RDNA3_0/RDNA3_5/RDNA4
+    // (indexer4_arch_enabled, with GGML_CUDA_LIGHTNING_INDEXER4_GFX1100/GFX1201=0 kill switches); the
+    // model decides by geometry whether the fused op beats the unfused chain on a deep prefill.
+    // Only the WMMA4 arm knows the form without a packed mask.
+    return supports_indexer4(device, dst) || (dst->src[3] && ggml_cuda_lightning_indexer_generic_supported(device, dst));
 }
