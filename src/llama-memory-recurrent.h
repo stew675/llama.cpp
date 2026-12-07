@@ -25,7 +25,7 @@ public:
                      uint32_t   mem_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
-                         bool   rs_replay,
+                     bool       rs_replay,
         const layer_filter_cb & filter);
 
     ~llama_memory_recurrent() = default;
@@ -203,6 +203,10 @@ public:
 
     int32_t s_copy(int i) const;
 
+    // rollback snapshots per cell, and the source cell of cell head + i without its rollback (plane 0)
+    uint32_t get_n_rs_seq() const;
+    int32_t  s_src(int i) const;
+    // upstream's replay engine (off by default here, D102/TODO #401)
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i

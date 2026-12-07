@@ -212,15 +212,20 @@ public:
     // make ubatches of equal-length sequences sets
     // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids
     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
-    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
+    // isolate_above > 0: when a sequence set has more than this many tokens left, emit one sequence set at a
+    //   time in full ubatch chunks instead of equal-length mixing, so that its ubatch boundaries do not depend
+    //   on a co-batched neighbour (hybrid/recurrent prefill kernels are sensitive to where the stream is cut)
+    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t isolate_above = 0);
 
     // sequence-set-wise split - each ubatch contains a single sequence-set
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
 
     // a helper method for creating a well-defined ubatch of tokens
-    // TODO: support embeddings if needed in the future
-    llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
+    // with_embd: mark the ubatch as an embedding batch (a non-null embd pointer), so a model whose graph
+    //   branches on the batch kind can measure its embedding branch with a reserve graph (DFlash, issue #239).
+    //   The contents are never read: only the graph layout is measured.
+    llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs, bool with_embd = false);
 
 private:
     void clear();

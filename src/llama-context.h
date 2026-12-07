@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_kv_cache;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -58,6 +59,11 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    // WIP r42 (TODO #42): free the scheduler's compute buffers so the next graph re-reserves them from
+    // that graph (the buffers are otherwise grow-only).  Used to release a wide-prefill layout before
+    // the MoE expert cache arena is sized.
+    void drop_compute_buffers();
+
     void synchronize();
 
     const llama_model   & get_model()   const;
@@ -85,6 +91,7 @@ struct llama_context {
     float * get_logits_ith(int32_t i);
 
     float * get_embeddings();
+    uint32_t get_embeddings_n_embd() const;   // the row width of the embeddings last extracted (see `embd_row`)
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
     float * get_embeddings_span(int32_t span);
@@ -123,6 +130,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    void set_embeddings_nextn_from(llama_seq_id seq_id, llama_pos pos);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
     bool set_embeddings_layer_inp_attn(bool value);
@@ -139,6 +147,8 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    int32_t set_mtp_draft_full(bool full);
+    bool    mtp_draft_vocab_contains(llama_token id) const;
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -162,6 +172,9 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
+    // halo-hybrid: the first half of process_ubatch (apply memory, build or reuse the graph, allocate it on
+    // the lane's scheduler, set the inputs) without computing it. lane 0 is the main scheduler, lane 1 the
+    // second prefill lane. Compute with graph_compute (lane 0) or graph_compute_pair (both).
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
@@ -180,8 +193,52 @@ struct llama_context {
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+    ggml_backend_t state_backend(const ggml_tensor * t);
+
+    // The batched state copy's DESTINATION: one PACKED pinned region per simple device of a `-sm tensor` split, and
+    // ONE region on the output device's own pinned host type when the output is not a split (`-sm layer`, one GPU) --
+    // r96's single region is region 0 of this set and there is no second destination path (r498, `TODO` #395).  Every
+    // device otherwise reads into one device's allocation at that allocation's row pitch, and that pitch is what makes
+    // each device's slice of a row a strided copy -- and a strided device->host copy the one thing that must never
+    // become a 2-D D2H on ROCm (INVARIANTS r364).  Both outcomes use the same machinery: the split's plan gives one
+    // slice per row-block copy, a non-split flush is one whole-window slice per window (`n_rows == 1`).
+    struct state_stage_window {                    // one window of a batched copy: the split plan's unit
+        ggml_tensor * tensor;
+        size_t        offset;                      // into the tensor
         size_t        size;                        // bytes
+    };
+    size_t  state_stage_dev_count() const;         // simple devices of the split; 1 when the output is not a split
+    // ONE row-block copy of one window, as the split plan names it, plus where it sits in its own device's region:
+    // the destination pitch is `size`, so the copy is tight whenever the source pitch is too.
+    struct state_stage_slice {
+        size_t window;      // index into the flush's windows
+        size_t device;      // simple device that reads it
+        size_t src_off;     // in that device's own slice of the tensor
+        size_t src_pitch;
+        size_t dst_off;     // in the caller's window
+        size_t dst_pitch;
         size_t size;        // bytes per row
+        size_t n_rows;
+        size_t pack_off;    // where the run sits in that device's region
+        bool   mirrored;    // replicated on every device: a write must reach all of them (a read needs one)
+    };
+    // Resolve one flush: the plan's slices (in WINDOW order, so a copy group's slices are contiguous), the bytes each
+    // device must hold, the READER of every slice (the simple backend and the simple tensor its `device` names, or the
+    // window's own backend when the output is not a split), and the (grow-only) regions sized for them.  False =
+    // decline -- an unusable plan, a plan that does not add up, a window whose buffer this split cannot read, or a
+    // region that could not be allocated -- and the caller then takes the per-tensor path
+    // (`ggml_backend_tensor_get_n` / `set_n`).  The readers are resolved BEFORE anything is allocated precisely so
+    // that a declining shape (a CPU-buffer KV window under `-nkvo`, any mixed-buffer flush) pays no pinned memory for
+    // a set it will not use.
+    bool    state_stage_dev_begin(const std::vector<state_stage_window> & wins,
+                                  std::vector<state_stage_slice> & slices, std::vector<size_t> & needs,
+                                  std::vector<ggml_backend_t> & readers,
+                                  std::vector<ggml_tensor *> & simple_tensors,
+                                  bool alloc_regions = true);
+    uint8_t * state_stage_dev(size_t j, size_t size);   // grow-only region j, at least `size` bytes
+    // events for the pipelined batched state copies (llama_state_pipe_groups): one per group, created on first use
+    static constexpr size_t n_state_pipe_events = 8;
+    ggml_backend_event_t state_pipe_event(ggml_backend_t backend, size_t group);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
     bool state_load_file(
@@ -217,6 +274,8 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
+    // wip/kv-residency (TODO #118) B-A: the attendance pool's device VRAM and pinned host mirror bytes
+    void kv_pool_bytes(size_t & vram, size_t & ram) const;
 
     llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
 
@@ -266,7 +325,12 @@ private:
 
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
-    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    // sched_x: the scheduler that owns the graph; lane 1 of the two-lane prefill passes its own sched,
+    //   otherwise the context's own (nullptr).
+    bool layer_inp_host_reserve();
+
+    // the pinned host buffer type the output buffer (and the host layer-input rows) are allocated from
+    ggml_backend_buffer_type_t output_host_buft() const;
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
@@ -275,6 +339,11 @@ private:
     bool h_nextn_dev_alloc();
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
+public:
+private:
+    // pinned host rows of the host layer-input extraction path (issue #240: allocated on first use only, so a
+    // context that never extracts does not reserve n_embd x n_batch floats of pinned memory per enabled layer)
+    ggml_backend_buffer_ptr    buf_layer_inp;
 
     //
     // graph
@@ -289,9 +358,11 @@ public:
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
+    // halo-hybrid: compute the graphs prepared on both lanes with their splits interleaved
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
     bool kq_mask_packed_reachable() const;
 
     // TODO #96: the width of the decode/verify layout the slab must keep always-resident.
@@ -306,7 +377,7 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
-    llm_graph_result * get_gf_res_prev();
+    llm_graph_result * get_gf_res_prev(bool alt);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -332,6 +403,23 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+    void sched_alt_select(bool alt);
+
+    // The Meta backend keeps, per (buffer, view slot), a rotating pair of view containers, and a graph must be
+    // built AND resolved under the same slot (see `g_meta_view_slot` in ggml-backend-meta.cpp).  Each CONTEXT
+    // owns a pair -- `meta_slot_base` and `meta_slot_base + 1` -- from a process-wide counter assigned once at
+    // construction, so the identity is a context and never a role: a target plus a drafter is two contexts, and
+    // a role-derived slot (`alt ? 1 : 0`) makes them share one pair.  `alt` picks which of the pair: this
+    // context's main scheduler or its second one.
+    //
+    // Contract: a llama_context is never inside two graphs at once, so its two slots suffice; what must be
+    // unique per context is the SLOT IDENTITY.  Bound on every path that can build, reserve or resolve a graph,
+    // on the thread that does it (`sched_reserve`, `sched_alt_select`, `graph_compute`).
+    //
+    // `LLAMA_META_VIEW_SLOT_ROLE=1` is the BUG-REPRODUCTION arm (a diagnostic, never a configuration): it posts
+    // the pre-fix role-derived slot (`alt ? 1 : 0`), which makes a target and its draft share one pair again, so
+    // a gate can prove its own arm is not vacuous without holding a pre-fix build (`scripts/gate-meta-slot.sh`).
+    bool sched_alt_for(const llama_ubatch & ubatch) const;
 
     // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
     std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
@@ -372,21 +460,31 @@ private:
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
+    // MTP draft vocabulary subset used by this context's graphs (nullptr = full vocabulary)
+    std::shared_ptr<const llama_mtp_draft_vocab> mtp_draft;
+    bool mtp_draft_full = false; // llama_set_mtp_draft_full: score with the full head despite the subset
+
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
-    // embeddings output (2-dimensional array: [n_outputs][n_embd])
+    // embeddings output (2-dimensional array: [n_outputs][embd_row])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
     buffer_view<float> embd = {nullptr, 0};
 
+    // the row width `embd` was last filled at: the GRAPH TENSOR's width, not `n_embd_out()`.  A model whose
+    // graph embeds at `n_embd` while declaring a wider output (qwen4exp/hc: `dsv4_hc_mult x n_embd`, 10 240 vs
+    // 2 560) has the two differ, and the row stride of the packed output, `get_embeddings_ith()`'s offset and
+    // `output_reorder()`'s swap must all use the width that was actually read (TODO #394).
+    size_t embd_row = 0;
 
     // hidden state required by the nextn layers (2-dimensional array: [n_outputs][n_embd])
     // populated only when cparams.embeddings_nextn is enabled and the model graph
     // sets llm_graph_result::t_h_nextn
     buffer_view<float> embd_nextn = {nullptr, 0};
+    llama_pos          embd_nextn_from[LLAMA_MAX_SEQ] = {};   // set_embeddings_nextn_from: rows below are not read back
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
@@ -397,6 +495,12 @@ private:
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
 
+        // per sequence, the node count of the backend sampler chain the compute buffers were last reserved with
+        // (llama_sampler_backend_n_nodes()).  A reserve is the only thing that recomputes graph_max_nodes(), which
+        // sizes the graph's node capacity (llm_graph_result::max_nodes -> ggml_new_graph_custom), the scheduler's
+        // node/leaf arrays and the compute-metadata arena, so a sequence that later gets a WIDER chain than this
+        // was reserved with has to reserve again.  A chain of the same or a smaller size cannot grow any of them.
+        std::map<llama_seq_id, uint32_t> reserved;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
@@ -426,6 +530,10 @@ private:
     uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
 
+    // WIP r42 (TODO #42): previous ubatch size, used to detect the prefill -> decode transition and
+    // release the wide-prefill compute buffer before the MoE expert cache arena is sized.
+    uint32_t n_tokens_prev = 0;
+
     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
 
     struct swap_info {
@@ -448,12 +556,23 @@ private:
 
     sched_params sched_params_cur;
 
+    ggml_backend_sched_ptr sched_alt;
+    bool                   sched_alt_in_use = false;
+
     bool sched_need_reserve = true;
+
+    // issue #238: latched by decode() when a 2-D (M-RoPE) batch actually arrives on a context that did not
+    // declare one (cparams.kq_mask_pos_2d), so the packed kq mask is reserved from then on - see
+    // kq_mask_packed_reachable()
     bool kq_mask_pos_2d_seen = false;
 
     // latched by decode() when a batch of several sequences arrives that the derived kq mask cannot serve (a cell shared
     // between two of them, a token in several, a position past the stride - llama_kv_cache::kq_mask_derivable_seqs), so
     // the packed kq mask is reserved from then on - see kq_mask_packed_reachable()
+    bool kq_mask_multiseq_seen = false;
+
+    // the attention KV caches the derived kq mask is decided on: the cache itself, the attention part of a hybrid memory, or
+    // both caches of an iSWA memory; empty for any other memory.  Resolved on the first call (see the .cpp)
     const std::vector<llama_kv_cache *> & kq_mask_kvs() const;
     mutable bool kq_mask_kvs_done = false;
     mutable std::vector<llama_kv_cache *> kq_mask_kvs_store;
@@ -487,6 +606,12 @@ private:
 
     // the per-device regions above, grown independently and kept (one region per simple device of the split; region 0
     // is the only one when the output is not a split).  Fold (r96, PR #189) retained, r498 single-region removal.
+    std::vector<ggml_backend_buffer_ptr> buf_state_stage_dev;
+    // one warning per CONTEXT (not per flush): a decline is a property of the shape, so a 100-window save must not
+    // print 100 identical lines -- but a second context on a second shape still gets its own
+    bool state_stage_dev_warned = false;
+    std::vector<std::pair<ggml_backend_t, std::array<ggml_backend_event_t, n_state_pipe_events>>> state_pipe_evs;
+
     // training
     ggml_opt_context_t opt_ctx = nullptr;
 
@@ -508,6 +633,7 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+    llm_graph_result * gf_res_prev_active_alt = nullptr; // the reuse state of the scheduler not in `sched`
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
@@ -544,6 +670,11 @@ private:
 
     bool has_evaluated_once = false;
 
+    std::map<ggml_backend_dev_t, size_t> slab_narrow_boundary;
+    // wip/slab-ring-region: the narrow (decode/verify) work floor was pinned before the first wide view
+    // was placed, so the slab could carve the H2D staging ring for the first prefill (not only after the
+    // first prefill -> decode transition).
+    bool slab_narrow_pinned = false;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;

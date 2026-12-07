@@ -204,6 +204,14 @@ void ggml_cuda_op_hc_combine(ggml_backend_cuda_context & ctx, const ggml_cuda_hc
 // contribution measured -4.8 % on this kernel's own time on Windows / 2 cards; the delivery therefore ships
 // it as an unvalidated opt-in rather than a default.  It is a cache policy and never a value, so both arms
 // are bit-identical (one greedy hash); `=1` turns it on (DIAGNOSTIC.md §53).
+static bool hc_cn_nt_store() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_HC_NT_STORE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
         const float * __restrict__ inject, const float * __restrict__ residual,
         const float * __restrict__ block_out, const float * __restrict__ gamma,
@@ -253,6 +261,7 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
     if (vec4) {
         const int n4 = n_embd / 4;
 #pragma unroll
+        for (int k = 0; k < 3; ++k) {
             const int i = tid + k * HC_CN_BLOCK;
             if (i >= n4) {
                 continue;
@@ -261,7 +270,31 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
             // The float4 fast path is opt-in WITH the NT stores and needs its own alignment check: `vec4` only
             // proves dst/xn/g are 16-byte aligned, and it must not be tightened (the same predicate selects the
             // reduction grouping that mirrors rms_norm_f32's vec4 path).
+            if (nt_store && !blk16 && !res16 && !dst16 && (((uintptr_t) block_out & 15) == 0) &&
+                    (((uintptr_t) res & 15) == 0)) {
+                const float4 bv = reinterpret_cast<const float4 *>(block_out)[i];
+                const float4 rv = reinterpret_cast<const float4 *>(res)[i];
+                const float x0 = hc_add_rn(rv.x, hc_mul_rn(bv.x, w));
+                const float x1 = hc_add_rn(rv.y, hc_mul_rn(bv.y, w));
+                const float x2 = hc_add_rn(rv.z, hc_mul_rn(bv.z, w));
+                const float x3 = hc_add_rn(rv.w, hc_mul_rn(bv.w, w));
+                GGML_CUDA_NT_STORE(x0, dst + col + 0);
+                GGML_CUDA_NT_STORE(x1, dst + col + 1);
+                GGML_CUDA_NT_STORE(x2, dst + col + 2);
+                GGML_CUDA_NT_STORE(x3, dst + col + 3);
+                xs[k][0] = x0; xs[k][1] = x1; xs[k][2] = x2; xs[k][3] = x3;
+                tmp += x0*x0 + x1*x1 + x2*x2 + x3*x3;
+            } else {
 #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float m  = hc_mul_rn(blk16 ? hc_bf2f32(blk16[col + j]) : block_out[col + j], w);
+                    const float xi = hc_add_rn(res16 ? hc_bf2f32(res16[col + j]) : res[col + j], m);
+                    if (dst16) { dst16[col + j] = hc_f2bf32(xi); } else if (nt_store) { GGML_CUDA_NT_STORE(xi, dst + col + j); } else { dst[col + j] = xi; }
+                    xs[k][j] = xi;
+                }
+                tmp += xs[k][0]*xs[k][0] + xs[k][1]*xs[k][1] + xs[k][2]*xs[k][2] + xs[k][3]*xs[k][3];
+            }
+        }
     } else {
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
@@ -270,6 +303,7 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
             if (col < n_embd) {
                 const float m  = hc_mul_rn(blk16 ? hc_bf2f32(blk16[col]) : block_out[col], w);
                 const float xi = hc_add_rn(res16 ? hc_bf2f32(res16[col]) : res[col], m);
+                if (dst16) { dst16[col] = hc_f2bf32(xi); } else if (nt_store) { GGML_CUDA_NT_STORE(xi, dst + col); } else { dst[col] = xi; }
                 xs[k][0] = xi;
                 tmp += xi * xi;
             }
@@ -285,18 +319,44 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
     if (vec4) {
         const int n4 = n_embd / 4;
 #pragma unroll
+        for (int k = 0; k < 3; ++k) {
             const int i = tid + k * HC_CN_BLOCK;
             if (i >= n4) {
                 continue;
             }
             const int col = 4 * i;
+            if (nt_store) {
+                const float4 gv = reinterpret_cast<const float4 *>(g)[i];
+                const float v0 = hc_mul_rn(hc_mul_rn(scale, xs[k][0]), gv.x);
+                const float v1 = hc_mul_rn(hc_mul_rn(scale, xs[k][1]), gv.y);
+                const float v2 = hc_mul_rn(hc_mul_rn(scale, xs[k][2]), gv.z);
+                const float v3 = hc_mul_rn(hc_mul_rn(scale, xs[k][3]), gv.w);
+                if (store_xn_f32) {
+                    GGML_CUDA_NT_STORE(v0, xn + col + 0);
+                    GGML_CUDA_NT_STORE(v1, xn + col + 1);
+                    GGML_CUDA_NT_STORE(v2, xn + col + 2);
+                    GGML_CUDA_NT_STORE(v3, xn + col + 3);
+                }
+                if (xh) {
+                    xh[col + 0] = hc_f2bf32(v0); xh[col + 1] = hc_f2bf32(v1);
+                    xh[col + 2] = hc_f2bf32(v2); xh[col + 3] = hc_f2bf32(v3);
+                }
+            } else {
 #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float v = hc_mul_rn(hc_mul_rn(scale, xs[k][j]), g[col + j]);
+                    if (store_xn_f32) xn[col + j] = v;
+                    if (xh) xh[col + j] = hc_f2bf32(v);
+                }
+            }
+        }
     } else {
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
             const int col = tid + k * HC_CN_BLOCK;
             if (col < n_embd) {
                 const float v = hc_mul_rn(hc_mul_rn(scale, xs[k][0]), g[col]);
+                if (store_xn_f32) { if (nt_store) { GGML_CUDA_NT_STORE(v, xn + col); } else { xn[col] = v; } }
                 if (xh) xh[col] = hc_f2bf32(v);
             }
         }
@@ -415,6 +475,7 @@ bool ggml_cuda_hc_combine_norm_supported(const ggml_cuda_hc_combine_norm_args & 
         ggml_nelements(a.gamma) == n_embd * hc;
 }
 
+void ggml_cuda_op_hc_combine_norm(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_combine_norm_args & a) {
     const int64_t n_embd   = a.out_res->ne[0];
     const int64_t hc       = a.out_res->ne[1];
     const int64_t n_tokens = a.out_res->ne[2] * a.out_res->ne[3];
@@ -447,10 +508,14 @@ bool ggml_cuda_hc_combine_norm_supported(const ggml_cuda_hc_combine_norm_args & 
     }
 
     const ggml_cuda_kernel_launch_params launch_params(dim3((int) hc, (int) n_tokens, 1), HC_CN_BLOCK, 0, ctx.stream());
+    ggml_cuda_kernel_launch(hc_combine_norm_f32, launch_params,
         (const float *) a.inject->data, (const float *) a.residual->data,
         (const float *) a.block_out->data, (const float *) a.gamma->data,
         (float *) a.out_res->data, (float *) a.out_xn->data,
         a.out_xn_bf16, a.store_xn_f32, a.res_in_bf16, a.res_out_bf16, a.blk_in_bf16,
+        (int) n_embd, a.block_out_hc, ggml_cuda_rms_norm_vec(), a.s1, a.b1, a.s2, a.b2, a.eps, hc_cn_nt_store());
+}
+// try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_match_hc_mix(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc_mix_args & args, enum ggml_op * ops) {
     const ggml_tensor * node = cgraph->nodes[i];
     if (!(node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID && node->type == GGML_TYPE_F32 &&
@@ -469,8 +534,11 @@ int ggml_cuda_match_hc_mix(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc
     const int64_t n_tokens = cont->ne[1];
     const int64_t hc_dim   = mul->ne[0];
     const int     hc       = n_embd > 0 ? (int) (hc_dim / n_embd) : 0;
+    const size_t  row_size = hc_dim * sizeof(float);
+
     auto stream_view_ok = [&](const ggml_tensor * v, int c) {
         return v->op == GGML_OP_VIEW && v->view_src == mul && v->type == GGML_TYPE_F32 &&
+            v->view_offs == (size_t) c * n_embd * sizeof(float) &&
             v->ne[0] == n_embd && v->ne[1] == n_tokens && v->ne[2] == 1 && v->ne[3] == 1 &&
             v->nb[0] == sizeof(float) && v->nb[1] == row_size;
     };
@@ -654,6 +722,7 @@ void ggml_cuda_hc_combine_norm_set_bf16(ggml_backend_cuda_context & ctx, ggml_cu
     // F32 (the hc_norm half of the mmb_cvt_f32_bf16 traffic).  Writing it here is bit-identical to
     // the on-the-fly conversion (same RNE rounding) and lets the F32 store be dropped.
     if (ggml_cuda_mmb_active() && ggml_cuda_mmb_is_bf16_only(args.out_xn)) {
+        args.out_xn_bf16  = ggml_cuda_mmb_reserve_auto(ctx, args.out_xn, (size_t) ggml_nelements(args.out_xn));
         args.store_xn_f32 = args.out_xn_bf16 == nullptr;
     }
     // BF16 HC streams (LLAMA_HC_BLK16 / LLAMA_HC_RES16, both default OFF).
@@ -929,6 +998,8 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
                                             base_copy = *base_root;
                                             base_copy_buf = new ggml_cuda_pool_alloc<char>(ctx.pool());
                                             base_copy.data = base_copy_buf->alloc(ggml_nbytes(base_root));
+                                            ctx.pool_stack_push(base_copy_buf, (void *) base_copy.data, hc_base_copy_del::del,
+                                                ggml_nbytes(base_root), ggml_backend_cuda_context::POOL_STACK_HC);
                                             CUDA_CHECK(cudaMemcpyAsync(base_copy.data, base_root->data, ggml_nbytes(base_root),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
                                             args.block_out = &base_copy;
@@ -1168,6 +1239,25 @@ int ggml_cuda_hc_gate_mix_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
     const ggml_tensor * w  = node->src[0];
     const ggml_tensor * lo = node->src[1];
     // View-aware byte span (handles both quantized and unquantized tensors correctly).
+    auto span = [](const ggml_tensor * t) -> size_t {
+        size_t s = ggml_row_size(t->type, t->ne[0]);
+        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+            if (t->ne[d] > 1) s += (size_t) (t->ne[d] - 1) * t->nb[d];
+        }
+        return s;
+    };
+    auto overlaps = [span](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+        if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) return false;
+        const char * a0 = (const char *) a->data; const char * a1 = a0 + span(a);
+        const char * b0 = (const char *) b->data; const char * b1 = b0 + span(b);
+        return a0 < b1 && b0 < a1;
+    };
+    const bool w_ok = w != nullptr && (ggml_is_quantized(w->type) || w->type == GGML_TYPE_BF16);
+    if (w_ok && lo != nullptr && ggml_node_has_n_uses(cgraph, i, 1)) {
+        // (a) unfused mix chain: sigmoid(gate) -> mul -> collapse -> scale
+        // Note: pre/dst aliasing `lo` is safe (ggml_gallocr only recycles `lo` once it dies at MUL_MAT,
+        // and ggml_cuda_hc_gate_mix copies/quantizes `lo` into a separate pool buffer before launching
+        // the fused kernel); only `dst` aliasing live `xn` is a read/write hazard.
         ggml_cuda_hc_mix_args ma;
         const int count = ggml_cuda_hc_mix_closed(cgraph, i + 1, ma);
         if (count > 0 && ma.gate == node && !overlaps(ma.dst, ma.xn) &&
@@ -1179,9 +1269,12 @@ int ggml_cuda_hc_gate_mix_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
         if (i + 2 < cgraph->n_nodes) {
             const ggml_tensor * gate3 = cgraph->nodes[i + 1];
             const ggml_tensor * pre   = cgraph->nodes[i + 2];
+            if (gate3->op == GGML_OP_RESHAPE && gate3->view_src == node &&
                     ggml_node_get_use_count(cgraph, i + 1) == 1 &&
                     pre->op == GGML_OP_DSV4_HC_PRE && pre->type == GGML_TYPE_F32 &&
                     pre->src[1] == gate3 && pre->src[0] != nullptr &&
+                    ggml_get_op_params_i32(pre, 1) != 0 &&
+                    !overlaps(pre, pre->src[0])) {
                 const int hc = (int) pre->src[0]->ne[1];
                 const int64_t M = (int64_t) hc * pre->src[0]->ne[0];
                 const int64_t T = pre->src[0]->ne[2];
@@ -1189,12 +1282,26 @@ int ggml_cuda_hc_gate_mix_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
                 while (xn->view_src != nullptr && (xn->ne[0] != M || ggml_nrows(xn) != T)) {
                     xn = xn->view_src;
                 }
+                if (xn->ne[0] != M || ggml_nrows(xn) != T) {
                     const ggml_tensor * a = node->src[1];
                     while (a != nullptr && a->op != GGML_OP_MUL_MAT) {
                         a = a->src[0];
                     }
+                    if (a != nullptr && a->src[1] != nullptr && a->src[1]->ne[0] == M && ggml_nrows(a->src[1]) == T) {
                         xn = a->src[1];
+                    } else {
+                        // qwen4exp contiguous 3D [E, hc, T] xn directly
+                        xn = pre->src[0];
+                    }
+                }
+                // The lowered DSV4_HC_PRE op and its unfused chain both round every MUL before the
+                // stream ADD (r566), so the generalized kernel's non-FMA collapse serves both arms.
+                if (!overlaps(pre, xn) && ggml_cuda_hc_gate_mix(ctx, w, lo, xn, (ggml_tensor *) pre, hc,
+                        ggml_get_op_params_f32(pre, 0), 0.0f)) {
                     return 2;
+                }
+            }
         }
+    }
     return 0;
 }

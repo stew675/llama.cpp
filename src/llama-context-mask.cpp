@@ -5,6 +5,7 @@
 // `src/llama-context-seams.cpp`, where it sat next to block 09's second scheduler, so that block 05's patch
 // carries its own code.)  Moved VERBATIM -- no behaviour changed.
 //
+// Gate: `scripts/gate-prefill-logits.sh` (the mask path is prefill code) plus the same-seed text arms.
 
 #include "llama-context.h"
 
@@ -48,6 +49,9 @@ bool llama_context::kq_mask_packed_reachable() const {
     // decode() and re-reserves once.  Without the multi-sequence form (LLAMA_KQ_MASK_DERIVED_MULTISEQ=0, or a memory
     // it does not cover) such batches take the packed mask.
     const bool multiseq_packed = cparams.n_seq_max > 1 &&
+            (kq_mask_multiseq_seen || !cparams.kq_mask_derived || kq_mask_kvs().empty() ||
+             !llama_kv_cache::kq_mask_derived_multiseq_enabled());
+
     if (model.hparams.n_pos_per_embd() > 1) {
         // 2-D (M-RoPE) positions.  Only a caller that can submit them (a multimodal projector) needs the
         // packed mask reserved up front; a 2-D batch that arrives on a context which did not declare it

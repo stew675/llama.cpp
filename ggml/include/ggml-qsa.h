@@ -49,6 +49,25 @@ extern "C" {
     // a token's own sequence is a per-SEQUENCE property and one row per stream cannot express it.
     // `q_vis_col` is [n_tps, n_stream] I32 and names the token's column; NULL = a one-sequence batch
     // (column 0, the pre-#445 form, byte-identical).
+    GGML_API void ggml_flash_attn_qsa_set_vis_col(
+            struct ggml_tensor * a,
+            struct ggml_tensor * q_vis_col);
+
+    // wip/kv-residency (TODO #118) B-A step 2: resolve a QSA selection through a page table.
+    //
+    // The attention KV lives in two places: `mirror_k`/`mirror_v` are the AUTHORITATIVE,
+    // cell-indexed copies (pinned host memory, one full cache each), and `pool_k`/`pool_v` are a
+    // compact device pool of `n_pages` pages of `page_cells` cells each.  `tbl[block]` is the page
+    // table (the slot holding that block, or -1) and `inv[slot]` its inverse (-1 when the slot is
+    // free).  For every selected cell id in `ids` this op
+    //   * writes its POOL position into dst (the K/V position list the reader uses),
+    //   * claims a slot for a block that is not resident (evicting the slot's previous block),
+    //   * and copies the claimed page (and every page a cell in `wids` was just written to) from
+    //     the mirror into the pool.
+    // The writers write the mirror only, so no invalidation is ever needed: a page that receives a
+    // write is re-filled from the mirror here, and a miss is filled from the mirror before the
+    // attention reads it.  `ctr` is a 4-int device counter (claim cursor, miss count, fills, ids).
+    // `wids` is the I64 cell list the batch just wrote (NULL = no dirty pages).
     GGML_API struct ggml_tensor * ggml_kv_pool(
             struct ggml_context * ctx,
             struct ggml_tensor  * ids,
@@ -108,6 +127,30 @@ extern "C" {
             int                   k);
 
     // issue #445: the per-token column into `cell_pos` (see ggml_flash_attn_qsa_set_vis_col).
+    GGML_API void ggml_indexer_top_k_set_vis_col(
+            struct ggml_tensor * a,
+            struct ggml_tensor * q_col);
+
+    // Fused indexer block-pool + rms-norm (qwen4exp QSA): replaces the per-op chain
+    // get_rows(blk_cells) -> r-slice sum -> scale(1/r) -> rms_norm for the per-token
+    // decode indexer path.  src0 = raw indexer cache [idx_dim, n_kv, n_stream],
+    // src1 = blk_cells [r*n_blocks, n_stream], src2 = rms-norm weights [idx_dim];
+    // dst = [idx_dim, n_blocks*n_stream, 1], byte-identical to the per-op chain.
+
+
+    // Fused indexer block pool -> norm -> rope -> score (qwen4exp QSA decode): ONE op
+    // replaces the per-token chain get_rows -> pool -> scale -> rms_norm -> rope_multi
+    // -> score mul_mat -> relu -> head-sum -> bias add.  src0 = raw indexer cache view
+    // [idx_dim, n_kv, n_stream], src1 = blk_cells [r*n_blocks, n_stream],
+    // src2 = blk_pos [4*n_blocks*n_stream], src3 = rotated/normed indexer query
+    // [idx_dim, n_idx_h*n_tps, n_stream], src4 = norm weights [idx_dim],
+    // src5 = per-block bias [n_blocks, n_tps, n_stream] or NULL (the derived-bias verify
+    // band adds it in the top-k instead); n_tps = query tokens per stream (1..8, the
+    // decode/verify band); the remaining args replicate the ggml rope call's parameters.
+    // dst = [n_blocks, n_tps, n_stream], byte-identical to the per-op chain's score.
+    // The cache key types the fused indexer ops accept: F32/BF16/F16 natively and Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL
+    // through ggml's own dequantizers (the same values the per-op chain's get_rows produces).  One predicate for the
+    // constructors, the CUDA kernels' _supported checks and the memory layer's derived-cache pool.
     GGML_API bool ggml_indexer_key_type_supported(enum ggml_type type);
 
     GGML_API struct ggml_tensor * ggml_indexer_score(
@@ -118,6 +161,7 @@ extern "C" {
             struct ggml_tensor  * q,
             struct ggml_tensor  * w,
             struct ggml_tensor  * bias,
+            int                   n_tps,
             int                   r,
             float                 eps,
             int                   n_dims,

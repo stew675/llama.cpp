@@ -150,6 +150,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     }
 
     hp_ngl         = llama_model_n_layer(model);
+    hp_ngl         = llama_model_n_layer_weights(model) - llama_model_n_layer_nextn(model);
     if (mparams->load_mtp) {
         hp_ngl    += llama_model_n_layer_nextn(model);
     }

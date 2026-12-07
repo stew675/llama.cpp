@@ -58,13 +58,17 @@ bool llama_kv_cache::kq_mask_derived_multiseq_enabled() {
 }
 
 bool llama_kv_cache::kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t n_seqs, llama_pos pos_max) const {
+    if (!kq_mask_derived_multiseq_enabled() || n_stream != 1 || n_seqs > LLAMA_MAX_SEQ || pos_max >= KQ_DERIVED_SEQ_STRIDE) {
         return false;
+    }
 
     const auto & cells = v_cells[0];
 
     llama_kv_cells::seq_set_t in_batch;
     for (uint32_t k = 0; k < n_seqs; ++k) {
+        if (seqs[k] < 0 || seqs[k] >= LLAMA_MAX_SEQ || cells.seq_pos_max(seqs[k]) >= KQ_DERIVED_SEQ_STRIDE) {
             return false;
+        }
         in_batch.set(seqs[k]);
     }
 
@@ -119,7 +123,9 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
             }
             pos_max = std::max(pos_max, ubatch.pos[i]);
         }
+        if (!kq_mask_derivable_seqs(ubatch.seq_id_unq, ubatch.n_seqs_unq, pos_max)) {
             return false;
+        }
     }
 
     // M-RoPE: the derived form carries no 2-D ext clause, so it is only usable while the positions
@@ -141,6 +147,7 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
             in_batch.set(ubatch.seq_id_unq[k]);
         }
 
+        for (uint32_t j = 0; j < cells.size(); ++j) {
             if (cells.is_empty(j) || (cells.seq_get_all(j) & in_batch).none()) {
                 continue;
             }
@@ -150,6 +157,7 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
             if (e.x != e.y || e.x != cells.pos_get(j)) {
                 return false;
             }
+        }
     }
 
     return true;
@@ -186,7 +194,14 @@ void llama_kv_cache::set_input_kq_derived(
     }
 
     // the min position in the batch for each sequence
+    llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+    std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
+
+        seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+    }
 
     const bool swa = swa_type != LLAMA_SWA_TYPE_NONE;
     const bool swa_full = !causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL;
@@ -240,6 +255,7 @@ void llama_kv_cache::set_input_kq_derived(
 
               llama_pos lo   = 0;
 
+        if (swa) {
             switch (swa_type) {
                 case LLAMA_SWA_TYPE_STANDARD:
                     lo = p1 - (llama_pos) n_swa + 1;
@@ -254,6 +270,11 @@ void llama_kv_cache::set_input_kq_derived(
 
             // LLAMA_NON_CAUSAL_TYPE_SWA_FULL keeps every cell at or after the batch's first position
             // of this sequence, i.e. a union of two ranges - the floor lowers to seq_pos_min
+            if (swa_full) {
+                lo = std::min(lo, seq_pos_min[seq_id]);
+            }
+        }
+
         if (lo < 0) {
             lo = 0;
         }
@@ -263,6 +284,10 @@ void llama_kv_cache::set_input_kq_derived(
     }
 }
 // ==============================================================================================
+
+bool llama_kv_cache_context::kq_mask_derivable(const llama_ubatch & ubatch) const {
+    return kv->kq_mask_derivable(ubatch);
+}
 
 void llama_kv_cache_context::set_input_kq_derived(
         ggml_tensor * cell_pos, ggml_tensor * tok_lo, ggml_tensor * tok_hi,

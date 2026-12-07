@@ -2270,6 +2270,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                     const int32_t off  = ggml_get_op_params_i32(tensor, 1);
                     const struct ggml_tensor * src = tensor->src[0];
                     GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(tensor));
+                    const size_t offs = (size_t) off * src->nb[axis];
                     GGML_ASSERT(offs + ggml_nbytes(tensor) <= ggml_nbytes(src));
                     memcpy(tensor->data, (const char *) src->data + offs, ggml_nbytes(tensor));
                 }
@@ -3483,6 +3484,26 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state * 
     return state->pending;
 }
 
+#ifdef _WIN32
+static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state * state, bool allow_poll) {
+    struct ggml_threadpool * threadpool = state->threadpool;
+
+    if (allow_poll && ggml_graph_compute_poll_for_work(state)) {
+        ggml_graph_compute_thread_sync(state);
+        return state->pending;
+    }
+
+    ggml_mutex_lock_shared(&threadpool->mutex);
+    while (!ggml_graph_compute_thread_ready(state)) {
+        // No new work. Wait for the signal.
+        GGML_PRINT_DEBUG("thread #%d waiting for work (sleeping)\n", state->ith);
+        ggml_cond_wait(&threadpool->cond, &threadpool->mutex);
+    }
+    ggml_mutex_unlock_shared(&threadpool->mutex);
+
+    return state->pending;
+}
+#else
 static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state * state) {
     struct ggml_threadpool * threadpool = state->threadpool;
 
@@ -3501,6 +3522,7 @@ static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state *
 
     return state->pending;
 }
+#endif
 
 static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
@@ -3511,9 +3533,15 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
         ggml_thread_apply_affinity(state->cpumask);
     }
 
+#ifdef _WIN32
+    bool was_active = false;
+#endif
     while (true) {
         // Check if we need to sleep
         while (threadpool->pause) {
+#ifdef _WIN32
+            was_active = false;
+#endif
             GGML_PRINT_DEBUG("thread #%d inside pause loop\n", state->ith);
             ggml_mutex_lock_shared(&threadpool->mutex);
             if (threadpool->pause) {
@@ -3529,11 +3557,22 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
         // Check if there is new work
         // The main thread is the only one that can dispatch new work
 
+#ifdef _WIN32
+        ggml_graph_compute_check_for_work(state, was_active);
+        if (state->pending) {
+            state->pending = false;
+            was_active = true;
+            ggml_graph_compute_thread(state);
+        } else {
+            was_active = false;
+        }
+#else
         ggml_graph_compute_check_for_work(state);
         if (state->pending) {
             state->pending = false;
             ggml_graph_compute_thread(state);
         }
+#endif
     }
 
     return (thread_ret_t) 0;
@@ -3709,8 +3748,26 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         n_threads = threadpool->n_threads;
     }
 
+#ifdef _WIN32
+    // Windows / hybrid-CPU: when n_threads == 1 and secondary workers are paused, run directly
+    // on the calling thread without waking and broadcasting to N-1 idle workers, while still
+    // applying the threadpool's configured priority and main-thread CPU affinity.
+    if (n_threads == 1 && threadpool->pause) {
+        ggml_thread_apply_priority(threadpool->prio);
+        if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+            ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
+        }
+        int n_graph = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed) >> GGML_THREADPOOL_N_THREADS_BITS;
+        n_graph = ((n_graph + 1) << GGML_THREADPOOL_N_THREADS_BITS) | 1;
+        atomic_store_explicit(&threadpool->n_graph, n_graph, memory_order_release);
+    } else {
+        // Kick all threads to start the new graph
+        ggml_graph_compute_kickoff(threadpool, n_threads);
+    }
+#else
     // Kick all threads to start the new graph
     ggml_graph_compute_kickoff(threadpool, n_threads);
+#endif
 
     // This is a work thread too
     ggml_graph_compute_thread(&threadpool->workers[0]);
