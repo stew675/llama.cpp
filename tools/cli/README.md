@@ -67,10 +67,9 @@
 | `--list-devices` | print list of available devices and exit |
 | `-ot, --override-tensor <tensor name pattern>=<buffer type>,...` | override tensor buffer type<br/>(env: LLAMA_ARG_OVERRIDE_TENSOR) |
 | `-cmoe, --cpu-moe` | keep all Mixture of Experts (MoE) weights in the CPU<br/>(env: LLAMA_ARG_CPU_MOE) |
-| `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU<br/>(env: LLAMA_ARG_N_CPU_MOE) |
-| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
-| `--moe-cache-cpu-share F` | share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: 0.00)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
 | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU (set<br/>LLAMA_HOST_EXPERTS_FROM_END=0 to restore the historical first-N placement)<br/>(env: LLAMA_ARG_N_CPU_MOE) |
+| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
+| `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
 | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
 | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
 | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
@@ -80,6 +79,9 @@
 | `-fit, --fit [on\|off]` | whether to adjust unset arguments to fit in device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT) |
 | `-fitt, --fit-target MiB0,MiB1,MiB2,...` | target margin per device for --fit, comma-separated list of values, single value is broadcast across all devices, default: 1024<br/>(env: LLAMA_ARG_FIT_TARGET) |
 | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |
+| `--model-scan, --no-model-scan` | scan model files for data their loader never reads, and refuse to load one that has it: bytes after the tensor data, non-zero padding, encoded metadata (default: disabled)<br/>(env: LLAMA_ARG_MODEL_SCAN) |
+| `--chat-template-scan, --no-chat-template-scan` | scan a chat template for the commands and hidden instructions it adds to the conversation, and refuse one that has them.  A template from the model file is refused for any finding; one you supply with --chat-template(-file) only for a command, a download, a decoder, a script URL, an encoded blob or a sandbox escape (default: disabled)<br/>(env: LLAMA_ARG_CHAT_TEMPLATE_SCAN) |
+| `--chat-template-trust SHA256[,...]` | skip the template scan for a chat template whose exact bytes you have reviewed, given by its sha256 (a changed template is scanned again).  Repeatable or comma-separated, case-insensitive hex, a 'sha256:' prefix is accepted<br/>(env: LLAMA_ARG_CHAT_TEMPLATE_TRUST) |
 | `--check-tensors` | check model tensor data for invalid values (default: false) |
 | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
 | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |

@@ -24,6 +24,100 @@
 #include <array>
 #include <functional>
 #include <float.h>
+#include <memory>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+// CPU weights: map the file instead of reading it into anonymous memory, so the pages are file-backed (the kernel
+// can drop and re-read them; they never count as the process's anonymous memory).  Returns false when the mapping
+// cannot serve every tensor (the caller then reads as before).  MTMD_MMAP=0 turns it off.
+// Every tensor's file offset must sit on the buffer type's alignment BEFORE the host-pointer buffer is created:
+// ggml_backend_cpu_buffer_from_ptr() asserts a TENSOR_ALIGNMENT-aligned pointer, so a legal GGUF whose
+// general.alignment is 16 (or 8) and whose data section is off the 32-byte boundary must fall back to the read
+// path rather than abort there.
+static bool mtmd_map_cpu_weights(mtmd_model & model, ggml_backend_buffer_type_t buft, const std::string & fname,
+                                 const std::map<std::string, size_t> & tensor_offset) {
+#if defined(__linux__) || defined(__APPLE__)
+    const char * env = getenv("MTMD_MMAP");
+    if (env != nullptr && atoi(env) == 0) {
+        return false;
+    }
+    // the CPU buffer type carries no device (ggml-backend.cpp: `.device = NULL // FIXME`), so look the device up
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (dev == nullptr || buft != ggml_backend_dev_buffer_type(dev)) {
+        return false;
+    }
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.buffer_from_host_ptr) {
+        return false;
+    }
+    // the span of every tensor in the context, and the largest one
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    size_t lo = SIZE_MAX, hi = 0, max_size = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+        auto it = tensor_offset.find(t->name);
+        if (it == tensor_offset.end() || it->second % align != 0) {
+            return false;
+        }
+        lo = std::min(lo, it->second);
+        hi = std::max(hi, it->second + ggml_nbytes(t));
+        max_size = std::max(max_size, ggml_nbytes(t));
+    }
+    if (hi == 0) {
+        return false;
+    }
+    const int fd = open(fname.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t) st.st_size < hi) {
+        close(fd);
+        return false;
+    }
+    // private + writable: a later in-place write gets its own copy of the page instead of a fault
+    void * addr = mmap(nullptr, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (addr == MAP_FAILED) {
+        return false;
+    }
+    const size_t len = st.st_size;
+    std::shared_ptr<void> map(addr, [len](void * p) { munmap(p, len); });
+    char * base = (char *) addr;
+    if ((uintptr_t) (base + lo) % align != 0) {
+        return false;
+    }
+    ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, base + lo, hi - lo, max_size);
+    if (buf == nullptr) {
+        return false;
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+        char * p = base + tensor_offset.at(t->name);
+        if ((uintptr_t) p % align != 0 || ggml_backend_tensor_alloc(buf, t, p) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            for (ggml_tensor * u = ggml_get_first_tensor(model.ctx_data.get()); u; u = ggml_get_next_tensor(model.ctx_data.get(), u)) {
+                u->data = nullptr;
+                u->buffer = nullptr;
+            }
+            return false;
+        }
+    }
+    model.data_map = std::move(map);
+    model.buf.reset(buf);
+    LOG_INF("%s: %s: %.2f MiB of CPU weights mapped from the file (MTMD_MMAP=0: read into memory)\n", __func__,
+            fname.c_str(), (hi - lo) / 1024.0 / 1024.0);
+    return true;
+#else
+    GGML_UNUSED(model); GGML_UNUSED(buft); GGML_UNUSED(fname); GGML_UNUSED(tensor_offset);
+    return false;
+#endif
+}
 
 //
 // mtmd_model_loader
@@ -47,7 +141,8 @@ struct mtmd_model_loader {
     mtmd_model_loader(const char * fname,
             bool skip_tensors = false,
             mtmd_progress_callback progress_cb = nullptr,
-            void * progress_user_data = nullptr)
+            void * progress_user_data = nullptr,
+            bool scan = false)
         : fname(fname),
           progress_callback(progress_cb),
           progress_callback_user_data(progress_user_data) {
@@ -58,7 +153,7 @@ struct mtmd_model_loader {
             /*.ctx      = */ &meta,
         };
 
-        ctx_gguf = gguf_context_ptr(gguf_init_from_file(fname, params));
+        ctx_gguf = gguf_context_ptr(scan ? gguf_init_from_file_scan(fname, params) : gguf_init_from_file(fname, params));
         if (!ctx_gguf.get()) {
             throw std::runtime_error(mtmd_format("%s: failed to load mmproj model from %s. Does this file exist?\n", __func__, fname));
         }
@@ -4738,11 +4833,14 @@ struct mtmd_model_loader {
                 total_data_size += ggml_nbytes(t);
             }
 
-            // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            // alloc memory and offload data (CPU weights: map the file when possible, see mtmd_map_cpu_weights)
+            const bool mapped = !no_alloc && mtmd_map_cpu_weights(model, buft, fname, tensor_offset);
+            if (!mapped) {
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
-            if (!no_alloc) {
+            if (!no_alloc && !mapped) {
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
@@ -4773,6 +4871,12 @@ struct mtmd_model_loader {
                     }
                 }
                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
+            } else if (mapped) {
+                // the mapping is the load: report the completed progress the read loop would have reached
+                LOG_DBG("%s: mapped %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
+                if (progress_callback && !progress_callback(1.0f, progress_callback_user_data)) {
+                    throw std::runtime_error(mtmd_format("%s: model loading cancelled by progress_callback\n", __func__));
+                }
             } else {
                 LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
             }
@@ -4939,7 +5043,20 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
     mtmd_model_loader loader(fname,
         /* skip_tensors */ false,
         params.progress_callback,
-        params.progress_callback_user_data);
+        params.progress_callback_user_data,
+        params.model_scan);
+
+    // the same scan as the text model's (llama_model_scan_check): an mmproj file can carry a hidden payload just as well
+    if (params.model_scan) {
+        const std::string text = gguf_get_scan_report(loader.ctx_gguf.get());
+        const size_t eol = text.find('\n');
+        if (gguf_get_scan_findings(loader.ctx_gguf.get()) != 0) {
+            throw std::runtime_error(mtmd_format("model scan: %s holds data that loaders never read, a known way to hide a payload "
+                "in a model file:\n%sif you trust this file, --no-model-scan (LLAMA_ARG_MODEL_SCAN=0) skips the check",
+                fname, eol == std::string::npos ? "" : text.substr(eol + 1).c_str()));
+        }
+        LOG_INF("%s: model scan: %s: no hidden data (%s)\n", __func__, fname, text.substr(0, eol).c_str());
+    }
 
     auto load = [&](mtmd_modality modality) {
         auto model = std::make_unique<mtmd_model>();

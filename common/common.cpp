@@ -2698,6 +2698,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     }
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
+    mparams.model_scan      = params.model_scan;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
 
@@ -2718,7 +2719,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    // upstream's explicit --load-mtp (post-base, #14891) OR our adaptive/MTP type detection
     mparams.load_mtp                    = params.load_mtp || params.speculative.has_mtp();
 
     return mparams;

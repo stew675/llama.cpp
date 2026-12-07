@@ -156,6 +156,7 @@ endif()
 
 target_link_libraries(${TARGET} PUBLIC  llama-common-base)
 target_link_libraries(${TARGET} PRIVATE cpp-httplib)
+target_link_libraries(${TARGET} PRIVATE vendor::hash) # sha256 of the chat templates in the template scan (chat.cpp)
 
 if (LLAMA_LLGUIDANCE)
     include(ExternalProject)
