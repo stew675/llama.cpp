@@ -68,7 +68,8 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
 }
 
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data,
+                             bool host_weights) {
     threadpool = mtmd_threadpool_init(n_threads);
 
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -104,6 +105,14 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
     sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+    if (host_weights) {
+        // The encoder graph has no routed experts, so its staging width gate needs no link calibration (and
+        // the 512 MiB calibration probe is never allocated -- Windows does not give that memory back, issue #97).
+        ggml_backend_sched_set_stage_min_tokens(sched.get(), 64);
+        // Some host weights are multiplied with only a few rows (e.g. audio relative positions); they belong on
+        // the device too, so the encoder never mixes CPU and GPU rounding.
+        ggml_backend_sched_set_offload_all(sched.get(), true);
+    }
     ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
         if (!backend_ids_changed && !graph_size_changed) {
             static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;

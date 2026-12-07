@@ -620,6 +620,8 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* model_scan        */ false,
+        /* host_weights      */ false,
     };
     return params;
 }
@@ -955,10 +957,23 @@ struct mtmd_context {
         model_params.no_alloc                    = no_alloc;
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
+        model_params.model_scan                  = ctx_params.model_scan;
 
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        if (device && ctx_params.host_weights) {
+            // pinned host memory: the scheduler uploads the weights while the device computes
+            model_params.buft_host = ggml_backend_dev_host_buffer_type(device);
+            if (!model_params.buft_host) {
+                LOG_WRN("%s: %s has no host buffer type, the projector weights stay in device memory\n", __func__, ggml_backend_dev_name(device));
+            } else {
+                const bool integrated = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                LOG_INF("%s: host weights enabled on %s (%s): %s\n", __func__, ggml_backend_dev_name(device),
+                        integrated ? "integrated" : "discrete",
+                        integrated ? "the device reads the host buffer directly" : "the scheduler uploads host-weight splits");
+            }
+        }
         models = mtmd_model_load(mmproj_fname, model_params, buft);
 
         // soprano and pocket-tts without voice cloning have no encoder
@@ -975,7 +990,8 @@ struct mtmd_context {
 
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data,
+                                                   model_params.buft_host != nullptr);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {

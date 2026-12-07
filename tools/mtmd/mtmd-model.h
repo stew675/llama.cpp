@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <memory>
 #include <vector>
 #include <unordered_set>
 #include <cstdint>
@@ -1283,8 +1284,10 @@ struct mtmd_model {
     bool flash_attn_auto = true; // false: MTMD_FLASH_ATTN_TYPE_AUTO resolves to disabled
 
     // weights
+    std::shared_ptr<void>   data_map; // the file mapping `buf` points into (CPU weights); declared first, freed last
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
+    ggml_backend_buffer_ptr host_weights_buf; // the large weights, if they are kept in host memory
     std::map<ggml_backend_dev_t, size_t> mem_weights;
 
     // embeddings
@@ -1727,6 +1730,8 @@ struct mtmd_model_params {
     int32_t image_min_tokens = -1;
     int32_t image_max_tokens = -1;
     bool no_alloc = false; // only create the tensors, do not read their data
+    bool model_scan = false; // scan the mmproj file for data its loader never reads (gguf_init_from_file_scan, --model-scan)
+    ggml_backend_buffer_type_t buft_host = nullptr; // keep the large weights here instead of in the buft of mtmd_model_load
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
 };
