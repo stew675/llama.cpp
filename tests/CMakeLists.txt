@@ -182,6 +182,9 @@ set(LLAMA_CONTEXT_TEST_SRC
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 llama_build(test-recurrent-state-depth.cpp)
 llama_build(test-logits-width-probe.cpp)
+# QSA derived-visibility multi-sequence purity probe (issue #445): needs a model + text, so the
+# comparison between the derived and the uploaded-mask arm is scripts/gate-qsa-multiseq-purity.sh
+llama_build(test-qsa-multiseq-purity.cpp)
 # multi-sequence gate/beta fusion regression (issue #204): no model needed, skips without a CUDA device
 llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
 
@@ -262,7 +265,7 @@ llama_test(
     test-llama-archs
     NAME test-generate-models
     LABEL "main behavior backend"
-    ARGS -o "${MODEL_DIR}"
+    ARGS -s 1 -o "${MODEL_DIR}"
 )
 set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models

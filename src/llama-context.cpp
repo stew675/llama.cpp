@@ -834,12 +834,10 @@ llama_context::llama_context(
     cparams.fused_dsv4_hc_comb = true;
     // The hc_combine_norm chain spelled out (the plain scale->sigmoid->scale->repeat->mul->add->rms->mul
     // form of DSV4_HC_POST) is faster on ONE device: measured +0.9..+1.8 % prefill on qwen4exp IQ4_NL,
-    // gfx1151, which is why it is the default there.  It is NOT correct under the Meta (tensor-split)
-    // device -- the chain's broadcasts are split-state sensitive, and `test-llama-archs -a deepseek4`
-    // on 3x gfx1201 read NMSE 1.74e-01 vs the CPU reference (-sm tensor) while the DSV4_HC_POST op is
-    // rounding-level on one device, on -sm layer and (with this default) on -sm tensor (6.5e-06, the
-    // same as the op arm has always measured there).  So the op is the default whenever a Meta device
-    // is in play; `LLAMA_FUSED_DSV4_HC_POST` still forces either arm for A/B.
+    // gfx1151, which is why it is the default there.  Under a Meta (tensor-split) device the op is the
+    // default: since r566 (correctness audit A3) the fused post op and the plain chain are bit-identical
+    // on every split, so this is a split-dependent default kept from the op's history, not a numerics
+    // difference; `LLAMA_FUSED_DSV4_HC_POST` still forces either arm for A/B.
     bool meta_split_active = false;
     for (const auto & dev : model.devices) {
         meta_split_active = meta_split_active || dev.is_meta;
@@ -5642,15 +5640,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
     add(cparams.ctx_type);
     add(cparams.n_rs_seq);
     add(cparams.causal_attn);
+    add(cparams.rope_scaling_type);
     add(cparams.rope_freq_base);
     add(cparams.rope_freq_scale);
+    add(cparams.flash_attn);
+    add(cparams.kv_unified);
+    add(cparams.offload_kqv);
+    add(cparams.op_offload);
+    add(cparams.n_batch);
+    add(cparams.n_ubatch);
+    add(cparams.n_threads);
+    add(cparams.n_threads_batch);
+    add(cparams.rs_replay);
+    add(cparams.spec_draft_kv_window);
+    add(cparams.kv_region_pool);
+    add(cparams.kv_resident_cells);
+    add(cparams.mtp_draft_vocab);
+    add(cparams.moe_random_routing);
+    add(cparams.kq_mask_derived);
+    add(cparams.fused_lid);
+    add(cparams.fused_dsv4_hc_pre);
+    add(cparams.fused_dsv4_hc_comb);
+    add(cparams.fused_dsv4_hc_post);
+    add(cparams.fused_top_k_mask);
+    add(cparams.fused_conv_2d_dw);
+    add(cparams.fused_kv_rows);
+    add(cparams.fused_hc_mix);
+    add(cparams.fused_hc_combine);
 
-    for (uint32_t il = 0; il < model.layers.size(); ++il) {
-        if (!model.hparams.has_rope(il)) {
-            continue;
-        }
-        const auto rp = model.get_rope_params(cparams, il);
-        add(il);
+    const auto add_rope = [&io, &add](const llama_rope_params & rp) {
         add(rp.n_rot);
         add(rp.n_offs);
         add(rp.type);
@@ -5662,6 +5680,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
         add(rp.beta_fast);
         add(rp.beta_slow);
         io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
+    };
+
+    for (uint32_t il = 0; il < model.layers.size(); ++il) {
+        if (!model.hparams.has_rope(il)) {
+            continue;
+        }
+        add(il);
+        add_rope(model.get_rope_params(cparams, il));
+    }
+
+    add(model.hparams.indexer_head_size);
+    if (model.hparams.indexer_head_size > 0) {
+        for (uint32_t il = 0; il < model.layers.size(); ++il) {
+            add(il);
+            add_rope(model.get_rope_params_indexer(cparams, il));
+        }
     }
 
     if (const auto * memory = ctx->get_memory()) {

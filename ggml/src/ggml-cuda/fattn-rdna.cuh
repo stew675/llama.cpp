@@ -42,6 +42,7 @@ static constexpr int GGML_CUDA_FA_Q8_CHUNK = 8; // elements staged per 16-byte s
 // default GGML_CUDA_FA_QUANTS list omitted them.  The values stay dense so a stored int is readable
 // in a log; nothing persists them.
 enum fattn_kv_native_type : int {
+    FATTN_KV_NATIVE_NONE = 0, // F16-staged data (the usual path)
     FATTN_KV_NATIVE_Q8_0 = 1, // raw q8_0 rows, dequantized while staging the tiles (V4, default)
     FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
     FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)

@@ -558,6 +558,24 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         }
     }
 
+    // qwen4exp: keep the hyper-connection mixer weights (hc_attn_* / hc_ffn_* / hc_head_* / output_hc_*,
+    // ~0.6 % of the params, read by every one of the 80 mixers per token) at Q8_0 or above.  The fused mixer
+    // paths take Q8_0 (or float) weights only, so a stock K/IQ quant of these leaves the model on the unfused
+    // chain mixer: ~690 more launches per decode token and a worse KL than the Q8_0 hc weights cost (issue
+    // #433 follow-up, benchmarks/2026-12-08-qwen4exp-hc-q8-floor.md).  Float targets stay float, and the hc
+    // norms are F32 and never reach this; --pure and --tensor-type bypass it, as for the floors below.
+    if (arch == LLM_ARCH_QWEN4EXP && name.find("hc_") != std::string::npos) {
+        switch (new_type) {
+            case GGML_TYPE_F32:
+            case GGML_TYPE_BF16:
+            case GGML_TYPE_F16:
+            case GGML_TYPE_Q8_0:
+                break;
+            default:
+                return GGML_TYPE_Q8_0;
+        }
+    }
+
     // raon1_mini: at Q6_K and Q8_0, where the floors below do not apply, keep the MLA latent projections at source precision:
     // quantizing them costs +5.8% mean KL in Q8_0 for 44 MB. --pure and --tensor-type bypass this, as for the floors
     if (arch == LLM_ARCH_RAON1_MINI && (ftype == LLAMA_FTYPE_MOSTLY_Q6_K || ftype == LLAMA_FTYPE_MOSTLY_Q8_0) && (
@@ -888,7 +906,7 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
 
             // validate the quantized data
             if (!ggml_validate_row_data(new_type, this_data, this_size)) {
-                std::unique_lock<std::mutex> lock(mutex);
+                std::unique_lock<std::mutex> lock_validate(mutex);
                 valid = false;
                 break;
             }

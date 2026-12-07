@@ -112,6 +112,7 @@ DECL_FATTN_MASK(64);
 
 // had_dst != nullptr: also the following Hadamard MUL_MAT (64-wide FWHT of the output rows, as fwht_cuda<64, float, true>):
 // had_dst gets the rotated rows and q8 the output projection's Q8_1 input made from them (instead of from dst)
+template<int D, bool has_had = false> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_combine_results(
         const float  * VKQ_parts_ptr,
@@ -838,6 +839,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     const ggml_tensor * V = dst->src[2];
 
     // F32 is staged to F16 by the launcher, so it names the f16 instance.
+    const ggml_type type_K = K->type == GGML_TYPE_F32 ? GGML_TYPE_F16 : K->type;
+    const ggml_type type_V = V->type == GGML_TYPE_F32 ? GGML_TYPE_F16 : V->type;
+
 #define is_K_type_F16     (type_K == GGML_TYPE_F16)
 #define is_K_type_Q4_0    (type_K == GGML_TYPE_Q4_0)
 #define is_K_type_Q5_1    (type_K == GGML_TYPE_Q5_1)
@@ -931,8 +935,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     const ggml_type type_V = type_V_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_V_in;
     FATTN_VEC_CASES_ALL_D(F16,  F16)
     FATTN_VEC_CASES_ALL_D(Q4_0, F16)
-    FATTN_VEC_CASES_ALL_D(Q4_1, F16)
-    FATTN_VEC_CASES_ALL_D(Q5_0, F16)
     FATTN_VEC_CASES_ALL_D(Q5_1, F16)
     FATTN_VEC_CASES_ALL_D(Q8_0, F16)
     FATTN_VEC_CASES_ALL_D(BF16, F16)
@@ -940,35 +942,15 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
 
     FATTN_VEC_CASES_ALL_D(F16,  Q4_0)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q4_0)
-    FATTN_VEC_CASES_ALL_D(Q4_1, Q4_0)
-    FATTN_VEC_CASES_ALL_D(Q5_0, Q4_0)
     FATTN_VEC_CASES_ALL_D(Q5_1, Q4_0)
     FATTN_VEC_CASES_ALL_D(Q8_0, Q4_0)
     FATTN_VEC_CASES_ALL_D(BF16, Q4_0)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q4_0)
 
-    FATTN_VEC_CASES_ALL_D(F16,  Q4_1)
-    FATTN_VEC_CASES_ALL_D(Q4_0, Q4_1)
-    FATTN_VEC_CASES_ALL_D(Q4_1, Q4_1)
-    FATTN_VEC_CASES_ALL_D(Q5_0, Q4_1)
-    FATTN_VEC_CASES_ALL_D(Q5_1, Q4_1)
-    FATTN_VEC_CASES_ALL_D(Q8_0, Q4_1)
-    FATTN_VEC_CASES_ALL_D(BF16, Q4_1)
-    FATTN_VEC_CASES_ALL_D(F8_E4M3, Q4_1)
 
-    FATTN_VEC_CASES_ALL_D(F16,  Q5_0)
-    FATTN_VEC_CASES_ALL_D(Q4_0, Q5_0)
-    FATTN_VEC_CASES_ALL_D(Q4_1, Q5_0)
-    FATTN_VEC_CASES_ALL_D(Q5_0, Q5_0)
-    FATTN_VEC_CASES_ALL_D(Q5_1, Q5_0)
-    FATTN_VEC_CASES_ALL_D(Q8_0, Q5_0)
-    FATTN_VEC_CASES_ALL_D(BF16, Q5_0)
-    FATTN_VEC_CASES_ALL_D(F8_E4M3, Q5_0)
 
     FATTN_VEC_CASES_ALL_D(F16,  Q5_1)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q5_1)
-    FATTN_VEC_CASES_ALL_D(Q4_1, Q5_1)
-    FATTN_VEC_CASES_ALL_D(Q5_0, Q5_1)
     FATTN_VEC_CASES_ALL_D(Q5_1, Q5_1)
     FATTN_VEC_CASES_ALL_D(Q8_0, Q5_1)
     FATTN_VEC_CASES_ALL_D(BF16, Q5_1)
@@ -976,8 +958,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
 
     FATTN_VEC_CASES_ALL_D(F16,  Q8_0)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q8_0)
-    FATTN_VEC_CASES_ALL_D(Q4_1, Q8_0)
-    FATTN_VEC_CASES_ALL_D(Q5_0, Q8_0)
     FATTN_VEC_CASES_ALL_D(Q5_1, Q8_0)
     FATTN_VEC_CASES_ALL_D(Q8_0, Q8_0)
     FATTN_VEC_CASES_ALL_D(BF16, Q8_0)
@@ -985,8 +965,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
 
     FATTN_VEC_CASES_ALL_D(F16,  BF16)
     FATTN_VEC_CASES_ALL_D(Q4_0, BF16)
-    FATTN_VEC_CASES_ALL_D(Q4_1, BF16)
-    FATTN_VEC_CASES_ALL_D(Q5_0, BF16)
     FATTN_VEC_CASES_ALL_D(Q5_1, BF16)
     FATTN_VEC_CASES_ALL_D(Q8_0, BF16)
     FATTN_VEC_CASES_ALL_D(BF16, BF16)
@@ -994,8 +972,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
 
     FATTN_VEC_CASES_ALL_D(F16, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(Q4_0, F8_E4M3)
-    FATTN_VEC_CASES_ALL_D(Q4_1, F8_E4M3)
-    FATTN_VEC_CASES_ALL_D(Q5_0, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(Q5_1, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(Q8_0, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(BF16, F8_E4M3)
@@ -1027,9 +1003,16 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     if (vec_case == nullptr) {
         static bool warned = false;
         if (!warned) {
-            GGML_LOG_WARN("%s: no FlashAttention vector kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
-                "Add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
-                __func__, ggml_type_name(K->type), ggml_type_name(V->type), ggml_type_name(K->type), ggml_type_name(V->type));
+            if (K->type == GGML_TYPE_Q4_1 || V->type == GGML_TYPE_Q4_1 ||
+                K->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q5_0) {
+                GGML_LOG_WARN("%s: no FlashAttention vector kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
+                    "K/V types q4_1 and q5_0 are retired; use iq4_nl instead of q4_1 and q5_1 instead of q5_0.\n",
+                    __func__, ggml_type_name(K->type), ggml_type_name(V->type));
+            } else {
+                GGML_LOG_WARN("%s: no FlashAttention vector kernel compiled for K/V types %s-%s, converting K and V to f16 instead (slow). "
+                    "Add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
+                    __func__, ggml_type_name(K->type), ggml_type_name(V->type), ggml_type_name(K->type), ggml_type_name(V->type));
+            }
             warned = true;
         }
         vec_case = ggml_cuda_get_fattn_vec_case(Q->ne[0], GGML_TYPE_F16, GGML_TYPE_F16);
@@ -1529,12 +1512,16 @@ static bool fattn_kq_blocks_reuse_on() {
 }
 
 // 64 KiB: a 2048-token batch at a 256K context needs ~8K words; a larger bitmap is built per layer as before
+static constexpr size_t FATTN_KQ_BLOCKS_REUSE_WORDS = 16384;
+
 void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
     if (fattn_kq_blocks_reuse_on()) {
         ++ctx.fattn_kq.n_eval;
     }
 }
 
+uint32_t * ggml_cuda_fattn_kq_blocks_reuse(ggml_backend_cuda_context & ctx, const ggml_tensor * mask, const int64_t key[8],
+                                           const size_t n_words, cudaStream_t stream, bool & built) {
     built = true;
     auto & s = ctx.fattn_kq;
     // The call is counted in BOTH arms: with the switch off the census would otherwise read all zeros, i.e. an arm
@@ -1585,6 +1572,7 @@ void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
     memcpy(s.key, key, sizeof(s.key));
     s.built++;
     return s.buf;
+}
 
 void ggml_cuda_fattn_kq_blocks_free(ggml_backend_cuda_context & ctx) {
     auto & s = ctx.fattn_kq;
