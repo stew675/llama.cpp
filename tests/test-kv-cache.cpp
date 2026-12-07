@@ -50,6 +50,54 @@ int main() {
         GGML_ASSERT(rows == expected);
     }
 
+    {
+        // move a set of cells in bulk to a new range, including cells that overlap the source and a cycle
+        llama_kv_cells cells;
+        cells.resize(16);
+        auto add = [&](uint32_t i, llama_pos pos, llama_seq_id seq) {
+            cells.pos_set(i, pos);
+            cells.seq_add(i, seq);
+        };
+
+        add(0, 100, 1);
+        add(1, 101, 1);
+        cells.seq_add(1, 2);
+        add(5, 105, 1);
+        add(3, 103, 1);
+
+        llama_kv_cell_ext ext;
+        ext.x = 7;
+        ext.y = 8;
+        ext.tok = 42;
+        cells.ext_set(5, ext);
+        GGML_ASSERT(!cells.pos_add(5, 1));
+
+        cells.mv(std::vector<uint32_t>{ 0, 1, 5, 3 }, 2);
+
+        GGML_ASSERT(cells.is_empty(0) && cells.is_empty(1));
+        GGML_ASSERT(cells.used_min() == 2 && cells.used_max_p1() == 6);
+        GGML_ASSERT(cells.pos_get(2) == 100 && cells.pos_get(3) == 101);
+        GGML_ASSERT(cells.pos_get(4) == 106 && cells.pos_get(5) == 103);
+        GGML_ASSERT(cells.seq_count(2) == 1 && cells.seq_has(2, 1));
+        GGML_ASSERT(cells.seq_count(3) == 2 && cells.seq_has(3, 1) && cells.seq_has(3, 2));
+        GGML_ASSERT(cells.seq_count(4) == 1 && cells.seq_has(4, 1));
+        GGML_ASSERT(cells.seq_count(5) == 1 && cells.seq_has(5, 1));
+        GGML_ASSERT(cells.get_n_multi_seq() == 1);
+        GGML_ASSERT(cells.ext_get(4).x == 7 && cells.ext_get(4).y == 8 && cells.ext_get(4).tok == 42);
+        GGML_ASSERT(cells.get_has_shift() && cells.get_shift(4) == 1 && cells.get_shift(2) == 0);
+
+        const auto & sp1 = cells.seq_pos_get(1);
+        GGML_ASSERT(sp1.size() == 4);
+        auto it = sp1.begin();
+        GGML_ASSERT(it->first == 100 && it->second == 2); ++it;
+        GGML_ASSERT(it->first == 101 && it->second == 3); ++it;
+        GGML_ASSERT(it->first == 103 && it->second == 5); ++it;
+        GGML_ASSERT(it->first == 106 && it->second == 4);
+
+        const auto & sp2 = cells.seq_pos_get(2);
+        GGML_ASSERT(sp2.size() == 1 && sp2.begin()->first == 101 && sp2.begin()->second == 3);
+    }
+
     llama_backend_init();
 
     {
@@ -82,11 +130,13 @@ int main() {
                     errors.clear();
                     llama_context * ctx = llama_init_from_model(model.get(), params);
                     GGML_ASSERT(ctx == nullptr);
-                    if (type_k == type_v || (!model->hparams.is_mla() && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_DEEPSEEK41)) {
+                    if (type_k != type_v) {
+                        // rdna-boosts: every model requires the same K and V cache types, and that check
+                        // runs before the per-architecture one, so a mixed pair reports this diagnostic
+                        // on every architecture instead of only on MLA / DeepSeek4.
+                        GGML_ASSERT(errors.find("models require the same K and V cache types") != std::string::npos);
                     } else {
                         GGML_ASSERT(errors.find("FP8 cache is not supported for architecture") != std::string::npos);
-                    } else {
-                        GGML_ASSERT(errors.find("model does not support different K") != std::string::npos);
                     }
                 }
             }

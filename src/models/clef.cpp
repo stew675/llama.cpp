@@ -487,7 +487,13 @@ ggml_tensor * llama_model_clef::graph::build_layer_attn_linear(
     q_conv = build_gdn_l2_norm(ctx0, q_conv, hparams.f_norm_rms_eps);
     k_conv = build_gdn_l2_norm(ctx0, k_conv, hparams.f_norm_rms_eps);
 
-    ggml_tensor * state = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, head_v_dim, head_v_dim, num_v_heads, n_seqs), 0.0f);
+    // the tensor split policy places a cache_s_l tensor's heads on matching devices; shape this
+    // zero state the same way (2-D like the recurrent cache, then reshaped) so a tensor split
+    // gives every device its own head slice instead of a full mirrored copy the GDN op rejects
+    ggml_tensor * state_zero = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, head_v_dim * head_v_dim * num_v_heads, n_seqs);
+    ggml_format_name(state_zero, "cache_s_l%d", il);
+    ggml_tensor * state = ggml_fill(ctx0, state_zero, 0.0f);
+    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
 
     ggml_tensor * output = build_delta_net(q_conv, k_conv, v_conv, gate, beta, state).first;
     cb(output, "attn_output", il);

@@ -702,6 +702,10 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 // q2_0_acc_block_avx2) is NOT carried.  The merged ggml_vec_dot_q2_0_q8_0 below is the delivery's (block 12's
 // 4x4-transpose form, whose float combination is spelled out through q2_0_mul_add so it stays bit-identical to
 // ggml_vec_dot_q2_0_q8_0_generic), and upstream's trio is referenced by nothing else in this file.  If upstream's
+// dots ever measure better, port them as the body -- do not keep two dead helpers beside one live path.
+#if defined(__AVX2__)
+// acc + a*b as two roundings, like the generic code compiles (GCC does not contract the scalar builtins), so the
+// SIMD Q2_0 dot product stays bit-identical to ggml_vec_dot_q2_0_q8_0_generic
 static inline float q2_0_mul_add(const float acc, const float a, const float b) {
     return _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(acc), _mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b))));
 }

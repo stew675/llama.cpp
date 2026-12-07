@@ -182,13 +182,21 @@ set(LLAMA_CONTEXT_TEST_SRC
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 llama_build(test-recurrent-state-depth.cpp)
 llama_build(test-logits-width-probe.cpp)
+# QSA derived-visibility multi-sequence purity probe (issue #445): needs a model + text, so the
+# comparison between the derived and the uploaded-mask arm is scripts/gate-qsa-multiseq-purity.sh
+llama_build(test-qsa-multiseq-purity.cpp)
 # multi-sequence gate/beta fusion regression (issue #204): no model needed, skips without a CUDA device
 llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
 llama_build_and_test(test-fa-causal.cpp LINK ggml LABEL "main behavior backend")
+# multi-stream V3 derived KQ mask host oracle (PR #648): CPU-only, no model/GPU needed.
+llama_build_and_test(test-kq-derived-multistream.cpp LABEL "main behavior")
 # Phase 1 Pageable-RAM AVX2/scalar CPU-miss expert pool planner, exact kernels, and concurrency
 # tests (MOE_CPU_MISS_POOL, opt-in default OFF; PR #645): CPU-only, Release-active, no model/GPU needed.
 llama_build_and_test(test-moe-cpu-pool.cpp LABEL "main behavior")
 llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
+# scheduler prefill MoE up+gate split-merge decision table (PR #622, default ON with
+# GGML_SCHED_PREFILL_MOE_MERGE=0 kill switch): CPU-only, no model/GPU needed.
+llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
@@ -271,7 +279,7 @@ llama_test(
     test-llama-archs
     NAME test-generate-models
     LABEL "main behavior backend"
-    ARGS -o "${MODEL_DIR}"
+    ARGS -s 1 -o "${MODEL_DIR}"
 )
 set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
@@ -498,6 +506,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
     llama_build_and_test(test-backend-meta-plan.cpp LINK ggml)
+    llama_build_and_test(test-sched-nosplit.cpp LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

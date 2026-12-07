@@ -76,6 +76,8 @@ extern "C" {
     // build (and a Windows DLL) links without a direct ggml-cuda forward declaration (issue #130).
     // No-op for a backend without the host pool.
     GGML_API void                  ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_t dev, bool on);
+    GGML_API void                  ggml_backend_dev_moe_cache_set_host_source(ggml_backend_dev_t dev, const void * tensor_data, const char * path, size_t offs, int n_experts, size_t host_bytes, size_t total_bytes);
+    // r143: the model owning this device's host-expert masters is going away; drop the tables it registered.
     GGML_API void                  ggml_backend_dev_moe_cache_forget(ggml_backend_dev_t dev);
 
     // wip/host-expert-tier: the persisted per-expert heat prior, so the model loader can fill the pinned
@@ -280,6 +282,16 @@ extern "C" {
 
     // `pieces == NULL` asks only for the count (`*n_pieces` out); otherwise `*n_pieces` is the array's CAPACITY in
     // and the number written out.  Returns false only if the pieces do not fit, so size it with the counting call.
+    GGML_API bool ggml_backend_buffer_get_tensor_split_plan(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,
+            size_t offset, size_t size, struct ggml_backend_split_piece * pieces, size_t * n_pieces);
+
+    // The READER of one device's slice of a split tensor: the simple backend and the simple tensor a piece's `device`
+    // names, so a caller can issue that piece itself (with its own destination) instead of going through the split
+    // buffer.  Returns false when the tensor is not in a meta buffer or the index is out of range -- the caller then
+    // keeps its own read.  `meta_backend` must be the backend that serves the tensor (ggml_backend_is_meta()).
+    GGML_API bool ggml_backend_meta_split_reader(ggml_backend_t meta_backend, const struct ggml_tensor * tensor, size_t index,
+            ggml_backend_t * simple_backend, const struct ggml_tensor ** simple_tensor);
+
     GGML_API void ggml_backend_synchronize(ggml_backend_t backend);
 
     GGML_API ggml_backend_graph_plan_t ggml_backend_graph_plan_create(ggml_backend_t backend, struct ggml_cgraph * cgraph);
@@ -311,6 +323,8 @@ extern "C" {
     GGML_API void                 ggml_backend_event_record(ggml_backend_event_t event, ggml_backend_t backend);
     GGML_API void                 ggml_backend_event_synchronize(ggml_backend_event_t event);
     GGML_API void                 ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event);
+// elapsed milliseconds between two event records (a first, b second); negative when b was recorded before a.
+// Both events must have completed before the query.  Backend-provided; same backend family required.
 
     //
     // Backend device
@@ -625,6 +639,15 @@ extern "C" {
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
+    // Set the batch width from which host weights are staged (uploaded ahead of the split that reads them).
+    // 0 (default): calibrated from the link. The calibration allocates a 512 MiB probe, which Windows does not give back.
+    // An explicit GGML_SCHED_STAGE_MIN_TOKENS wins over both.
+    GGML_API void                 ggml_backend_sched_set_stage_min_tokens(ggml_backend_sched_t sched, int64_t n_tokens);
+
+    // Run every supported op with host weights on the device, also below the backend's minimum batch size (default: false).
+    // Needs op_offload. For graphs that must not mix devices, where a small batch would otherwise be computed on the CPU.
+    GGML_API void                 ggml_backend_sched_set_offload_all(ggml_backend_sched_t sched, bool offload_all);
+
     //
     // Meta backend
     //
@@ -708,7 +731,22 @@ extern "C" {
     // single definition of the meta split size -- `ggml_backend_meta_stage_input` sizes the H2D ring slot
     // with it, and the host-expert stage region is sized from the same value, so the hole always holds the
     // largest upload the staging will ask for.  Returns the whole tensor for a mirrored split.
+    GGML_API size_t ggml_backend_meta_split_dev_bytes(
         const struct ggml_tensor * tensor, const struct ggml_backend_meta_split_state * split_state,
+        size_t n_devs, size_t dev);
+
+    // TODO #124: the backend's KV-REGION proc addresses, resolved for a Meta (tensor-split) device.  A Meta
+    // device carries no backend reg of its own, so a per-device VMM region reaches the KV cache and `--fit`
+    // only through these.  Each is a "does every child answer?" query: a child that does not provide the
+    // proc makes the whole call decline (nullptr/0/-1), because a window on some of the devices is exactly
+    // the silent surprise the invariants forbid.  The region itself stays per device (every child commits its
+    // own `cells` cells at its own cell stride).
+    //   - `cells = 0`: the buffer type of a growable region with NO window (the `--fit` probe), the same
+    //     distinction `ggml_backend_cuda_kv_region_buft` / `..._buft_split` makes per device.
+    GGML_API struct ggml_backend_buffer_type * ggml_backend_meta_kv_region_buft(
+        ggml_backend_dev_t meta_dev, size_t cells);
+
+    // 1 = this Meta buffer type is a KV region (every child answers the backend's own predicate), 0 = no.
     GGML_API int ggml_backend_meta_kv_region_is_kv_buft(ggml_backend_buffer_type_t buft);
 
     // Grow every child region to `n_cells` cells, with the UNPADDED used extent `n_used`.

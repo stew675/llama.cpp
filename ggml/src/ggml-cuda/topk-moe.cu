@@ -131,8 +131,11 @@ static void topk_moe_trace(const bool router, const ggml_tensor * logits, const 
 static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
     float norm_bias = 0.0f;
     if (denom) {
+        if (denom->op == GGML_OP_SCALE) {
             norm_bias = ggml_get_op_params_f32(denom, 1);
+        } else {
             clamp_val = ggml_get_op_params_f32(denom, 0);
+        }
     }
 
     topk_moe_config config;
@@ -281,7 +284,8 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
     if (!on || router->op != GGML_OP_MUL_MAT || router != logits || bias != nullptr || args.delayed_softmax ||
             ggml_get_op_params_i32(router, 1) == GGML_HINT_SRC0_IS_HADAMARD || bad_padding_clear ||
             ggml_cuda_mm_scaled(router) ||   // its weight-scale post-pass would be lost
-            (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) || y->type != GGML_TYPE_F32 ||
+            (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) ||
+            (y->type != GGML_TYPE_F32 && !(y->type == GGML_TYPE_BF16 && (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16))) ||
             router->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[0] % 2 != 0 || !ggml_is_contiguous(y) ||
             !ggml_is_contiguous(router) || y->ne[1] < 1 || y->ne[1] > 4 || y->ne[2] != 1 || y->ne[3] != 1 ||
@@ -366,7 +370,8 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
     L.ids        = (int32_t *) ids->data;
     L.x          = x->data;
     L.x_type     = x->type;
-    L.y          = (const float *) router->src[1]->data;
+    L.y          = router->src[1]->data;
+    L.y_type     = router->src[1]->type;
     L.ncols2     = (int) (x->ne[0] / 2);
     L.stride_row = (int64_t) (x->nb[1] / ggml_type_size(x->type));   // = nb[1] / sizeof(x_t)
 }
@@ -375,22 +380,31 @@ void ggml_cuda_router_topk_moe_launch(ggml_backend_cuda_context & ctx, const ggm
     const dim3 grid(L.grid_x, 1, 1);
     const dim3 block(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
-    const auto launch_t = [&](auto ne_c, auto x_c, auto t_c) {
+    const auto launch_t = [&](auto ne_c, auto x_c, auto t_c, auto y_c) {
         constexpr int NE = decltype(ne_c)::value;
         constexpr int T  = decltype(t_c)::value;
         using x_t = typename decltype(x_c)::type;
-        ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T>, launch_params,
+        using y_t = typename decltype(y_c)::type;
+        ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T, y_t>, launch_params,
             L.logits, L.weights, L.ids, (float *) nullptr, T,
             L.n_expert_used, L.clamp_val, L.scale_val, L.config,
-            (const x_t *) L.x, L.y, L.ncols2, L.stride_row, L.cnt);
+            (const x_t *) L.x, (const y_t *) L.y, L.ncols2, L.stride_row, L.cnt);
+    };
+    const auto launch_xy = [&](auto ne_c, auto x_c, auto y_c) {
+        switch (L.n_tokens) {
+            case 1: launch_t(ne_c, x_c, std::integral_constant<int, 1>{}, y_c); break;
+            case 2: launch_t(ne_c, x_c, std::integral_constant<int, 2>{}, y_c); break;
+            case 3: launch_t(ne_c, x_c, std::integral_constant<int, 3>{}, y_c); break;
+            case 4: launch_t(ne_c, x_c, std::integral_constant<int, 4>{}, y_c); break;
+            default: GGML_ABORT("fatal error");
+        }
     };
     const auto launch_x = [&](auto ne_c, auto x_c) {
-        switch (L.n_tokens) {
-            case 1: launch_t(ne_c, x_c, std::integral_constant<int, 1>{}); break;
-            case 2: launch_t(ne_c, x_c, std::integral_constant<int, 2>{}); break;
-            case 3: launch_t(ne_c, x_c, std::integral_constant<int, 3>{}); break;
-            case 4: launch_t(ne_c, x_c, std::integral_constant<int, 4>{}); break;
-            default: GGML_ABORT("fatal error");
+        if (L.y_type == GGML_TYPE_BF16) {
+            launch_xy(ne_c, x_c, topk_moe_type_tag<nv_bfloat16>{});
+        } else {
+            GGML_ASSERT(L.y_type == GGML_TYPE_F32);
+            launch_xy(ne_c, x_c, topk_moe_type_tag<float>{});
         }
     };
     const auto launch = [&](auto ne_c) {
