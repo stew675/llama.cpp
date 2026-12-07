@@ -58,13 +58,40 @@ bool llama_kv_cache::kq_mask_derived_multiseq_enabled() {
 }
 
 bool llama_kv_cache::kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t n_seqs, llama_pos pos_max) const {
+    if (n_stream > 1) {
+        if (!kq_mask_derived_multistream_enabled() || n_seqs == 0 || n_seqs > n_stream) {
+            return false;
+        }
+        uint32_t s0 = n_stream;
+        uint32_t s1 = 0;
+        std::vector<uint8_t> seen_stream(n_stream, 0);
+        for (uint32_t k = 0; k < n_seqs; ++k) {
+            if (seqs[k] < 0 || (size_t) seqs[k] >= seq_to_stream.size()) {
+                return false;
+            }
+            const uint32_t strm = seq_to_stream[seqs[k]];
+            if (strm >= n_stream || seen_stream[strm]) {
+                return false;
+            }
+            seen_stream[strm] = 1;
+            s0 = std::min(s0, strm);
+            s1 = std::max(s1, strm);
+        }
+        // streams must form a contiguous range [s0, s1] matching get_k() slice width
+        return (s1 - s0 + 1) == n_seqs;
+    }
+
+    if (!kq_mask_derived_multiseq_enabled() || n_seqs > LLAMA_MAX_SEQ || pos_max >= KQ_DERIVED_SEQ_STRIDE) {
         return false;
+    }
 
     const auto & cells = v_cells[0];
 
     llama_kv_cells::seq_set_t in_batch;
     for (uint32_t k = 0; k < n_seqs; ++k) {
+        if (seqs[k] < 0 || seqs[k] >= LLAMA_MAX_SEQ || cells.seq_pos_max(seqs[k]) >= KQ_DERIVED_SEQ_STRIDE) {
             return false;
+        }
         in_batch.set(seqs[k]);
     }
 
@@ -84,19 +111,88 @@ bool llama_kv_cache::kq_mask_derivable_seqs(const llama_seq_id * seqs, uint32_t 
     return true;
 }
 
-bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
+bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch, const slot_info * sinfo) const {
     // alibi writes a distance into the mask, that is a value, not a predicate
     if (hparams.use_alibi) {
         return false;
     }
 
-    // a single KV stream too: build_attn_mha derives the attention stream count from the KV tensor
-    // (k->ne[3] == the cache's n_stream), so a multi-stream cache (n_seq_max > 1 without kv_unified)
-    // cannot use the derived form even when the ubatch holds a single sequence.  Without this the
-    // derived tok_lo is built for one stream while Q is reshaped for n_seq_max streams and the
-    // shape assert in ggml_flash_attn_ext_add_kq_derived fires at context creation.
-    if (n_stream != 1) {
-        return false;
+    if (n_stream > 1) {
+        if (!kq_mask_derived_multistream_enabled()) {
+            return false;
+        }
+
+        const uint32_t ns = ubatch.n_seqs_unq;
+        if (ns == 0 || !ubatch.equal_seqs() || ubatch.n_tokens % ns != 0) {
+            return false;
+        }
+
+        // build_attn_mha derives attention stream count from k->ne[3] == sinfo.s1 - sinfo.s0 + 1
+        if (sinfo != nullptr) {
+            const uint32_t ns_kv = sinfo->s1 - sinfo->s0 + 1;
+            if (ns_kv != ns) {
+                return false;
+            }
+        }
+
+        const uint32_t n_tps = ubatch.n_tokens / ns;
+        // per-stream query length must exceed vec/decode threshold
+        if (n_tps <= 8) {
+            return false;
+        }
+
+        uint32_t s0_expected = 0;
+        for (uint32_t s = 0; s < ns; ++s) {
+            const llama_seq_id seq_s = ubatch.seq_id_unq[s];
+            if (seq_s < 0 || (size_t) seq_s >= seq_to_stream.size()) {
+                return false;
+            }
+            const uint32_t strm = seq_to_stream[seq_s];
+            if (strm >= n_stream) {
+                return false;
+            }
+            if (s == 0) {
+                s0_expected = sinfo != nullptr ? sinfo->s0 : strm;
+            }
+            if (strm != s0_expected + s) {
+                return false;
+            }
+            for (uint32_t ii = 0; ii < n_tps; ++ii) {
+                const uint32_t i = s*n_tps + ii;
+                if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i] == nullptr || ubatch.seq_id[i][0] != seq_s) {
+                    return false;
+                }
+            }
+        }
+
+        if (ubatch.is_pos_2d()) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                const llama_pos p = ubatch.pos[i];
+
+                if (p != ubatch.pos[i + ubatch.n_tokens    ] ||
+                    p != ubatch.pos[i + 2*ubatch.n_tokens]) {
+                    return false;
+                }
+            }
+
+            for (uint32_t s = 0; s < ns; ++s) {
+                const llama_seq_id seq_s = ubatch.seq_id_unq[s];
+                const auto & cells = v_cells.at(seq_to_stream[seq_s]);
+
+                for (uint32_t j = 0; j < cells.size(); ++j) {
+                    if (cells.is_empty(j) || !cells.seq_has(j, seq_s)) {
+                        continue;
+                    }
+
+                    const auto & e = cells.ext_get(j);
+                    if (e.x != e.y || e.x != cells.pos_get(j)) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
     }
 
     // prefill-shaped batches only: below this the packed mask is a few hundred KiB, the launcher may
@@ -119,7 +215,9 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
             }
             pos_max = std::max(pos_max, ubatch.pos[i]);
         }
+        if (!kq_mask_derivable_seqs(ubatch.seq_id_unq, ubatch.n_seqs_unq, pos_max)) {
             return false;
+        }
     }
 
     // M-RoPE: the derived form carries no 2-D ext clause, so it is only usable while the positions
@@ -141,6 +239,7 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
             in_batch.set(ubatch.seq_id_unq[k]);
         }
 
+        for (uint32_t j = 0; j < cells.size(); ++j) {
             if (cells.is_empty(j) || (cells.seq_get_all(j) & in_batch).none()) {
                 continue;
             }
@@ -150,6 +249,7 @@ bool llama_kv_cache::kq_mask_derivable(const llama_ubatch & ubatch) const {
             if (e.x != e.y || e.x != cells.pos_get(j)) {
                 return false;
             }
+        }
     }
 
     return true;
@@ -162,12 +262,89 @@ void llama_kv_cache::set_input_kq_derived(
     GGML_ASSERT(ggml_backend_buffer_is_host(tok_lo->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(tok_hi->buffer));
 
-    const int64_t n_kv     = cell_pos->ne[0];
+    const int64_t n_kv       = cell_pos->ne[0];
     const int64_t n_stream_l = cell_pos->ne[1];
-    const int64_t n_tps    = tok_lo->ne[0];
+    const int64_t n_tps      = tok_lo->ne[0];
 
     GGML_ASSERT(tok_hi->ne[0] == n_tps && tok_lo->ne[1] == n_stream_l && tok_hi->ne[1] == n_stream_l);
     GGML_ASSERT(n_tps*n_stream_l == (int64_t) ubatch->n_tokens);
+
+    // see llama_non_causal_type - same adjustment as set_input_attn_mask
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+        causal_attn = swa_type == LLAMA_SWA_TYPE_NONE;
+    }
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
+        causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
+    }
+
+    // the min position in the batch for each sequence
+    llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+    std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+
+        seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+    }
+
+    const bool swa = swa_type != LLAMA_SWA_TYPE_NONE;
+    const bool swa_full = !causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL;
+
+    int32_t * cell_pos_data = (int32_t *) cell_pos->data;
+    int32_t * tok_lo_data   = (int32_t *) tok_lo->data;
+    int32_t * tok_hi_data   = (int32_t *) tok_hi->data;
+
+    if (n_stream > 1) {
+        GGML_ASSERT(n_stream_l >= 1 && n_stream_l == (int64_t) ubatch->n_seqs_unq);
+
+        for (int64_t s = 0; s < n_stream_l; ++s) {
+            const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+
+            int32_t * cp_s = cell_pos_data + s*n_kv;
+            int32_t * lo_s = tok_lo_data   + s*n_tps;
+            int32_t * hi_s = tok_hi_data   + s*n_tps;
+
+            for (int64_t j = 0; j < n_kv; ++j) {
+                const bool own = !cells.is_empty((uint32_t) j) && cells.seq_has((uint32_t) j, seq_id);
+
+                cp_s[j] = own ? (int32_t) cells.pos_get((uint32_t) j) : INT32_MIN;
+            }
+
+            for (int64_t ii = 0; ii < n_tps; ++ii) {
+                const int64_t i = s*n_tps + ii;
+                const llama_pos p1 = ubatch->pos[i];
+                const llama_pos hi = causal_attn ? p1 : INT32_MAX;
+
+                llama_pos lo = 0;
+                if (swa) {
+                    switch (swa_type) {
+                        case LLAMA_SWA_TYPE_STANDARD:
+                            lo = p1 - (llama_pos) n_swa + 1;
+                            break;
+                        case LLAMA_SWA_TYPE_CHUNKED:
+                            lo = (p1/(llama_pos) n_swa)*(llama_pos) n_swa;
+                            break;
+                        default:
+                            lo = 0;
+                            break;
+                    }
+
+                    if (swa_full) {
+                        lo = std::min(lo, seq_pos_min[seq_id]);
+                    }
+                }
+
+                if (lo < 0) {
+                    lo = 0;
+                }
+
+                lo_s[ii] = (int32_t) lo;
+                hi_s[ii] = (int32_t) hi;
+            }
+        }
+        return;
+    }
 
     // the derived form is only created for the shape kq_mask_derivable() accepts; the asserts above
     // and here keep the fill aligned with the packed fill in set_input_kq_mask
@@ -179,21 +356,6 @@ void llama_kv_cache::set_input_kq_derived(
     auto seq_offset = [&](llama_seq_id s) -> int32_t {
         return multi_seq ? ubatch->seq_idx[s]*KQ_DERIVED_SEQ_STRIDE : 0;
     };
-
-    // see llama_non_causal_type - same adjustment as set_input_kq_mask
-    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
-        causal_attn = swa_type == LLAMA_SWA_TYPE_NONE;
-    }
-
-    // the min position in the batch for each sequence
-        const llama_seq_id seq_id = ubatch->seq_id[i][0];
-
-    const bool swa = swa_type != LLAMA_SWA_TYPE_NONE;
-    const bool swa_full = !causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL;
-
-    int32_t * cell_pos_data = (int32_t *) cell_pos->data;
-    int32_t * tok_lo_data   = (int32_t *) tok_lo->data;
-    int32_t * tok_hi_data   = (int32_t *) tok_hi->data;
 
     // per-cell positions (INT32_MIN = never visible)
     if (!multi_seq) {
@@ -240,6 +402,7 @@ void llama_kv_cache::set_input_kq_derived(
 
               llama_pos lo   = 0;
 
+        if (swa) {
             switch (swa_type) {
                 case LLAMA_SWA_TYPE_STANDARD:
                     lo = p1 - (llama_pos) n_swa + 1;
@@ -254,6 +417,11 @@ void llama_kv_cache::set_input_kq_derived(
 
             // LLAMA_NON_CAUSAL_TYPE_SWA_FULL keeps every cell at or after the batch's first position
             // of this sequence, i.e. a union of two ranges - the floor lowers to seq_pos_min
+            if (swa_full) {
+                lo = std::min(lo, seq_pos_min[seq_id]);
+            }
+        }
+
         if (lo < 0) {
             lo = 0;
         }
@@ -263,6 +431,18 @@ void llama_kv_cache::set_input_kq_derived(
     }
 }
 // ==============================================================================================
+
+uint32_t llama_kv_cache_context::get_n_stream() const {
+    if (!sinfos.empty() && i_cur < sinfos.size()) {
+        return sinfos[i_cur].s1 - sinfos[i_cur].s0 + 1;
+    }
+    return kv->get_n_stream();
+}
+
+bool llama_kv_cache_context::kq_mask_derivable(const llama_ubatch & ubatch) const {
+    const llama_kv_cache::slot_info * sinfo = (!sinfos.empty() && i_cur < sinfos.size()) ? &sinfos[i_cur] : nullptr;
+    return kv->kq_mask_derivable(ubatch, sinfo);
+}
 
 void llama_kv_cache_context::set_input_kq_derived(
         ggml_tensor * cell_pos, ggml_tensor * tok_lo, ggml_tensor * tok_hi,

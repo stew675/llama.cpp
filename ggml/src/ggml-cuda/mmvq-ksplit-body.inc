@@ -24,6 +24,20 @@
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
     const     int tid = nwarps > 1 ? warp_size*threadIdx.y + threadIdx.x : threadIdx.x;
+#if defined(RDNA4)
+    __shared__ uint32_t iq3s_grid_sh[type == GGML_TYPE_IQ3_S ? 512 : 1];
+    if constexpr (type == GGML_TYPE_IQ3_S) {
+#pragma unroll
+        for (int g_idx = tid; g_idx < 512; g_idx += nwarps * warp_size) {
+            iq3s_grid_sh[g_idx] = iq3s_grid[g_idx];
+        }
+        __syncthreads();
+    }
+#endif
+    // nrows_loop > 0 (row_loop types only): a smaller grid walks the rows, block b taking row group b, b + gridDim.x, ...
+    // (groups of rows_per_cuda_block rows; see GGML_MMVQ_RDNA4_DECODE_GRID). Each row is still one warp's unchanged dot
+    // product. For every other
+    // instantiation the loop body runs once.
     constexpr bool row_loop = mmvq_decode_grid_loop_type(type) && ncols_dst == 1 && rows_per_cuda_block <= 2 && nwarps == 1;
     for (int row0_g = rows_per_cuda_block*(MMVQ_KSPLIT_BLOCK_X); ; row0_g += rows_per_cuda_block*gridDim.x) {
     if (nrows_loop != 0 && uint32_t(row0_g) >= nrows_loop) {
@@ -183,6 +197,7 @@
             if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    const size_t off = (size_t)(kbx_offset + i*stride_row_x + kbx_pf) * ggml_cuda_type_traits<type>::bs;
                     ggml_cuda_prefetch_l2((const char *) vx + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
@@ -194,6 +209,81 @@
         }
 #endif
 
+#if defined(RDNA4)
+        if constexpr (type == GGML_TYPE_IQ3_S) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const block_iq3_s * bq3 = (const block_iq3_s *) vx + (kbx_offset + i*stride_row_x + kbx);
+                const int2      qs_packed = make_int2(get_int_b2(bq3->qs, kqs + 0), get_int_b2(bq3->qs, kqs + 1));
+                const uint8_t * qs        = (const uint8_t *) &qs_packed;
+                const int       qh        = bq3->qh[kqs/2];
+                const int       signs_packed_32 = get_int_b2(bq3->signs, kqs/2);
+                const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
+
+                int w[8];
+#pragma unroll
+                for (int l0 = 0; l0 < 8; l0 += 2) {
+                    const uint32_t g0 = iq3s_grid_sh[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
+                    const uint32_t g1 = iq3s_grid_sh[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+                    w[l0 + 0] = apply_ksigns(g0, signs_packed_8[l0/2], 0);
+                    w[l0 + 1] = apply_ksigns(g1, signs_packed_8[l0/2], 4);
+                }
+                const int   scale_i = 1 + 2*((bq3->scales[kqs/4] >> ((kqs << 1) & 0x04)) & 0x0F);
+                const float d_w     = __half2float(bq3->d);
+
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    const block_q8_1 * bq8 = &y[j*stride_col_y + kby + kqs/2];
+                    int sumi = 0;
+#pragma unroll
+                    for (int l0 = 0; l0 < 8; ++l0) {
+                        const int u = get_int_b4(bq8->qs, l0);
+                        sumi = ggml_cuda_dp4a(w[l0], u, sumi);
+                    }
+                    sumi = ggml_cuda_mul_small(sumi, scale_i);
+                    const float d = d_w * __low2float(bq8->ds);
+                    tmp[j][i] += d * sumi;
+                }
+
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        const block_iq3_s * bg3 = (const block_iq3_s *) vgate + (kbx_offset + i*stride_row_x + kbx);
+                        const int2      gqs_packed = make_int2(get_int_b2(bg3->qs, kqs + 0), get_int_b2(bg3->qs, kqs + 1));
+                        const uint8_t * gqs        = (const uint8_t *) &gqs_packed;
+                        const int       gqh        = bg3->qh[kqs/2];
+                        const int       gsigns_32  = get_int_b2(bg3->signs, kqs/2);
+                        const uint8_t * gsigns_8   = (const uint8_t *) &gsigns_32;
+
+                        int wg[8];
+#pragma unroll
+                        for (int l0 = 0; l0 < 8; l0 += 2) {
+                            const uint32_t g0 = iq3s_grid_sh[gqs[l0 + 0] | ((gqh << (8 - l0)) & 0x100)];
+                            const uint32_t g1 = iq3s_grid_sh[gqs[l0 + 1] | ((gqh << (7 - l0)) & 0x100)];
+                            wg[l0 + 0] = apply_ksigns(g0, gsigns_8[l0/2], 0);
+                            wg[l0 + 1] = apply_ksigns(g1, gsigns_8[l0/2], 4);
+                        }
+                        const int   gscale_i = 1 + 2*((bg3->scales[kqs/4] >> ((kqs << 1) & 0x04)) & 0x0F);
+                        const float gd_w     = __half2float(bg3->d);
+
+#pragma unroll
+                        for (int j = 0; j < ncols_dst; ++j) {
+                            const block_q8_1 * bq8 = &y[j*stride_col_y + kby + kqs/2];
+                            int sumi = 0;
+#pragma unroll
+                            for (int l0 = 0; l0 < 8; ++l0) {
+                                const int u = get_int_b4(bq8->qs, l0);
+                                sumi = ggml_cuda_dp4a(wg[l0], u, sumi);
+                            }
+                            sumi = ggml_cuda_mul_small(sumi, gscale_i);
+                            const float d = gd_w * __low2float(bq8->ds);
+                            tmp_gate[j][i] += d * sumi;
+                        }
+                    }
+                }
+            }
+        } else
+#endif
+        {
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
@@ -213,6 +303,7 @@
                     }
                 }
             }
+        }
         }
     }
 

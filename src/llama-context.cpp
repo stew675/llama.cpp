@@ -25,6 +25,7 @@
 #include "ggml-qsa.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -78,6 +79,7 @@
         }
     }
     return false;
+}
 
 // issue #238: does this batch carry a non-degenerate 2-D (M-RoPE) position?  Only an embedding entry (an
 // image/audio chunk, i.e. no token id) can: the batch allocator expands a text entry to [p, p, p, 0], so a
@@ -570,9 +572,943 @@ llama_context::llama_context(
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
+    // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
+    //     may need to be backend-dependent
+    LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
+
+    t_start_us = model.t_start_us;
+    t_load_us  = model.t_load_us;
+
+    // the Meta backend view slot PAIR this context owns (see meta_slot_base): a target plus an in-model MTP
+    // draft is TWO contexts over one model, and a role-derived slot gave them one shared pair, which resolved
+    // the target's graph-local views of a merged-layout GGUF's hc weights through the draft's per-device
+    // tensors (issue #430: incoherent output from the first verify step under `-sm tensor`).
+    meta_slot_pair = meta_slot_pairs().acquire();
+    if (meta_slot_pair < 0) {
         LLAMA_LOG_WARN("%s: %d contexts are already alive and the Meta backend has only %d view-slot pairs: "
+                "this context WRAPS to pair 0 and shares its views with the first one.  A graph that registers "
+                "graph-local views over a Meta-buffer tensor (the merged-layout hyper-connection weights) can "
+                "then resolve the other context's per-device tensors\n",
                 __func__, llama_meta_slot_pairs::n_pairs, llama_meta_slot_pairs::n_pairs);
+        meta_slot_pair = 0;
     }
+    meta_slot_base = 2*meta_slot_pair;
+    // DEBUG, not INFO: a per-context line at INFO would change the startup log of every single-context run
+    // (llama-cli, llama-bench, every gate) for a diagnostic only a multi-context run reads.
+    LLAMA_LOG_DEBUG("%s: this context %p owns Meta view slots %d/%d (slot pair %d of %d)\n",
+            __func__, (const void *) this, meta_slot_base, meta_slot_base + 1,
+            meta_slot_pair, llama_meta_slot_pairs::n_pairs);
+
+    const auto & hparams = model.hparams;
+
+    llama_context_set_fa_tensor_parallel_hint(model);
+
+    cparams.n_seq_max = std::max(1u, params.n_seq_max);
+    if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
+        throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
+    }
+
+    cparams.n_rs_seq = params.n_rs_seq;
+    // TEMP diagnostic (wip/moe-verify-fusions): force the target's snapshot depth independently of the
+    // spec config, to A/B the n_rs_seq=0 (plain) vs n_rs_seq>0 (MTP) GDN/conv path with the cache armed.
+    bool rs_forced = false;
+    if (const char * e = getenv("GGML_FORCE_N_RS_SEQ")) {
+        cparams.n_rs_seq = (uint32_t) atoi(e);
+        rs_forced = true;
+    }
+    if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
+        LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
+                        __func__, cparams.n_rs_seq);
+        cparams.n_rs_seq = 0;
+    }
+    // Delta-net rollback keeps ONE state and the inputs of the last ubatch; the gdn op replays the kept
+    // tokens before the new ones.  That is the delivery's only rollback engine (campaign TODO #401,
+    // measured on the delivery's own shapes: 4.5x less recurrent state than the snapshot engine it
+    // replaced, decode parity, prefill -1.4 %) -- the per-token snapshot form is gone, with its
+    // `n_rs_batch` bound, its `s_copy_extra` relocation and `LLAMA_RS_MOVED_OUT_ROLLBACK`.  Upstream's
+    // architecture list is kept verbatim below: if it grows, this block is the one that decides.
+    // (upstream 67c5ad3dd: NEMOCHONK joins the delta-net rollback list; TODO: consider a dedicated
+    // llm_arch_supports_rs_replay helper for the delta-net architecture list)
+    const bool arch_replays = hparams.causal_attn && (
+            model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+            model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_NEMOCHONK ||
+            // KDA
+            model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
+            model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
+
+    // A deeper rollback asked for long n-gram drafts (port of rdna-lab D169 v2.2, `n_rs_seq_replay`; common sets
+    // it behind LLAMA_NGRAM_V2_REPLAY=1).  Only where the arch rolls back by replay: replay keeps one state plus
+    // the inputs and conv columns of the pending tokens, so the depth costs memory linear in it (Qwen3.8 27B,
+    // 48 gated delta net layers: 72 KiB per layer per token of depth, the RS buffer of one sequence 163 MiB at
+    // depth 3 and 367 MiB at depth 63), while the K-snapshot form of the other archs would hold a full state
+    // (3 MiB per layer there) per token.  Refused, with the reason, where it cannot hold:
+    //   - an MTP draft context keeps no recurrent state of the target;
+    //   - a window that is a hard draft limit (n_rs_seq_draft_cap, if one was already applied);
+    //   - more than one sequence: llama_batch_allocr::split_equal() may split a long verify across ubatches
+    //     when another sequence shares the batch, and the rollback only reaches the last ubatch (D169 section 13);
+    //   - a ubatch that cannot hold the rollback tail: split_equal() asserts n_ubatch > n_rs_seq + 1, so the
+    //     depth is lowered to n_ubatch - 2 rather than aborting there.
+    // The NemoChonk tensor-split hard cap is applied AFTER this raise, so a replay request cannot lift the
+    // 16-segment split-state window either (the request is raised, then capped, and the server draft cap set).
+    if (params.n_rs_seq_replay > cparams.n_rs_seq && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+        uint32_t n_ub = params.n_ubatch == 0 ? params.n_batch : std::min(params.n_batch, params.n_ubatch);
+        if (params.n_ctx > 0) {
+            n_ub = std::min(n_ub, params.n_ctx);
+        }
+        const uint32_t n_fit = n_ub >= 2 ? n_ub - 2 : 0;
+        const uint32_t n_want = std::min(params.n_rs_seq_replay, n_fit);
+        if (!arch_replays) {
+            LLAMA_LOG_INFO("%s: n_rs_seq_replay = %u ignored: %s does not roll back by replay (long drafts keep the "
+                    "host checkpoint)\n", __func__, params.n_rs_seq_replay, llm_arch_name(model.arch));
+        } else if (cparams.n_rs_seq_draft_cap) {
+            // The window above is a hard draft limit (NemoChonk under tensor split: a split state holds 16
+            // segments), so it may not be raised; the server caps the drafts at it instead.
+            LLAMA_LOG_WARN("%s: n_rs_seq_replay = %u ignored: the recurrent rollback window %u is a hard draft cap "
+                    "here (llama_n_rs_seq_draft_cap); drafts are capped at it\n",
+                    __func__, params.n_rs_seq_replay, cparams.n_rs_seq);
+        } else if (cparams.n_seq_max > 1) {
+            LLAMA_LOG_WARN("%s: n_rs_seq_replay = %u ignored: the replay rollback of long drafts needs one sequence "
+                    "(n_seq_max = %u; -np 1); long drafts keep the host checkpoint\n",
+                    __func__, params.n_rs_seq_replay, cparams.n_seq_max);
+        } else if (n_want <= cparams.n_rs_seq) {
+            LLAMA_LOG_WARN("%s: n_rs_seq_replay = %u ignored: n_ubatch %u holds a rollback of at most %u tokens\n",
+                    __func__, params.n_rs_seq_replay, n_ub, n_fit);
+        } else {
+            if (n_want < params.n_rs_seq_replay) {
+                LLAMA_LOG_WARN("%s: n_rs_seq_replay = %u lowered to %u: n_ubatch %u must hold n_rs_seq + 2 tokens; "
+                        "drafts longer than %u keep the host checkpoint\n",
+                        __func__, params.n_rs_seq_replay, n_want, n_ub, n_want);
+            }
+            LLAMA_LOG_INFO("%s: n_rs_seq raised from %u to %u for long n-gram drafts (replay rollback)\n",
+                    __func__, cparams.n_rs_seq, n_want);
+            cparams.n_rs_seq = n_want;
+        }
+    }
+
+    // NemoChonk on a Meta (tensor split) device: every column of the replay conv row is two split segments (its k and
+    // v heads differ in width), and a split state holds 16, so the window is at most 16/2 - (d_conv - 1) - 1 drafts.
+    // The window is then a hard draft limit: the server caps every draft at llama_n_rs_seq (llama_n_rs_seq_draft_cap),
+    // since a longer draft (e.g. an ngram-mod draft longer than the MTP n-max the window was sized for) would take the
+    // checkpoint path, which is not exact for NemoChonk.  Applied after the n-gram replay raise above so a replay
+    // request cannot lift the cap (including when n_rs_seq started at 0 with ngram-v2 alone).
+    if (cparams.n_rs_seq > 0 && model.arch == LLM_ARCH_NEMOCHONK) {
+        bool meta = false;
+        for (const auto & dev : model.devices) {
+            meta = meta || dev.is_meta;
+        }
+        if (meta) {
+            const int64_t n_max = std::max<int64_t>(0, 16/2 - ((int64_t) hparams.ssm_d_conv - 1) - 1);
+            if ((int64_t) cparams.n_rs_seq > n_max) {
+                LLAMA_LOG_WARN("%s: NemoChonk under tensor split: recurrent rollback window %u -> %u (the server caps its drafts at it)\n", __func__, cparams.n_rs_seq, (uint32_t) n_max);
+                cparams.n_rs_seq = (uint32_t) n_max;
+            }
+            cparams.n_rs_seq_draft_cap = true;
+        }
+    }
+
+    cparams.rs_replay = cparams.n_rs_seq > 0 && arch_replays;
+
+    cparams.n_threads               = params.n_threads;
+    cparams.n_threads_batch         = params.n_threads_batch;
+    cparams.yarn_ext_factor         = params.yarn_ext_factor  >= 0.0f ? params.yarn_ext_factor  : hparams.yarn_ext_factor;
+    cparams.yarn_attn_factor        = params.yarn_attn_factor >= 0.0f ? params.yarn_attn_factor : hparams.yarn_attn_factor;
+    cparams.yarn_beta_fast          = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
+    cparams.yarn_beta_slow          = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
+    cparams.embeddings              = params.embeddings;
+    cparams.embeddings_input_dev    = false;
+    cparams.embeddings_nextn        = false;
+    cparams.embeddings_nextn_masked = false;
+    cparams.offload_kqv             = params.offload_kqv;
+    cparams.two_lane_prefill        = params.two_lane_prefill;
+    cparams.no_perf                 = params.no_perf;
+
+    // +1: id n_layer() taps the output of the last layer ("input" of the head)
+    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
+    cparams.embeddings_layer_inp_dev  = false;
+    cparams.embeddings_layer_inp_attn = false;
+    cparams.embeddings_nextn_dev      = false;
+    cparams.ctx_state_src             = nullptr;
+    embd_layer_inp.resize(hparams.n_layer() + 1);
+    for (const int32_t lid : model.embeddings_layer_inp_preset) {
+        if (lid >= 0 && (size_t) lid < cparams.embeddings_layer_inp.size()) {
+            cparams.embeddings_layer_inp[lid] = true;
+        }
+    }
+
+    cparams.ctx_type          = params.ctx_type;
+    cparams.rope_scaling_type = params.rope_scaling_type;
+    cparams.pooling_type      = params.pooling_type;
+
+    cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
+    cparams.rope_freq_base   = params.rope_freq_base  == 0.0f ? hparams.rope_freq_base_train  : params.rope_freq_base;
+    cparams.rope_freq_scale  = params.rope_freq_scale == 0.0f ? hparams.rope_freq_scale_train : params.rope_freq_scale;
+
+    cparams.n_ctx_orig_yarn  = params.yarn_orig_ctx    != 0 ? params.yarn_orig_ctx    :
+                               hparams.n_ctx_orig_yarn != 0 ? hparams.n_ctx_orig_yarn :
+                                                              hparams.n_ctx_train;
+
+    cparams.cb_eval           = params.cb_eval;
+    cparams.cb_eval_user_data = params.cb_eval_user_data;
+
+    cparams.ctx_other = nullptr;
+
+    // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
+    ctx_parent = params.ctx_other;
+
+    // TODO: more generic
+    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        if (params.ctx_other == nullptr) {
+            // TODO: change from runtime_error to llama_exception to avoid printing error message
+            throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
+        }
+
+        cparams.ctx_other = params.ctx_other;
+    }
+
+    if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_QWEN4EXP) {
+        if (model.tok_embd == nullptr || model.output == nullptr) {
+            if (params.ctx_other == nullptr) {
+                throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
+            }
+            cparams.ctx_other = params.ctx_other;
+        } else if (model.arch == LLM_ARCH_DFLASH) {
+            // used to read the target's layer input device buffer
+            cparams.ctx_other = params.ctx_other;
+        }
+
+        // draft reads the concatenated target layer features (EAGLE3/DFLASH; qwen4exp has no target layer list)
+        if (params.ctx_other && (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH)) {
+            const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
+
+            for (const auto id : model.target_layer_ids) {
+                if (id < 0 || (uint32_t) id > hparams_tgt.n_layer()) {
+                    throw std::runtime_error(format("%s target layer id %d is out of range [0, %u]",
+                                                    model.arch_name().c_str(), id, hparams_tgt.n_layer()));
+                }
+            }
+
+            const uint64_t n_embd_inp_enc = (uint64_t) model.target_layer_ids.size() * hparams_tgt.n_embd;
+            if (n_embd_inp_enc != hparams.n_embd_inp_enc()) {
+                throw std::runtime_error(model.arch_name() + " encoder width mismatch: draft " +
+                                         std::to_string(hparams.n_embd_inp_enc()) + " != target " + std::to_string(n_embd_inp_enc));
+            }
+        }
+    }
+
+    // older DFlash GGUFs for M-RoPE targets have no rope sections
+    // NeoX rope == degenerate M-RoPE [n_rot/2, 0, 0, 0], so switch the draft to M-RoPE to follow the target positions
+    if (model.arch == LLM_ARCH_DFLASH && params.ctx_other != nullptr &&
+            params.ctx_other->get_model().hparams.n_pos_per_embd() > 1 &&
+            hparams.rope_type == LLAMA_ROPE_TYPE_NEOX && model.layers[0].rope_freqs == nullptr) {
+        LLAMA_LOG_WARN("%s: DFlash draft has no rope sections but the target uses M-RoPE, using [%u, 0, 0, 0]\n", __func__, hparams.n_rot_full / 2);
+        auto & hparams_mut = const_cast<llama_model &>(model).hparams;
+        hparams_mut.rope_sections = { (int) hparams.n_rot_full / 2, 0, 0, 0 };
+        hparams_mut.rope_type     = llama_model_rope_type(&model);
+        GGML_ASSERT(hparams.rope_type == LLAMA_ROPE_TYPE_MROPE);
+        balloc = std::make_unique<llama_batch_allocr>(hparams.n_pos_per_embd(), llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
+    }
+
+    if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
+        cparams.rope_scaling_type = hparams.rope_scaling_type_train;
+    }
+
+    if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_NONE) {
+        cparams.rope_freq_scale = 1.0f; // never scale if scaling type is none
+    }
+
+    if (cparams.yarn_ext_factor < 0.0f) { // negative indicates 'not set'
+        cparams.yarn_ext_factor = cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_YARN ? 1.0f : 0.0f;
+    }
+
+    cparams.yarn_attn_factor = model.get_yarn_attn_factor(cparams);
+    if (cparams.yarn_ext_factor != 0) {
+        const float factor = 1.0f / cparams.rope_freq_scale;
+        // ggml re-applies mscale * (1 + 0.1f * logf(1.0f / freq_scale)) when ext_factor != 0, so cancel it here
+        // ref: https://github.com/ggml-org/llama.cpp/discussions/7416
+        cparams.yarn_attn_factor *= 1.0f / (1.0f + 0.1f * logf(factor));
+    }
+    cparams.yarn_attn_factor *= hparams.rope_attn_factor;
+
+    if (cparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
+        if (hparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
+            cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
+        } else {
+            cparams.pooling_type = hparams.pooling_type;
+        }
+    }
+
+    if (params.attention_type == LLAMA_ATTENTION_TYPE_UNSPECIFIED) {
+        cparams.causal_attn = hparams.causal_attn;
+    } else {
+        cparams.causal_attn = params.attention_type == LLAMA_ATTENTION_TYPE_CAUSAL;
+    }
+
+    cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
+
+    // the KV cache is shared with ctx_other, so follow its flash attention setting instead of resolving it here:
+    // the probe disables it when the layers and the shared KV are on different devices, which breaks a quantized V cache
+    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        const bool flash_attn_other = cparams.ctx_other->get_cparams().flash_attn;
+        if (!cparams.auto_fa && cparams.flash_attn != flash_attn_other) {
+            LLAMA_LOG_WARN("%s: flash_attn = %d does not match the context the KV cache is shared with, using %d\n",
+                    __func__, cparams.flash_attn, flash_attn_other);
+        }
+        cparams.flash_attn = flash_attn_other;
+        cparams.auto_fa    = false;
+    }
+
+    cparams.kq_mask_derived = true;
+    cparams.auto_kq_mask_derived = true;
+    {
+        const char * LLAMA_KQ_MASK_DERIVED = getenv("LLAMA_KQ_MASK_DERIVED");
+        if (LLAMA_KQ_MASK_DERIVED) {
+            // only an explicit 0 forces the packed mask - the probe below stays in charge of whether
+            // the backend can actually run the derived form
+            cparams.kq_mask_derived = atoi(LLAMA_KQ_MASK_DERIVED) != 0;
+            cparams.auto_kq_mask_derived = cparams.kq_mask_derived;
+            LLAMA_LOG_INFO("%s: derived kq mask = %d (env)\n", __func__, cparams.kq_mask_derived);
+        }
+    }
+
+    // issue #238: the packed kq mask costs 2 bytes per KV cell per ubatch token (860 MiB of VRAM plus as
+    // much pinned host memory at -c 220160 -ub 2048) and only a batch the derived form cannot serve needs
+    // it.  For an M-RoPE model (Qwen3.x is IMROPE even for text) that is a batch carrying non-degenerate
+    // 2-D positions, i.e. an image/audio chunk from a multimodal projector.  Two signals decide it:
+    //   * `params.pos_2d` - the caller declares that 2-D positions can reach this context (`common` sets
+    //     it when --mmproj is given), so a multimodal run keeps the worst-case reserve at load time and
+    //     never has to grow later;
+    //   * `kq_mask_pos_2d_seen` - latched in decode() when a 2-D batch actually arrives from a caller that
+    //     did not declare it, which forces one re-reserve with the packed mask.
+    // Without either, the much smaller derived layout is reserved: a text-only M-RoPE context never pays.
+    // LLAMA_KQ_MASK_PACKED_RESERVE=1 forces the packed reserve for every M-RoPE context (the pre-r160
+    // behaviour); =0 forces the derived one and disables the latch (the growth path is the fallback).
+    cparams.kq_mask_pos_2d        = params.pos_2d;
+    cparams.kq_mask_packed_reserve = -1;
+    {
+        const char * e = getenv("LLAMA_KQ_MASK_PACKED_RESERVE");
+        if (e != nullptr) {
+            cparams.kq_mask_packed_reserve = atoi(e) != 0 ? 1 : 0;
+            LLAMA_LOG_INFO("%s: packed kq mask reserve = %d (env)\n", __func__, cparams.kq_mask_packed_reserve);
+        } else if (cparams.kq_mask_pos_2d && hparams.n_pos_per_embd() > 1) {
+            LLAMA_LOG_INFO("%s: packed kq mask reserve = 1 (2-D positions declared, e.g. a multimodal projector)\n",
+                    __func__);
+        }
+    }
+
+
+    // TODO #345 (c): the Lightning Indexer probe is inert ON PURPOSE.  Its backend predicate is
+    // shape-dependent (q->ne[0] == 128 and a 64/32/4 head width in
+    // ggml_cuda_lightning_indexer_generic_supported), so no single probe shape answers it for a model
+    // whose indexer geometry differs -- dsv4 is 64 heads, qwen4exp is 4 -- and every backend has a
+    // generic fallback for the op, so an unsupported device is SLOW rather than wrong.  The models that
+    // read fused_lid gate on their own capability at their OWN geometry (qwen4exp.cpp's
+    // lightning_indexer_op_supported(), which asks the real per-layer shape).
+    cparams.fused_lid = true;
+    cparams.auto_flid = false;
+
+    cparams.fused_dsv4_hc_pre  = true;
+    cparams.fused_dsv4_hc_comb = true;
+    // The hc_combine_norm chain spelled out (the plain scale->sigmoid->scale->repeat->mul->add->rms->mul
+    // form of DSV4_HC_POST) is faster on ONE device: measured +0.9..+1.8 % prefill on qwen4exp IQ4_NL,
+    // gfx1151, which is why it is the default there.  Under a Meta (tensor-split) device the op is the
+    // default: since r566 (correctness audit A3) the fused post op and the plain chain are bit-identical
+    // on every split, so this is a split-dependent default kept from the op's history, not a numerics
+    // difference; `LLAMA_FUSED_DSV4_HC_POST` still forces either arm for A/B.
+    bool meta_split_active = false;
+    for (const auto & dev : model.devices) {
+        meta_split_active = meta_split_active || dev.is_meta;
+    }
+    cparams.fused_dsv4_hc_post = meta_split_active;
+    cparams.auto_fhc           = true;
+    {
+        // gap-closing WIP: LLAMA_FUSED_DSV4_HC_PRE/_POST=1 force the DSV4 HC ops (the env only ever
+        // re-enables the slower op path, for A/B and bisection).
+        const char * env_pre = getenv("LLAMA_FUSED_DSV4_HC_PRE");
+        if (env_pre) {
+            cparams.fused_dsv4_hc_pre = atoi(env_pre) != 0;
+            LLAMA_LOG_INFO("%s: fused dsv4_hc_pre = %d (env)\n", __func__, cparams.fused_dsv4_hc_pre);
+        }
+        const char * env_post = getenv("LLAMA_FUSED_DSV4_HC_POST");
+        if (env_post) {
+            cparams.fused_dsv4_hc_post = atoi(env_post) != 0;
+            LLAMA_LOG_INFO("%s: fused dsv4_hc_post = %d (env)\n", __func__, cparams.fused_dsv4_hc_post);
+        }
+    }
+
+    cparams.fused_hc_mix = true;
+    {
+        const char * LLAMA_FUSED_HC_MIX = getenv("LLAMA_FUSED_HC_MIX");
+        if (LLAMA_FUSED_HC_MIX) {
+            cparams.fused_hc_mix = atoi(LLAMA_FUSED_HC_MIX) != 0;
+            LLAMA_LOG_INFO("%s: fused hc_mix = %d (env)\n", __func__, cparams.fused_hc_mix);
+        }
+    }
+
+    cparams.fused_hc_combine = true;
+    {
+        const char * LLAMA_FUSED_HC_COMBINE = getenv("LLAMA_FUSED_HC_COMBINE");
+        if (LLAMA_FUSED_HC_COMBINE) {
+            cparams.fused_hc_combine = atoi(LLAMA_FUSED_HC_COMBINE) != 0;
+            LLAMA_LOG_INFO("%s: fused hc_combine = %d (env)\n", __func__, cparams.fused_hc_combine);
+        }
+    }
+
+    // only the indexer models build this mask, skip the probe for the others
+    cparams.fused_top_k_mask = true;
+    cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    // delivery's PLE conv fold (r441) is the default for qwen4exp; upstream's direct depthwise conv
+    // (d820375bd) stays carried in the backends/tests but its qwen4exp branch is NOT taken until an
+    // op-level A/B measures it against the fold (D303).  Probe left unarmed accordingly.
+    cparams.fused_conv_2d_dw = false;
+    cparams.auto_fcdw        = false;
+
+    // only the Inkling 2 depth mix uses it, skip the probe for the other models
+    cparams.fused_out_prod = true;
+    cparams.auto_fop       = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+
+    // with causal attention, the batch size is limited by the context size
+    cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
+
+    cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    // [TAG_N_RS_SEQ_UBATCH] The rollback tracker keeps the trailing (1 + n_rs_seq) tokens of a sequence
+    // inside ONE ubatch (`n_keep_tail` in llama_batch_allocr::split_equal, which asserts n_ubatch >
+    // n_keep_tail).  A narrower ubatch cannot express that tail at all, so the diagnostic below refuses
+    // the arm with a message naming the constraint instead of letting the splitter abort on it.
+    // Only the FORCE diagnostic is refused: the plain (n_rs_seq == 0) path is untouched, and a real draft
+    // context keeps upstream's behaviour (TODO #315, INVARIANTS r250).
+    if (rs_forced && cparams.n_rs_seq > 0 && cparams.n_ubatch < cparams.n_rs_seq + 2) {
+        throw std::runtime_error("GGML_FORCE_N_RS_SEQ=" + std::to_string(cparams.n_rs_seq) +
+                " needs --ub >= " + std::to_string(cparams.n_rs_seq + 2) +
+                " (one ubatch must hold the rollback tail of n_rs_seq + 1 tokens); refusing instead of "
+                "aborting in llama_batch_allocr::split_equal()");
+    }
+
+    cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
+            cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
+
+    // Initialize backend samplers here so they are part of the sampling graph
+    // before the reserve passes run later in this function. This avoids a later
+    // re-reserve when graph nodes change.
+    if (params.samplers != nullptr && params.n_samplers > 0) {
+        for (size_t i = 0; i < params.n_samplers; ++i) {
+            const auto & config = params.samplers[i];
+
+            if (llama_sampler_chain_get(config.sampler, -1) == nullptr) {
+                throw std::runtime_error("the backend samplers must be of type llama_sampler_chain");
+            }
+
+            if (set_sampler(config.seq_id, config.sampler)) {
+                const int n_samplers = llama_sampler_chain_n(config.sampler);
+
+                LLAMA_LOG_INFO("%s: setting backend sampler for seq_id %d (n = %d)\n", __func__, config.seq_id, n_samplers);
+            }
+        }
+    }
+
+    cparams.op_offload     = params.op_offload;
+    cparams.kv_unified     = params.kv_unified;
+    cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
+    // the Hy4 flash pools gather their members from a single KV stream
+    if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
+        LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
+        cparams.kv_unified = true;
+    }
+
+    cparams.moe_cache_size      = params.moe_cache_size; // upstream MoE cache (dormant unless --moe-cache-mib)
+    cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.drop_compute_buffers = params.drop_compute_buffers;
+    // --- the delivery's KV-placement options (block 15; all three DEFAULT OFF since r247) ---
+    cparams.spec_draft_kv_window = params.spec_draft_kv_window;
+    cparams.kv_region_pool       = params.kv_region_pool;
+    cparams.kv_resident_cells    = params.kv_resident_cells;
+    // hand the resident-window REQUEST to the library before any cache exists (a library consumer sets it
+    // through `llama_context_params`; `common_params_fit` sets the same thing, and its own decision arrives
+    // through `llama_kv_region_set_resident_cells`).
+    llama_kv_region_set_window_request(params.kv_resident_cells);
+
+    if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
+#if !defined(__linux__) && !defined(__APPLE__)
+        throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
+#endif
+        // the memory of the model decides which layers go to the file, see the check after create_memory
+        cparams.kv_offload_dir = params.kv_offload_dir;
+    }
+
+    // resolved after flash attention, see resolve_fused_ops()
+    //
+    // Upstream's `ggml_flash_attn_ext_rows` ("kv_rows") form is OPT-IN on this delivery since r359: it is the
+    // one attention form that ONLY the MMA kernel reads, so on an RDNA box it always costs both the band/tile
+    // kernel family and the derived (materialised-mask-free) kq mask, and together those outweigh every
+    // compaction the row list can buy.  Measured on gfx1201 (GitHub issue #365), ONE R9700,
+    // `--kv-unified -np 2 -ctk/-ctv q8_0`; the same-seed greedy text is identical in every arm, so this is a
+    // pure form/placement decision and not a numerics one:
+    //
+    //   Qwen3.8-27B-UD-Q5_K_XL, -c 131072, a 94428-token prompt into slot 0 (row list == the whole extent):
+    //     rows on  pp 833.6 tg 14.74       rows off pp 847.1 tg 23.41     -> dense +59 %
+    //   ... then a 5246-token prompt into slot 1 while slot 0 stays resident (row list 18x shorter):
+    //     rows on  pp 1219.3 tg 25.96      rows off pp 1223.2 tg 27.23    -> dense  +5 %
+    //   Flash-Next GSQ-RCO-IQ3_XXS (host experts), the same two shapes:
+    //     rows on  pp 1998.9 tg 14.80      rows off pp 1994.9 tg 18.20    -> dense +23 %
+    //     rows on  pp 1654.4 tg 31.98      rows off pp 1664.2 tg 34.34    -> dense  +7 %
+    //   and on the dense model with the band disabled, i.e. inside the MMA family alone:
+    //     rows on  tg 14.74                 rows off tg 21.78             -> the row list itself costs ~32 %
+    //
+    // The compaction never paid, not even at 18x.  Two mechanisms, both visible in `-lv 4`: a rows graph builds
+    // no plain `ggml_flash_attn_ext` node, so the derived kq mask probe cannot observe its op and the mask is
+    // then MATERIALISED (n_kv_rows x n_tokens f16 per ubatch, host-filled) where the dense form derives it in
+    // the kernel and materialises nothing; and the rows kernel is stream-k MMA, which at decode width is
+    // slower than the band/tile family even at equal work.  The dense form is upstream's own pre-kv_rows path
+    // and reads the same text (prefill-logit KLD 0.000000 against the recorded base), so opting out gives
+    // nothing up.  The switch keeps its upstream meaning on both sides of the flip: `0` = "do not disable" =
+    // the opt-in, `1`/unset = off.  The probe below still runs on request and still grades the hardware
+    // capability (r358), which `scripts/gate-fused-probe-splits.sh` exercises with the opt-in set.
+    {
+        cparams.fused_kv_rows = false;
+
+        // value-gated, not presence-only: an EMPTY value (or an unset one) keeps the delivery default, so a
+        // script that exports `LLAMA_KV_ROWS_DISABLE=` (or a `set -u` slip) cannot turn the measured-loss form on
+        const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
+        const bool   kv_rows_opt_in = LLAMA_KV_ROWS_DISABLE != nullptr && LLAMA_KV_ROWS_DISABLE[0] != '\0' &&
+                                      atoi(LLAMA_KV_ROWS_DISABLE) == 0;
+
+        // a unified cache attends to the cells of each sequence only
+        // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
+        const bool   kv_rows_supported = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
+                                         (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+
+        cparams.auto_fkvr = kv_rows_opt_in && kv_rows_supported;
+
+        LLAMA_LOG_INFO("%s: K/V rows attention: %s\n", __func__,
+                cparams.auto_fkvr ?   "requested (LLAMA_KV_ROWS_DISABLE=0), probing the device" :
+                kv_rows_opt_in ?      "not used (shape does not support row lists)" :
+                                      "dense form (opt-in: LLAMA_KV_ROWS_DISABLE=0; INVARIANTS.md r359)");
+    }
+
+    // initialized later
+    cparams.pipeline_parallel = false;
+    cparams.training = false;
+
+    {
+        const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
+        graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
+
+        if (graph_reuse_disable) {
+            LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
+        }
+    }
+
+    {
+        const char * LLAMA_MOE_RANDOM_ROUTING = getenv("LLAMA_MOE_RANDOM_ROUTING");
+        cparams.moe_random_routing = LLAMA_MOE_RANDOM_ROUTING ? (atoi(LLAMA_MOE_RANDOM_ROUTING) != 0) : false;
+
+        if (cparams.moe_random_routing && hparams.n_expert > 0) {
+            LLAMA_LOG_WARN("%s: MoE random routing enabled - the output is not valid, use for benchmarks only\n", __func__);
+        }
+    }
+
+    // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
+    cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
+
+    if (cparams.kv_unified) {
+        cparams.n_ctx_seq = cparams.n_ctx;
+    } else {
+        cparams.n_ctx_seq = cparams.n_ctx / cparams.n_seq_max;
+        cparams.n_ctx_seq = GGML_PAD(cparams.n_ctx_seq, 256);
+
+        if (cparams.n_ctx_seq == 0) {
+            throw std::runtime_error("n_ctx_seq == 0");
+        }
+
+        if (cparams.n_ctx != cparams.n_ctx_seq * cparams.n_seq_max) {
+            cparams.n_ctx =  cparams.n_ctx_seq * cparams.n_seq_max;
+            LLAMA_LOG_WARN("%s: n_ctx is not divisible by n_seq_max - rounding down to %u\n", __func__, cparams.n_ctx);
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: n_seq_max             = %u\n",   __func__, cparams.n_seq_max);
+    LLAMA_LOG_INFO("%s: n_ctx                 = %u\n",   __func__, cparams.n_ctx);
+    LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
+    LLAMA_LOG_INFO("%s: n_batch               = %u\n",   __func__, cparams.n_batch);
+    LLAMA_LOG_INFO("%s: n_ubatch              = %u\n",   __func__, cparams.n_ubatch);
+    LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
+    LLAMA_LOG_INFO("%s: flash_attn            = %s\n",   __func__, llama_flash_attn_type_name(params.flash_attn_type));
+    LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
+    LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);
+    LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
+    LLAMA_LOG_INFO("%s: n_rs_seq              = %u\n",   __func__, cparams.n_rs_seq);
+    LLAMA_LOG_INFO("%s: rs_replay             = %s\n",   __func__, cparams.rs_replay ? "true" : "false");
+    LLAMA_LOG_INFO("%s: n_outputs_max         = %u\n",   __func__, cparams.n_outputs_max);
+    LLAMA_LOG_INFO("%s: n_outputs_max_per_seq = %u\n",   __func__, cparams.n_outputs_max_per_seq);
+
+    if (cparams.n_ctx_seq < hparams.n_ctx_train) {
+        LLAMA_LOG_INFO("%s: n_ctx_seq (%u) < n_ctx_train (%u) -- the full capacity of the model will not be utilized\n",
+                __func__, cparams.n_ctx_seq, hparams.n_ctx_train);
+    }
+
+    if (cparams.n_ctx_seq > hparams.n_ctx_train) {
+        LLAMA_LOG_WARN("%s: n_ctx_seq (%u) > n_ctx_train (%u) -- possible training context overflow\n",
+                __func__, cparams.n_ctx_seq, hparams.n_ctx_train);
+    }
+
+    {
+        const int64_t max_nodes = graph_max_nodes();
+
+        gf_res_reserve = std::make_unique<llm_graph_result>(max_nodes);
+        for (auto & res : gf_res_prev) {
+            res = std::make_unique<llm_graph_result>(max_nodes);
+        }
+    }
+
+    if (!hparams.vocab_only) {
+        // GPU backends
+        for (const auto & dev : model.devices) {
+            ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
+            if (backend == nullptr) {
+                throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
+            }
+            backends.emplace_back(backend);
+        }
+
+        // tensors of ctx_other (e.g. a shared KV cache) can be on devices that this model does not use
+        if (cparams.ctx_other) {
+            for (const auto & dev_other : llama_get_model(cparams.ctx_other)->devices) {
+                const bool found = std::any_of(model.devices.begin(), model.devices.end(),
+                        [&](const llama_device & dev) { return dev.dev == dev_other.dev; });
+                if (found) {
+                    continue;
+                }
+                ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
+                if (backend == nullptr) {
+                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
+                }
+                backends.emplace_back(backend);
+            }
+        }
+
+        // add ACCEL backends (such as BLAS)
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+                if (backend == nullptr) {
+                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev)));
+                }
+                backends.emplace_back(backend);
+            }
+        }
+
+        // add CPU backend
+        backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        if (backend_cpu == nullptr) {
+            throw std::runtime_error("failed to initialize CPU backend");
+        }
+        backends.emplace_back(backend_cpu);
+
+        // create a list of the set_n_threads functions in the backends
+        for (auto & backend : backends) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (reg) {
+                auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+                if (ggml_backend_set_n_threads_fn) {
+                    set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
+                }
+            }
+        }
+
+        llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
+
+        // graph outputs buffer
+        {
+            if (output_reserve(params.n_seq_max) < params.n_seq_max) {
+                throw std::runtime_error("failed to reserve initial output buffer");
+            }
+
+            LLAMA_LOG_INFO("%s: %10s  output buffer size = %8.2f MiB\n", __func__,
+                    ggml_backend_buffer_name    (buf_output.get()),
+                    ggml_backend_buffer_get_size(buf_output.get()) / 1024.0 / 1024.0);
+        }
+    }
+
+    // init the memory module
+    if (!hparams.vocab_only) {
+        params_mem = {
+            /*.type_k    =*/ params.type_k,
+            /*.type_v    =*/ params.type_v,
+            /*.swa_full  =*/ params.swa_full,
+            /*.ctx_type  =*/ cparams.ctx_type,
+            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
+            /*.no_alloc  =*/ model.no_alloc(),
+            /*.kv_pool   =*/ cparams.ctx_other == nullptr,
+            /*.kv_pool_cells =*/ cparams.kv_region_pool,
+        };
+        // the graph builders that choose between quantized-aware attention arms need the same
+        // types the memory module was given (see qwen4exp_qsa_sparse)
+        cparams.type_k = params_mem.type_k;
+        cparams.type_v = params_mem.type_v;
+
+        memory.reset(model.create_memory(params_mem, cparams));
+
+        // a model whose memory keeps no layer in the file does not support it (the draft heads may have none)
+        if (!cparams.kv_offload_dir.empty() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
+                (!memory || memory->n_layers_in_file() == 0)) {
+            throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
+        }
+    }
+
+    // init backends
+    if (!hparams.vocab_only) {
+        LLAMA_LOG_DEBUG("%s: enumerating backends\n", __func__);
+
+        backend_buft.clear();
+        backend_ptrs.clear();
+        backend_buf_exp_size.clear();
+
+        for (auto & backend : backends) {
+            auto * buft = ggml_backend_get_default_buffer_type(backend.get());
+            auto backend_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
+
+            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
+                // use the host buffer of the first device CPU for faster transfer of the intermediate state
+                const auto & dev = model.devices[0];
+                auto * host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
+                if (host_buft) {
+                    buft = host_buft;
+                }
+            }
+
+            backend_buft.push_back(buft);
+            backend_ptrs.push_back(backend.get());
+            backend_buf_exp_size.push_back(0);
+        }
+
+        LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
+
+        // TODO: move these checks to ggml_backend_sched
+        // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
+        bool pipeline_parallel =
+            model.n_devices() > 1 &&
+            model.n_gpu_layers() > llama_model_n_layer_offload(&model) &&
+            model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
+            cparams.offload_kqv &&
+            !model.has_tensor_overrides() &&
+            cparams.moe_cache_size == 0; // not supported by the MoE cache
+
+        // pipeline parallelism requires support for async compute and events in all devices
+        if (pipeline_parallel) {
+            for (auto & backend : backends) {
+                auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
+                if (dev_type == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    // ignore CPU backend
+                    // TODO: should we ignore ACCEL types too?
+                    continue;
+                }
+                auto * dev = ggml_backend_get_device(backend.get());
+                ggml_backend_dev_props props;
+                ggml_backend_dev_get_props(dev, &props);
+                if (!props.caps.async || !props.caps.events) {
+                    // device does not support async compute or events
+                    pipeline_parallel = false;
+                    break;
+                }
+            }
+        }
+
+        cparams.pipeline_parallel = pipeline_parallel;
+
+        if (cparams.pipeline_parallel) {
+            LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
+        }
+
+        if (cparams.moe_cache_size > 0) {
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        } else if (llama_moe_cache::required(model)) {
+            throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
+        }
+
+        // wip/slab-ring-region (issue #164): auto-size the transport region (per GPU).  It only has to keep the
+        // prefill staging fed; too large and it evicts more arena on each wide pass.  Capped at 1/4 of the smallest
+        // staging device's VRAM so it scales down on a small card, and the region is one global carve on a split, so
+        // the smallest cap wins.  Runs before `sched_reserve`, i.e. before the slab exists.
+        // Only the target context actually streams host-resident expert tables through the transport region,
+        // so only it may size it.  The MTP draft context is built against the same model
+        // (`moe_host_expert_bytes` is non-empty) but its weights are fully resident and it never stages a
+        // table; running the auto-size here would overwrite the shared global region with the draft's
+        // (smaller, ubatch-derived) value -- last-writer-wins -- and move the wide compute buffer inside the
+        // target's carved region.  Same MTP exclusion as the narrow-floor pin and the arm blocks below.
+        if (!model.moe_host_expert_bytes.empty() && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+            const ggml_backend_dev_t stage_dev = model.moe_host_expert_bytes.begin()->first;
+            const bool slab_enabled = ggml_backend_dev_slab_enabled(stage_dev);
+            // A staged buffer must fit the region's per-buffer capacity; a model whose per-device expert-table
+            // slice is larger than `region / depth` falls back to a cudaMalloc staging buffer, and once the arena
+            // has grown that fallback is refused by the optional-allocation cap -- a large prefill after a decode
+            // then streams at ~half speed (measured 1462 -> 755 t/s on Qwen3.8-Flash-Next IQ4_NL `-ncmoe 46`).
+            // `llama_model::max_host_expert_slice_bytes` and `ggml_backend_meta_stage_input` share the rule.
+            size_t slice = 0, split_bytes = 0, n_slots = 0;
+            if (slab_enabled) {
+                const char * merge_env = getenv("GGML_SCHED_PREFILL_MOE_MERGE");
+                const bool merge_up_gate = merge_env == nullptr || merge_env[0] == '\0' || atoi(merge_env) != 0;
+                slice = model.max_host_expert_slice_bytes();
+                split_bytes = model.max_host_expert_split_bytes(merge_up_gate);
+                if (split_bytes > 0) {
+                    n_slots = ggml_backend_dev_slab_stage_slots(stage_dev);
+                    if (n_slots == 0) {
+                        n_slots = 8;
+                    }
+                }
+            }
+            {
+                // wip/flash-next-prefill: there is no "ring size" to give the slab -- the transport region is
+                // DERIVED (`one buffer x the pipeline's depth`), so this layer publishes the two inputs only it
+                // knows: ONE BUFFER's bytes and the CAP (VRAM/4).  `GGML_SCHED_PIPELINE_BUFS` is the depth.
+                const double n_stage = (double) model.moe_host_expert_bytes.size();
+                if (n_stage > 0.0) {
+                    // The region is `ONE BUFFER x the transport's DEPTH`, sized from what the pipeline actually
+                    // holds -- one split's host-weight set -- not from a throughput knee (the r362 formula read
+                    // 6618 MiB where the buffers hold 3412.5, so ~3.2 GiB of the work band was reserved for
+                    // nothing and the arena could not have it: 51 tables stood down per prefill).
+                    //
+                    // This layer publishes the UNIT only (it is the only one that knows the model's largest split
+                    // set): the DEPTH is chosen from the expert-cache RESIDENCY once the arena settles
+                    // (`ggml_backend_cuda_transport_bufs`), and the backend derives the request as `unit x depth`.
+                    // Deciding the depth here as well would be a second, earlier answer to the same question.
+                    // The UNIT is the largest host expert SPLIT SET (per device): one routed table, or the
+                    // same-layer up+gate pair the prefill MoE merge keeps in one split (issue #641).  A
+                    // per-LAYER sum of all roles over-states it by 2.5-3x -- measured: 122B 1686 vs 630 MiB,
+                    // 35B-A3B 816 vs 272, Flash-Next GSQ 1137 vs 450 -- and the over-statement is paid by the
+                    // ARENA for the whole prefill (the wide view is placed above the region).  The merged pair
+                    // is the one multi-role split the scheduler creates, and sizing the unit from the largest
+                    // single table made its buffer exceed the per-slot capacity (issue #641: Flash-Next 850 MiB
+                    // merged vs 576 MiB slot -> first slot overgrows the region, the second is refused, serial
+                    // whole-table uploads).  Pair-aware sizing keeps the merged split staged and fused.
+                    size_t unit = split_bytes;
+                    // A model with a host-expert map but no per-device slice (a fully mirrored map) has nothing to
+                    // stage.  This must NOT `return` -- this is a CONSTRUCTOR body, so it would abandon the rest of
+                    // it (the draft vocabulary, the scheduler reserve, the output buffers) and leave a half-built
+                    // context behind.  Skip the transport sizing only.
+                    if (unit > 0) {
+                        // Reserve headroom matching H2D_STAGE_TAIL_RESERVE (quantized MATRIX_ROW_PADDING tail
+                        // + 256-byte pipeline packing alignment + h2d_stage_buffer slack) per staged input, so
+                        // slab stage slots always accept padded alloc_bytes without refusal.  A merged up+gate
+                        // split carries two inputs and needs two tails.
+                        const size_t n_inputs = split_bytes > slice ? 2 : 1;
+                        const size_t tail_reserve = 2048 * n_inputs;
+                        unit += tail_reserve;
+                        size_t vram_cap = (size_t) -1;
+                        for (const auto & kv : model.moe_host_expert_bytes) {
+                            size_t free_b = 0, total_b = 0;
+                            ggml_backend_dev_memory(kv.first, &free_b, &total_b);
+                            if (total_b > 0) {
+                                vram_cap = std::min(vram_cap, total_b / 4);
+                            }
+                        }
+                        ggml_backend_dev_slab_set_stage_cap(stage_dev, vram_cap == (size_t) -1 ? 0 : vram_cap);
+                        ggml_backend_dev_slab_set_stage_unit(stage_dev, unit);
+                        // Say WHERE the number comes from: the transport region is a carve the user cannot see in
+                        // the fit report, so the line names one buffer, the set and the floor -- and says that the
+                        // depth (hence the region's size) is decided later, from the arena.
+                        const std::string cap_str = vram_cap == (size_t) -1 ? std::string("n/a")
+                                                                           : std::to_string(vram_cap >> 20) + " MiB";
+                        LLAMA_LOG_INFO("%s: transport buffer: %zu MiB (the largest host expert split set per "
+                                "device: %zu MiB single table%s, + %zu B -- %s), VRAM/4 cap %s; the DEPTH is chosen "
+                                "from the expert-cache residency once the arena settles (provisional: %zu "
+                                "buffer(s) of %zu MiB = %zu MiB)\n",
+                                __func__, unit >> 20, split_bytes >> 20,
+                                split_bytes > slice ? " or merged up+gate pair" : "", tail_reserve,
+                                split_bytes > slice ? "one merged split input set" : "one split input",
+                                cap_str.c_str(), n_slots, unit >> 20, (unit * n_slots) >> 20);
+                    }
+                }
+            }
+        }
+
+        // The MTP draft vocabulary: an explicit `--spec-draft-mtp-vocab N` wins, else the file's `d2t` trim (which
+        // the loader has already applied to the head), else the full vocabulary.  ONE arm runs per graph, and the
+        // line below is what says which -- two arms can read identical text, so the census is the only oracle.
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            const int32_t n_req = params.mtp_draft_vocab;
+            if (n_req > 0) {
+                mtp_draft = model.mtp_draft_vocab_get(n_req);
+                if (mtp_draft == nullptr && model.output == nullptr && !model.no_alloc() && cparams.ctx_other != nullptr) {
+                    // shared-NextN sidecar (nextn_shared_target_tensors): this draft owns no LM head and its graph scores
+                    // with the head it borrows from the target model (see qwen4exp.cpp) - build the subset from that same
+                    // head. Fit-probe contexts (no_alloc) never see an allocated head; skipping them keeps the fitting
+                    // pass from allocating the subset outside its estimate
+                    mtp_draft = llama_get_model(cparams.ctx_other)->mtp_draft_vocab_get(n_req,
+                            /*shared_target_head=*/true);
+                }
+                if (mtp_draft) {
+                    cparams.mtp_draft_vocab = mtp_draft->n_keep;
+                    LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d (runtime subset of %lld rows%s)\n", __func__,
+                            mtp_draft->n_keep, (long long) mtp_draft->head->ne[1],
+                            mtp_draft->d2t_mapped ? ", mapped through the file's d2t table" : "");
+                } else if (model.d2t) {
+                    LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d declined; using the file's d2t draft-vocab trim\n",
+                            __func__, n_req);
+                } else {
+                    LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d declined; drafting over the full vocabulary\n",
+                            __func__, n_req);
+                }
+            } else if (model.d2t) {
+                LLAMA_LOG_INFO("%s: mtp_draft_vocab: d2t draft-vocab trim (draft_vocab_size = %lld)\n", __func__,
+                        (long long) model.d2t->ne[0]);
+            } else {
+                LLAMA_LOG_INFO("%s: mtp_draft_vocab: full vocabulary (no subset requested, no d2t)\n", __func__);
+            }
+        }
+
+        sched_reserve();
+
+        // wip/first-prefill-latency: reserve the wide prefill work region in the slab BEFORE the MoE
+        // cache's priming sizing (during the warmup) places the arena.  `sched_reserve` has just measured
+        // the widest compute layout, so its largest compute buffer is the wide view; pinning that much
+        // above the narrow floor + ring keeps the load-time arena above the region the first wide prefill
+        // will use, instead of taking it and being evicted back on the first request.
+        if (!model.moe_host_expert_bytes.empty()) {
+            size_t wide_bytes = 0;
+            for (size_t i = 0; i < backend_buf_exp_size.size(); ++i) {
+                if (backend_buf_exp_size[i] > wide_bytes) {
+                    wide_bytes = backend_buf_exp_size[i];
+                }
+            }
+            if (wide_bytes > 0) {
+                for (const auto & kv : model.moe_host_expert_bytes) {
+                    ggml_backend_dev_slab_reserve_wide(kv.first, wide_bytes);
+                }
+                for (size_t d = 0; d < model.devices.size(); ++d) {
+                    if (!model.devices[d].is_meta) {
+                        ggml_backend_dev_slab_reserve_wide(model.devices[d].dev, wide_bytes);
+                    }
+                }
+            }
+        }
+
+        if (!cparams.flash_attn) {
+            if (ggml_is_quantized(params.type_v)) {
+                throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
+            }
+        }
+    }
+
+    // Initialize the full vocabulary token ids for backend samplers.
+    {
+        const int n_vocab = model.vocab.n_tokens();
+
+        sampling.token_ids_full_vocab.resize(n_vocab);
+        for (int i = 0; i < n_vocab; ++i) {
+            sampling.token_ids_full_vocab[i] = i;
+        }
+    }
+
+    // registered last, so that a constructor that throws leaves no dangling child in the parent
+    if (sched_child) {
+        ctx_parent->ctx_children.push_back(this);
+    }
+}
 
 llama_context::~llama_context() {
     meta_slot_pairs().release(meta_slot_pair);
@@ -637,14 +1573,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             return;
         }
 
-        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
         const uint32_t n_seqs_probe    = probe.n_seqs > 0 ? probe.n_seqs : n_seqs;
         const uint32_t n_tokens_probe  = probe.n_tokens_per_seq*n_seqs_probe;
 
-        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
         auto * gf = graph_reserve(n_tokens_probe, n_seqs_probe, n_tokens_probe, mctx, true);
         if (!gf) {
-            throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
             // the probe graph could not be built or does not fit the scheduler's per-tensor tables.  Nothing
             // was verified, so the fused op is disabled (its unfused path is the reference); the reserve
             // that follows this probe reports the model's own graph as a hard failure if that does not fit
@@ -670,11 +1603,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
             // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
             // but is still wrong for cases like --no-kv-offload.
-            ggml_backend_dev_t device_layer = model.dev_layer(node.il);
             // A layer that repeats over shared weights (inkling2_loop, nanbeige, metis16) has one
             // placement unit per WEIGHT layer: under LLAMA_LAYER_WEIGHTS=0 the cache slot and its
             // weights can sit on different devices, and comparing against the slot's own unit
             // misses the cross-device attention that placement exists to show.
+            ggml_backend_dev_t device_layer = model.dev_layer(model.layer_weights(node.il));
 
             // ACCEL devices run ops of the CPU layers
             const bool is_cpu_accel = device_fused && device_layer &&
@@ -691,6 +1624,7 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 device_mismatch = true;
                 break;
             }
+
             const auto device_fused_type = ggml_backend_dev_type(device_fused);
 
             if (probe.require_gpu && device_fused_type != GGML_BACKEND_DEVICE_TYPE_GPU &&
@@ -755,7 +1689,6 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             }
         } else {
             enabled = true;
-            LLAMA_LOG_INFO("%s: %s enabled\n", func, probe.name);
             if (verified_by_query) {
                 // the marker is what the gate greps for: "enabled" is only claimed here after the
                 // acting device was asked about the op itself (ggml_backend_dev_supports_op), never
@@ -801,25 +1734,26 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
     // note: after the flash attention probe, so that cparams.flash_attn is already resolved
     if (cparams.auto_kq_mask_derived) {
-        // The derived form needs a single KV stream: llama_kv_cache::kq_mask_derivable() rejects a
-        // multi-stream cache.  That is `n_seq_max > 1` without kv_unified for the plain cache, and
-        // always `n_seq_max > 1` for the dsv4 caches (deepseek4 and deepseek41), which keep
-        // per-sequence streams even in unified mode (llama_kv_cache_dsv4 pins
-        // unified_raw/unified_compressed to false).  Do not run the probe there - it forces a
-        // single-sequence graph, and on a multi-stream cache that is a shape the cache-layout-driven
-        // attention builders reject (dsv4's lightning indexer ties its query stream count to the
-        // cache K's ne[3] while its mask uses the plan's stream count, so mask->ne[1] != q->ne[2]
-        // and ggml_lightning_indexer asserts; V4.1's indexer asserts the same way, issue #300).
-        // Derived is dead in that configuration anyway, so skipping the probe loses nothing.
-        const bool multi_stream = n_seqs > 1 && (!cparams.kv_unified ||
-                model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41);
+        // dsv4 caches keep per-sequence streams even in unified mode and tie the lightning indexer
+        // query stream count to cache K ne[3]; keep them disabled for multi-sequence caches.
+        const bool dsv4_multi = n_seqs > 1 &&
+                (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41);
+        const bool multi_stream_cache = n_seqs > 1 && !cparams.kv_unified;
+        const bool multi_stream_disabled = dsv4_multi ||
+                (multi_stream_cache && !llama_kv_cache::kq_mask_derived_multistream_enabled());
 
-        if (multi_stream) {
+        if (multi_stream_disabled) {
             LLAMA_LOG_INFO("%s: derived kq mask disabled (multi-stream KV cache)\n", func);
             cparams.kq_mask_derived = false;
         } else {
             LLAMA_LOG_INFO("%s: resolving derived kq mask support:\n", func);
-            resolve(llm_fused_op_kq_derived_probe, cparams.kq_mask_derived);
+            if (multi_stream_cache) {
+                llm_fused_op_probe probe = llm_fused_op_kq_derived_probe;
+                probe.n_seqs = n_seqs;
+                resolve(probe, cparams.kq_mask_derived);
+            } else {
+                resolve(llm_fused_op_kq_derived_probe, cparams.kq_mask_derived);
+            }
         }
         cparams.auto_kq_mask_derived = false;
     }
@@ -2493,7 +3427,6 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     // OPEN 2: how much wider than the last settled narrow layout the live work region must be before the
     // compute reserve is dropped and re-reserved.  A material difference only -- the narrow layout varies a
     // little between a 1-token decode and an `n_rs_seq + 1`-token verify pass, and dropping for that would
@@ -2508,7 +3441,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
     // TODO #42 (OPEN 1): release the wide-prefill compute layout at the prefill -> decode transition so
     // the MoE expert-cache arena can be sized large.  ON by default for every tool now that the
     // movable-boundary slab can reclaim a wide layout later (the boundary move evicts only the arena
@@ -2798,7 +3730,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
     const auto gparams = graph_params(res, ubatch, mctx, gtype, lane);
 
     // halo-hybrid: the graph-reuse state is tracked per lane (lane 0 in gf_res_prev_active, lane 1 in its own)
@@ -2820,20 +3751,24 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
         cparams.pipeline_parallel && ubatch.n_tokens > 65 && !pipeline_prefill_reuse;
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    if (!graph_reuse_disable && !skip_reuse_for_pipeline && act == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(lane_sched(lane))) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+
+        // with pipeline parallelism, the previous graph_compute_async may still be running
+        // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
+        // that the previous compute is still reading.
+        // Kept against upstream 62d6c8cb3's removal (DECISIONS.md D103 sub-question 2): the delivery's CUDA
+        // `set_tensor_async` is the async-input ring, which orders the upload against the NEXT graph, never
+        // against the previous compute's reads of the destination -- so the destination side still needs this.
         if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(lane_sched(lane));
         }
 
         n_reused++;
     } else {
-        gf_res_prev_active = nullptr;
         act = nullptr;
         res->reset();
 
-        ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
         ggml_backend_sched_reset(lane_sched(lane));
         ggml_backend_sched_set_eval_callback(lane_sched(lane), cparams.cb_eval, cparams.cb_eval_user_data);
 
@@ -2854,7 +3789,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
         // wip/moe-verify-fusions (narrow-2): route the MTP draft context's compute allocation to the
         // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
         // first `alloc_graph`).  A draft that shares its parent's compute buffers uses the shared pool
@@ -2874,6 +3808,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
                 ggml_backend_dev_slab_compute_plain(d.dev, false);
             }
         }
+        if (!alloc_ok) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
             if (moe_cache) {
@@ -2883,7 +3818,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        gf_res_prev_active = res;
         act = res;
     }
 
@@ -2903,15 +3837,25 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
         if (ubatch.has_embd() && cparams.embeddings_input_dev) {
             ggml_backend_sched_synchronize(sched.get());
         }
-        res->set_inputs(&ubatch);
+        try {
+            res->set_inputs(&ubatch);
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: failed to set graph inputs: %s\n", __func__, err.what());
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
     ret = GGML_STATUS_SUCCESS;
 
     return res;
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // halo-hybrid: the single-lane path. The two-lane pair path prepares its two consecutive ubatches on the two
+    // lanes (prepare_ubatch) and computes them together with graph_compute_pair.
     auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, 0);
     if (!res) {
         return nullptr;
@@ -3214,7 +4158,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 // LLAMA_MTP_TAIL_READBACK=0: disable the prompt-tail readback skip on both halves (this ubatch's nextn copy and
 // the MTP hook's early return, which is what stops llama_get_embeddings_nextn() from draining the backends).
+static bool nextn_tail_readback_skip_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_MTP_TAIL_READBACK");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// LLAMA_QWEN4EXP_MTP_SKIP_TAIL2=1 (default ON; =0 restores legacy): skip the unused second full-row last-layer
+// tail during MTP prefill for ubatches whose every row lies strictly below its sequence's embd_nextn_from
+// threshold (so neither host readback nor h_nextn_dev is consumed by draft-mtp).
+static bool qwen4exp_mtp_skip_tail2_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_QWEN4EXP_MTP_SKIP_TAIL2");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// set_embeddings_nextn_from: true when every row in an unmasked ubatch is a non-vision token strictly below its
+// sequence's threshold, so neither draft-mtp ingestion nor pending_h will ever read any h_nextn row of this
+// ubatch.  Embedding (vision) rows never qualify: under M-RoPE the text after an image resumes at a jumped
+// section-0 position, so the last image row can be the h(p - 1) of an ingested row.
+static bool ubatch_nextn_rows_unneeded(const llama_ubatch & ub, const llama_pos * embd_nextn_from) {
+    if (ub.n_tokens == 0 || ub.pos == nullptr || ub.n_seq_id == nullptr || ub.seq_id == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+        if (ub.type ? ub.type[i] != 0 : ub.token == nullptr) {
+            return false;
+        }
+        if (ub.n_seq_id[i] <= 0) {
+            return false;
+        }
+        for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
+            const llama_seq_id s = ub.seq_id[i][j];
+            if (s < 0 || s >= LLAMA_MAX_SEQ || ub.pos[i] >= embd_nextn_from[s]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // the draft context's second scheduler is swapped into `sched` only while this call runs
     struct sched_alt_restore {
         llama_context * ctx;
         ~sched_alt_restore() { ctx->sched_alt_select(false); }
@@ -3401,6 +4390,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // unified PLE manager read-ahead: predict this batch's rows and start fetching
     // them under the ubatches' compute (a no-op for models without a managed table).
+    model.ple_prefetch(batch_inp);
+
     while (true) {
         mctx = memory->init_batch(*balloc, n_ubatch_eff, embd_all);
         if (!mctx) {
@@ -3462,6 +4453,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // the MTP hook's early return, which is what stops llama_get_embeddings_nextn() from draining the backends).  That
     // is the pre-r118 behaviour with LLAMA_MTP_INGEST_TAIL still set.  Bisect/debug kill-switch; the skip is on by
     // default, and without LLAMA_MTP_INGEST_TAIL no row's threshold is above 0, so it cannot trigger.
+    const bool nextn_readback_skip = nextn_tail_readback_skip_enabled();
+
+    // complete the async device->host readbacks issued for one ubatch
     auto sync_readback = [&](ggml_tensor * t, ggml_backend_sched_t sched_x) {
         if (t == nullptr) {
             return;
@@ -3675,6 +4669,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // ingested row although its own position is below the threshold.  The scan runs only when the nextn rows
             // are extracted at all, so a decode without them (every non-MTP run) is untouched.
             bool nextn_unneeded = false;
+            if (nextn_rows && !masked && nextn_readback_skip) {
+                nextn_unneeded = ubatch_nextn_rows_unneeded(ub, embd_nextn_from);
+            }
+
+            // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
                 if (nextn_unneeded) {
                     // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
                     // host rows, or output_reorder()'s nextn permutation would place a later ub's rows wrongly
@@ -3956,7 +4955,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // ingested row although its own position is below the threshold.  The scan runs only when the nextn rows
             // are extracted at all, so a decode without them (every non-MTP run) is untouched.
             bool nextn_unneeded = false;
+            if (nextn_rows && !masked && nextn_readback_skip) {
+                nextn_unneeded = ubatch_nextn_rows_unneeded(ubatch, embd_nextn_from);
+            }
 
+            // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
                 if (nextn_unneeded) {
                     // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
                     // host rows, or output_reorder()'s nextn permutation would place a later ubatch's rows wrongly
@@ -4591,6 +5594,19 @@ ggml_cgraph * llama_context::graph_reserve(
     auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), lane);
 
     // Keep the worst-case reserve graph at the full-row nextn tail so the reserved compute buffer is unchanged.
+    gparams.nextn_tail_skip = false;
+
+    // The derived kq mask is a *per-batch* optimization, so a batch it cannot serve allocates the
+    // packed mask, n_kv*n_tokens*2 bytes - and at a deep context that is hundreds of MiB, which a
+    // reserve measured with the derived form on does not contain.  The first such batch then has to
+    // *grow* the compute buffer mid-run, and on a --fit server whose target left less free memory than
+    // that the growth fails with cudaMalloc out of memory and the request dies
+    // (github.com/stew675/llama-cpp-rdna-boosts/issues/42).  Building the measure graph with the
+    // packed mask makes the reserve (and therefore --fit) account for it up front, so the growth
+    // cannot happen.  Callers pass kq_mask_packed_reachable(), which is true only when such a batch is
+    // actually reachable in this context - see its definition.  Only the *reserve* changes: every
+    // derivable batch still takes the derived path at runtime, and a non-derivable one takes the
+    // packed-mask kernel upstream ships for it anyway.
     if (packed_kq_mask) {
         gparams.cparams.kq_mask_derived = false;
     }
@@ -4686,6 +5702,28 @@ llm_graph_params llama_context::graph_params(
                           llm_graph_type   gtype) const {
                           llm_graph_type   gtype,
     sched_build = lane_sched(lane);
+    const bool skip_nextn_tail =
+        (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
+        cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
+        cparams.pooling_type == LLAMA_POOLING_TYPE_NONE &&
+        n_outputs == 0 &&
+        nextn_tail_readback_skip_enabled() &&
+        qwen4exp_mtp_skip_tail2_enabled() &&
+        ubatch_nextn_rows_unneeded(ubatch, embd_nextn_from);
+    if (skip_nextn_tail) {
+        static std::atomic<int64_t> n_nextn_tail_skipped { 0 };
+        const int64_t n_skip = n_nextn_tail_skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n_skip == 1) {
+            LLAMA_LOG_INFO("%s: LLAMA_QWEN4EXP_MTP_SKIP_TAIL2 active: skipping unused full-row layer-tail export "
+                           "(n_tokens=%u, pos=[%d..%d]; LLAMA_QWEN4EXP_MTP_SKIP_TAIL2=0 disables)\n",
+                           __func__, ubatch.n_tokens, (int) ubatch.pos[0],
+                           (int) ubatch.pos[ubatch.n_tokens - 1]);
+        } else {
+            LLAMA_LOG_DEBUG("%s: nextn_tail_skip #%lld (n_tokens=%u, pos=[%d..%d])\n",
+                            __func__, (long long) n_skip, ubatch.n_tokens,
+                            (int) ubatch.pos[0], (int) ubatch.pos[ubatch.n_tokens - 1]);
+        }
+    }
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
@@ -4888,15 +5926,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
     add(cparams.ctx_type);
     add(cparams.n_rs_seq);
     add(cparams.causal_attn);
+    add(cparams.rope_scaling_type);
     add(cparams.rope_freq_base);
     add(cparams.rope_freq_scale);
+    add(cparams.flash_attn);
+    add(cparams.kv_unified);
+    add(cparams.offload_kqv);
+    add(cparams.op_offload);
+    add(cparams.n_batch);
+    add(cparams.n_ubatch);
+    add(cparams.n_threads);
+    add(cparams.n_threads_batch);
+    add(cparams.rs_replay);
+    add(cparams.spec_draft_kv_window);
+    add(cparams.kv_region_pool);
+    add(cparams.kv_resident_cells);
+    add(cparams.mtp_draft_vocab);
+    add(cparams.moe_random_routing);
+    add(cparams.kq_mask_derived);
+    add(cparams.fused_lid);
+    add(cparams.fused_dsv4_hc_pre);
+    add(cparams.fused_dsv4_hc_comb);
+    add(cparams.fused_dsv4_hc_post);
+    add(cparams.fused_top_k_mask);
+    add(cparams.fused_conv_2d_dw);
+    add(cparams.fused_kv_rows);
+    add(cparams.fused_hc_mix);
+    add(cparams.fused_hc_combine);
 
-    for (uint32_t il = 0; il < model.layers.size(); ++il) {
-        if (!model.hparams.has_rope(il)) {
-            continue;
-        }
-        const auto rp = model.get_rope_params(cparams, il);
-        add(il);
+    const auto add_rope = [&io, &add](const llama_rope_params & rp) {
         add(rp.n_rot);
         add(rp.n_offs);
         add(rp.type);
@@ -4908,6 +5966,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
         add(rp.beta_fast);
         add(rp.beta_slow);
         io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
+    };
+
+    for (uint32_t il = 0; il < model.layers.size(); ++il) {
+        if (!model.hparams.has_rope(il)) {
+            continue;
+        }
+        add(il);
+        add_rope(model.get_rope_params(cparams, il));
+    }
+
+    add(model.hparams.indexer_head_size);
+    if (model.hparams.indexer_head_size > 0) {
+        for (uint32_t il = 0; il < model.layers.size(); ++il) {
+            add(il);
+            add_rope(model.get_rope_params_indexer(cparams, il));
+        }
     }
 
     if (const auto * memory = ctx->get_memory()) {
@@ -4942,6 +6016,19 @@ private:
     size_t size_written = 0;
 };
 
+// Batched state reads (LLAMA_STATE_ASYNC, default on; 0 = the per-tensor synchronous reads).  A context checkpoint
+// of a recurrent model is ~75 small tensors (one sequence's cells), split over the devices under -sm tensor, and each
+// synchronous read costs a device sync plus a bounce through the shared pinned chunk.  Instead, queue them all
+// as async copies into one reused pinned staging area, synchronize each backend once, and copy to the caller's
+// buffer on the host.  Restores are batched the same way through the same stage (llama_io_read_host, below;
+// LLAMA_STATE_ASYNC_READ=0 keeps their per-tensor synchronous sets).  States above LLAMA_STATE_ASYNC_MAX_MIB (default
+// 256) keep the old path in both directions, so a whole slot save or load never pins gigabytes.
+//
+// Fold (r96, PR #189): the pinned regions (`state_stage_dev`, one per simple device of the split, or one when the
+// output is not a split) are kept by the context across saves and rounded up to 16 MiB, so a context holds the
+// checkpoint size (never more than LLAMA_STATE_ASYNC_MAX_MIB) in pinned host memory for its lifetime.  They are the
+// context's only staging, so state saves and restores on the same context must not run concurrently; the llama state
+// API is not documented as thread-safe, and this makes that concrete.
 static size_t llama_state_async_max_bytes() {
     static const size_t max_bytes = [] {
         const char * e = getenv("LLAMA_STATE_ASYNC_MAX_MIB");
@@ -7266,6 +8353,7 @@ llama_context_params llama_context_default_params() {
         /*.n_ubatch                    =*/ 512,
         /*.n_seq_max                   =*/ 1,
         /*.n_rs_seq                    =*/ 0,
+        /*.n_rs_seq_replay             =*/ 0,
         /*.n_outputs_max               =*/ 0,
         /*.n_outputs_max_per_seq       =*/ 1,
         /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
@@ -7643,6 +8731,8 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
     return ctx->uses_kv_rows();
 }
 
+bool llama_n_rs_seq_draft_cap(const llama_context * ctx) {
+    return ctx->get_cparams().n_rs_seq_draft_cap;
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {

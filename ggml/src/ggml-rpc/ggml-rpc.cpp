@@ -1456,6 +1456,8 @@ static ggml_backend_i ggml_backend_rpc_interface = {
     /* .stage_release           = */ NULL,
     /* .moe_cache_residency     = */ NULL,
     /* .moe_cache_pass_view     = */ NULL,
+    /* .moe_cache_identity_nosplit = */ NULL,
+    /* .moe_cache_split_scope   = */ NULL,
 };
 
 ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {

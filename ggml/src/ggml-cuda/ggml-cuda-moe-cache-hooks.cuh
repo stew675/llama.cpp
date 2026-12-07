@@ -39,6 +39,15 @@ void   ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_by
 bool   ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const int32_t * ids, int64_t n_used, int64_t n_tok, size_t ids_nb0, size_t ids_nb1, size_t slice_off, int split_axis, const struct ggml_backend_moe_slice * slices, int n_slices);
 bool   ggml_backend_cuda_moe_cache_take_over(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, int64_t n_tok);
 bool   ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, int64_t n_tok);
+bool   ggml_backend_cuda_moe_cache_identity_nosplit(ggml_backend_t backend, const ggml_tensor * weight, int64_t n_tok,
+        size_t expert_bytes, size_t slice_off, int split_axis, size_t host_pitch,
+        const struct ggml_backend_moe_slice * slices, int n_slices);
+// TODO #388: in-place consume of a STAGED table (see `moe_cache_pass_view`): 1 = the cache serves `slot` for this
+// graph, 0 = not a cache table, -1 = the cache owns it but cannot serve that slot (copy required).
+int    ggml_backend_cuda_moe_cache_pass_view(ggml_backend_t backend, const ggml_tensor * weight,
+        const ggml_tensor * weight_cpy, void * slot, size_t size);
+// wip/apu-expert-gtt P5 (prefill streaming): fill the split-input copy for a prefill-band routed op from the GTT
+// arena + a coalesced storage read of only what is not resident.  True = the caller skips its used-expert copy.
 bool   ggml_backend_cuda_moe_cache_prefill_stream(ggml_backend_t backend, const ggml_tensor * weight,
         const ggml_tensor * weight_cpy, const void * used, int64_t n_expert, int64_t n_tok);
 int64_t ggml_backend_cuda_moe_cache_band(ggml_backend_t backend);
@@ -74,7 +83,9 @@ size_t ggml_backend_cuda_h2d_stage_bound(ggml_backend_t backend, size_t max_tabl
 // the (never-NULL) table once per call, so no lock is needed.
 struct ggml_cuda_moe_cache_ops {
     bool    (* source_pageable)          (const void * p);
+    bool    (* upload_pageable)          (void * dst, const void * src_host, size_t size, void * stream, int device);
     bool    (* serves_in_place)          (const struct ggml_tensor * weight, int64_t n_tok, int device);
+    size_t  (* evict_slab_range)         (int device, void * lo, void * hi);
     int64_t (* resident_bytes)           (int device);
     bool    (* residency)                (int device, int64_t * covered, int64_t * host, int64_t * gather_read);
     bool    (* fattn_kv_pair_native_host)(int cc, ggml_type type_k, ggml_type type_v);

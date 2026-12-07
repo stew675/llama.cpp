@@ -177,6 +177,12 @@ bool moe_cache_shrink_step(int device);
 // movable-boundary slab cannot give it a usable arena.  MUST run before the first cache-consulting graph.
 void moe_cache_disable_streaming(const char * why);
 
+// issue #640: true when the operator asked for a bounded, explicit cache budget at or below the old
+// 2048 MiB/device slab floor (MOE_EXPERT_CACHE_MIB, or --moe-cache-mib / MOE_EXPERT_CACHE_MIB_TOTAL
+// divided across the visible devices).  A slab that cannot host such a budget may fall back to the
+// plain (no-slab) raw-arena path instead of disabling the cache; the AUTO budget may not (issue #136).
+bool moe_cache_explicit_small_budget();
+
 // OPEN 2 (TODO #42): re-arm the arena after a compute-buffer drop returned the VRAM.  Re-allocates the
 // stood-down tables to the slot count the sizing settled on; the surviving tables were never freed, so
 // the cache resumes with its residents.  Run it with no graph in flight, after the compute buffer has
@@ -219,6 +225,12 @@ bool moe_cache_ready();
 bool moe_cache_has_tables();
 
 // True when preflight recorded per-device state or disabled the cache via the auto floor.
+bool moe_cache_has_preflight(int device);
+
+// wip/host-pool-speed (#131): true when the routed expert table backing `weight` on `device` is served by
+// the bounded pinned host POOL (`--host-experts pool`) instead of a pinned master.  The scheduler uses this
+// to send a pool-backed table to the device gather unconditionally: its whole-table staging is the slow
+// path at every width, while the gather reads the two pinned tiers on the device.
 bool moe_cache_table_is_pool(const struct ggml_tensor * weight, int device);
 
 // True only when EVERY table has a usable arena.  Kept for whole-cache queries that need all tables
@@ -245,6 +257,7 @@ bool moe_cache_table_fusion_serves(const struct ggml_tensor * op, const struct g
 // stay on the scheduler's own copy path.  `slice_off`/`split_axis`/`slices` are this device's slice geometry
 // (0/-1/null for an unsplit table), exactly as `moe_cache_update_host` takes them.
 int moe_cache_register_host(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, int device,
+                            size_t slice_off, int split_axis,
                             const struct ggml_backend_moe_slice * slices, int n_slices);
 
 // The cache is enabled, this device expects host expert tables, and the arena has NOT armed yet: the
@@ -272,6 +285,7 @@ bool moe_cache_is_sized();
 // concatenation of several ranges of the host expert blob (gemma4 `ffn_gate_up_exps` under `-sm tensor`).
 // `n_slices == 0` keeps the historical single-slice geometry (`src_off`/`host_pitch`/`split_axis`).
 int moe_cache_table(const void * src0, int layer, const char * role, int n_experts, size_t expert_bytes,
+                    size_t host_bytes, size_t src_off, size_t host_pitch, int split_axis,
                     const void * host, int device,
                     const struct ggml_backend_moe_slice * slices = nullptr, int n_slices = 0);
 
@@ -281,6 +295,11 @@ int moe_cache_table(const void * src0, int layer, const char * role, int n_exper
 // per-device slice geometry is merged in `moe_cache_table`.  A no-op unless the host pool is enabled
 // (`--host-experts pool` or `MOE_HOST_POOL_MIB`), so with the pool off no state is created and behaviour
 // is byte-identical.
+void moe_cache_set_host_source(const void * tensor_data, const char * path, size_t offs,
+                               int n_experts, size_t host_bytes, size_t total_bytes);
+
+// `--host-experts pool`: enable the bounded pinned host pool (size from MOE_HOST_POOL_MIB, default
+// MOE_HOST_POOL_FRAC % of the MoE host experts).  Called by the loader before tables are registered.
 void moe_cache_set_host_pool(bool on);
 
 // r362 (issue #368): did the LOADER ask for the explicit `--host-experts pool` tier?  Such a tier has no
@@ -356,6 +375,8 @@ bool moe_cache_remap_dev(const struct ggml_tensor * weight, const struct ggml_te
                          void * stream, int device, bool check_only);
 bool moe_cache_update_host(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
                            const int32_t * ids, int64_t n_used, int64_t n_tok,
+                           size_t ids_nb0, size_t ids_nb1, void * stream,
+                           int device, size_t slice_off, int split_axis,
                            const struct ggml_backend_moe_slice * slices = nullptr, int n_slices = 0);
 
 // Host-weight expert gather (B2, session 15).  For a `-ncmoe` `MUL_MAT_ID` prefill whose expert upload is
@@ -365,7 +386,13 @@ bool moe_cache_update_host(const struct ggml_tensor * weight, const struct ggml_
 // master, `weight_cpy` the device tensor the op reads, `ids` the device routing (strided).
 // `slice_off`/`split_axis` are the per-device slice geometry (`0`/`-1` for an unsplit table).  `ids` is
 // the routing tensor (device resident; `ne[0] x ne[1]`, strided).
+bool moe_cache_gather_host(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
                            const struct ggml_tensor * ids, void * stream, int device,
+                           size_t slice_off, int split_axis);
+
+// wip/host-expert-master-drop (TODO #55): true when `p` lies inside a host expert master that is NOT
+// pinned (the pool-backed, file-mapping-backed master).  A device copy must not treat such a pointer as a
+// pinned source, and a kernel must not read it in place.
 bool moe_cache_source_pageable(const void * p);
 
 // wip/host-expert-master-drop (TODO #55): copy `size` bytes of a POOL-BACKED host expert master (the
@@ -382,6 +409,20 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
 // the arena may have been written) and returns true; the caller records its completion event.  A
 // geometry mismatch or an unusable table declines (false) so the caller uses the plain upload.  Kill
 // switch: `GGML_MOE_CACHE_STAGE=0` (the plain whole-table upload).
+bool moe_cache_stage_table(int device, const void * host_src, size_t offset, size_t width, size_t stride_src,
+                           size_t n_copies, void * dst, void * compute_stream, void * copy_stream,
+                           void * order_event);
+
+// Prefill zero-copy L1 hot experts (`MOE_PREFILL_ZERO_COPY_L1=1`, default on, 0 disables).
+// When prefill staging (`moe_cache_stage_used_table`, `moe_cache_stage_table`, or `moe_cache_gather_host`)
+// stages an eligible table whose L1 arena holds hot experts, it skips the VRAM-to-VRAM D2D copies of those
+// L1-resident experts into `dst` and registers `(device, dst)` with the immutable L1 arena + per-expert slot
+// map (`prs_dev`: >= 0 arena slot, < 0 read from staged `dst`).
+// `moe_cache_has_prefill_l1_staged()` is a lock-free atomic fast-path check (zero mutex overhead when
+// inactive).  `moe_cache_get_prefill_l1()` resolves `(arena, prs_dev, prs_slots, expert_stride)` for
+// MMQ and MMB routed GEMM / GLU consumers.  `moe_cache_materialize_prefill_l1()` fills any skipped L1 slots
+// into `dst` on `stream` before an unsupported consumer or D2D drain reads `dst`, guaranteeing 0 possibility
+// of uninitialized reads on fallback paths or other architectures.
 struct moe_cache_l1_src {
     const char *    arena;
     const int32_t * prs;
@@ -394,6 +435,20 @@ bool moe_cache_get_prefill_l1(const struct ggml_tensor * weight_cpy, int device,
                               int * prs_slots_out, size_t * expert_stride_out,
                               bool count_hit = true);
 void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void * stream);
+void moe_cache_invalidate_prefill_l1(int device, const void * dst, size_t bytes);
+
+// wip/apu-expert-gtt P5 -- PREFILL STREAMING.  Fill the scheduler's split-input copy (`weight_cpy->data`) for a
+// prefill-band routed op from the GTT arena (a D2D for every used expert that is RESIDENT) plus a COALESCED
+// storage read of only the used experts that are not (`stage_span_fill`'s span shape, the tier's buffered read
+// transport), and skip an expert the destination buffer still holds from a previous ubatch.  The used set comes
+// from `ids` (host memory, the scheduler's own readback), so this never adds a readback.
+//
+// Returns true when `weight_cpy` holds every used expert of this op, in which case the caller MUST skip its
+// used-expert copy.  Returns false on any decline or failure -- including a partial fill -- and the caller's
+// own copy then serves the op exactly as before (it overwrites whatever this wrote), so a decline can only be
+// slower, never wrong.  Prefill band only: at or below the cache's band the arena take-over owns the op.
+// Kill switch: `MOE_EXPERT_GTT_PREFILL=0` (the whole path; the delivery's per-expert copy as before).
+// Tuning: `MOE_EXPERT_GTT_PREFILL_READERS` (the reader-pool width, default 4).
 bool moe_cache_prefill_stream(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
                               const void * used, int64_t n_expert, int64_t n_tok, void * stream, int device);
 
@@ -413,6 +468,17 @@ bool moe_cache_get_table(const struct ggml_tensor * op, const struct ggml_tensor
 // 1 = registered, 0 = `weight_cpy` is not a cache table (the op reads whatever the caller points it at),
 // -1 = a cache table whose `size` does not match this device's whole slice (the caller must copy).  Per DEVICE
 // (each device stages its own slot) and per graph execution (the transport clears it once the graph is queued).
+int moe_cache_pass_view(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
+                        void * slot, size_t size, int device);
+
+// TODO #335/#336: repair a take-over's broken promise.  `moe_cache_take_over` / `moe_cache_update_host` /
+// `moe_cache_remap_dev` tell the scheduler it may skip filling `input_cpy`, and the slab can still evict the
+// table's arena BETWEEN that hook and the consumer's launch (the eviction runs from inside a graph, when an
+// op's workspace allocation moves the work boundary).  A consumer whose `moe_cache_get_table` then declined
+// calls this with the same (redirected) tensor: when the outstanding promise is for THIS buffer, the table's
+// whole master is copied back into it from the host source and the number of bytes re-filled is returned (0
+// when there was no promise, i.e. the scheduler filled the buffer itself).  Runs on the caller's compute
+// stream, so it is ordered before the kernel that reads the buffer.
 size_t moe_cache_repair_copy(const struct ggml_tensor * weight_cpy, int device, void * stream);
 
 // Lock-free fast-path predicate: true iff at least one table has an unconsumed take-over promise.
@@ -430,6 +496,18 @@ bool moe_cache_has_pending_promises();
 // appears in `cgraph` are cleared (so Meta `-sm tensor` child subgraph 0 does not wipe promises belonging to
 // child subgraphs `i >= 1`, while single-GPU CUDA/HIP graph replays still drop stale promises for `cgraph`).
 // Returns the number of promises dropped, and adds it to the `stale` census counter.
+int64_t moe_cache_pass_end(int device, const struct ggml_cgraph * cgraph = nullptr, void * stream = nullptr);
+void moe_cache_split_scope(int device, void * stream, bool enter);
+
+// Structural takeover for the decode/verify band: true when the table is cache-managed and the consumer
+// can read the arena without the host routing (an identity table, served with the raw ids).  Every other
+// table takes the eager host-routing path (`moe_cache_update_host`), which materializes the remap on the
+// host and republishes it before the graph.
+//
+// r258 (TODO #133): the scheduler calls this at EVERY width now, not only in the decode/verify band.  An
+// identity table is served from the arena with the raw ids whatever the ubatch is, so a wide prefill no
+// longer stages the whole table into the split input only to read the same bytes back out of the arena
+// (measured 1489.6 -> ~3.8 k t/s prefill on 3 x RDNA4, 35B-A3B Q8_0 `-ncmoe 48 -ub 2048 -sm tensor`).
 bool moe_cache_take_over(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
                          int64_t n_tok, int device);
 
@@ -448,6 +526,27 @@ bool moe_cache_serves_in_place(const struct ggml_tensor * weight, int64_t n_tok,
 // (`expert_bytes`/`slice_off`/`split_axis`/`host_pitch`/`slices`), and this predicate accepts only an identity
 // table whose registered slice geometry matches that descriptor exactly.  The GTT tier and fused slice lists are
 // declined here (Meta declines fused tables before calling).
+bool moe_cache_nosplit_ok(const struct ggml_tensor * weight, int64_t n_tok, int device,
+        size_t expert_bytes, size_t slice_off, int split_axis, size_t host_pitch,
+        const struct ggml_backend_moe_slice * slices, int n_slices);
+
+// P7b slice-aware fallback: the registered slice geometry of an uncopied (collapsed) host-expert table for
+// `device`, resolved by the same semantic key the routed-op cache lookup uses.  Returns false when the table is
+// not a non-fused slice table or is unknown.  `total_bytes` is n_experts * expert_bytes (the device slice table).
+bool moe_cache_nosplit_slice_geometry(const struct ggml_tensor * op, const struct ggml_tensor * weight, int device,
+        size_t * total_bytes, size_t * host_bytes, size_t * expert_bytes, size_t * slice_off,
+        size_t * host_pitch, int * split_axis, int * n_experts);
+
+// P7b slice-aware fallback: stage this device's whole slice table from the host master into `dst` (contiguous
+// expert-major, `n_experts * expert_bytes` bytes) on `stream`.  Only the non-fused axis-0/1 geometry is served;
+// returns false on an unknown/unsupported geometry.
+bool moe_cache_nosplit_stage_slice(void * dst, const struct ggml_tensor * op, const struct ggml_tensor * weight,
+        int device, void * stream);
+
+// Is the in-place prefill read armed at all (`MOE_EXPERT_PREFILL_IN_PLACE`)?  A fusion guard that stands a
+// prefill MoE fusion down for a served-in-place table must ask this too, or the kill-switch arm would also
+// lose its fusions and would no longer be the pre-r258 path -- every A/B of this feature, including the
+// prefill-logit gate's `--ab` arm, would then measure two changes at once.
 bool moe_cache_prefill_in_place_enabled();
 
 // wip/moe-expert-cache: redirect a fused decode MoE (gate+up+GLU) onto the cache arenas.  When the
@@ -518,6 +617,7 @@ enum moe_cache_serve_status moe_cache_fusion_serve(const struct ggml_tensor * op
                                                   struct ggml_tensor * src0_cpy,
                                                   struct ggml_tensor * ids_cpy,
                                                   struct ggml_tensor * gate_cpy,
+                                                  bool keep_prefill_l1 = false,
                                                   struct ggml_tensor * gate_ids_cpy = nullptr);
 
 enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_status status, int kind);
@@ -535,9 +635,9 @@ enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_statu
 bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
                         size_t * cold_channel_bytes, size_t * cold_row_bytes);
 
+struct moe_cpu_pool_table_desc;
+bool moe_cache_get_cpu_pool_table(const void * arena, struct moe_cpu_pool_table_desc * out);
+
 void moe_cache_init(int device);   // lazy, per device; safe to call repeatedly
 void moe_cache_selftest();         // synthetic arena fill/verify
 void moe_cache_report();           // hit/miss/fill/eviction summary
-
-struct moe_cpu_pool_table_desc;
-bool moe_cache_get_cpu_pool_table(const void * arena, struct moe_cpu_pool_table_desc * out);

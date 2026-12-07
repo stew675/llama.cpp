@@ -227,8 +227,12 @@ bool wddm_luid(int ordinal, LUID & out, bool * integrated_out = nullptr) {
 // every process's free memory in the adapter's local segments (by runtime ORDINAL),
 // clamped on discrete GPUs to this process's remaining WDDM local-VRAM budget.
 bool wddm_free(int ordinal, size_t & free_out, bool * budget_clamped_out = nullptr) {
+    if (budget_clamped_out != nullptr) {
+        *budget_clamped_out = false;
+    }
     const wddm_query_fn query = wddm_query();
     LUID luid;
+    bool integrated = false;
     if (query == nullptr || !wddm_luid(ordinal, luid, &integrated)) {
         return false;
     }
@@ -258,6 +262,14 @@ bool wddm_free(int ordinal, size_t & free_out, bool * budget_clamped_out = nullp
     if (limit == 0) {
         return false;
     }
+    free_out = resident < limit ? (size_t) (limit - resident) : 0;
+    size_t vmi_avail = 0;
+    if (!integrated && wddm_local_vmi_avail(luid, vmi_avail) && vmi_avail < free_out) {
+        free_out = vmi_avail;
+        if (budget_clamped_out != nullptr) {
+            *budget_clamped_out = true;
+        }
+    }
     return true;
 }
 
@@ -276,7 +288,18 @@ hipError_t ggml_hip_mem_get_info(size_t * free, size_t * total) {
     if (device < 0 || device >= WDDM_MAX_DEVICES) {
         return err;
     }
+    size_t free_wddm = 0;
+    bool budget_clamped = false;
+    if (!wddm_free(device, free_wddm, &budget_clamped)) {
         return err;
+    }
+    std::call_once(g_wddm_device[device].log_once, [&] {
+        GGML_LOG_INFO("%s: device %d: free memory %zu MiB by WDDM%s, %zu MiB by HIP (the smaller is used; "
+                      "GGML_CUDA_WDDM_FREE=0 keeps HIP's)\n",
+                      __func__, device, free_wddm >> 20,
+                      budget_clamped ? " (local-budget clamped)" : "",
+                      *free >> 20);
+    });
     if (free_wddm < *free) {
         *free = free_wddm;
     }
@@ -345,16 +368,35 @@ bool ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * syste
         return false;
     }
 
+    char path[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameA(mod, path, (DWORD) sizeof(path));
+    if (n == 0 || n >= sizeof(path)) {
         return false;
+    }
+    if (path_out != nullptr && path_cap > 0) {
+        snprintf(path_out, path_cap, "%s", path);
+    }
+
+    if (system_dir_out != nullptr) {
         char sys[MAX_PATH] = {};
         const UINT sd = GetSystemDirectoryA(sys, (UINT) sizeof(sys));
+        if (sd > 0 && sd < sizeof(sys)) {
+            const size_t sl = strlen(sys);
+            // `GetSystemDirectoryA` gives `...\System32`; a case-insensitive prefix plus a separator is the
+            // whole test (no other Windows directory is the driver's runtime location).  ASCII-only fold, so
+            // this does not depend on the CRT's `_strnicmp`.
             bool prefix = sl > 0;
             for (size_t i = 0; i < sl && prefix; ++i) {
+                char a = path[i];
                 char b = sys[i];
                 if (a >= 'A' && a <= 'Z') { a = (char) (a - 'A' + 'a'); }
                 if (b >= 'A' && b <= 'Z') { b = (char) (b - 'A' + 'a'); }
                 prefix = a == b;
             }
+            *system_dir_out = prefix && (path[sl] == '\\' || path[sl] == '/');
+        }
+    }
+
     int ver = 0;
     if (hipRuntimeGetVersion(&ver) == hipSuccess && version_out != nullptr) {
         *version_out = ver;

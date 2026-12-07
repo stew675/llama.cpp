@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <map>
 #include <algorithm>
@@ -525,6 +526,10 @@ struct common_params {
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
+    int64_t lazy_size_mib      = 0;    // --lazy-size N: bounded PLE manager pool MiB, 0 = unbounded
+    int64_t lazy_threshold_mib = 4096; // --lazy-threshold N: auto lazy-mode cutoff MiB
+
+    // how host-resident expert weights (`-ncmoe`/`-cmoe`) are backed when the model is mmap'd
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -612,6 +617,8 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+
+    bool drop_compute_buffers = true;
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -1159,6 +1166,13 @@ struct common_memory {
 
     // llama_memory_seq_park() on the target context (synchronized first).  The draft context is left as it is: the draft
     // does not decide the output, and a draft with a sliding window (DFlash2) has a small cache that reuses its cells
+    bool seq_park(llama_seq_id seq_id, bool park) const;
+
+    // llama_memory_can_park() of the target context
+    bool can_park() const;
+
+    // llama_memory_seq_compact() on the target context (synchronized first).  The draft context is left as it is.
+    bool seq_compact(llama_seq_id seq_id) const;
 };
 
 //
@@ -1258,7 +1272,9 @@ bool common_prompt_batch_decode(
                                int & n_past,
                                int   n_batch,
                   std::string_view   state_path,
-                              bool   save_state);
+                              bool   save_state,
+                const llama_token * lookahead = nullptr,
+                               int   n_lookahead = 0);
 
 // replays the last token after loading state to regenerate logits
 // used after loading session state to ensure the sampling context has valid logits
@@ -1282,6 +1298,14 @@ std::vector<llama_token> common_tokenize(
                         bool   add_special,
                         bool   parse_special = false);
 
+// tokenizes a string with the given byte spans [first, second) kept as ordinary text: no special token is matched
+// inside a span, whatever parse_special says (see llama_tokenize_text_spans)
+std::vector<llama_token> common_tokenize(
+    const struct llama_vocab * vocab,
+           const std::string & text,
+                        bool   add_special,
+                        bool   parse_special,
+     const std::vector<std::pair<size_t, size_t>> & text_only);
 
 // tokenizes a token into a piece, optionally renders special/control tokens
 // should work similar to Python's `tokenizer.id_to_piece`
@@ -1370,6 +1394,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
 inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
     // keep strings alive and avoid leaking memory by storing them in a static list
     static std::list<std::string> buft_override_strings;
+    // The forward `blk.0..n-1` patterns.  When `llama_model_params.n_cpu_moe_from_end` is set (the
+    // default for `-ncmoe`), the model loader ignores these and hosts the LAST n trunk layers instead.
     for (int i = 0; i < n; ++i) {
         buft_override_strings.push_back(llm_ffn_block_regex(i, ffn_regex));
         overrides.push_back({buft_override_strings.back().c_str(), ggml_backend_cpu_buffer_type()});

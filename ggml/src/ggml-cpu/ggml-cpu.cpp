@@ -301,18 +301,32 @@ static int ggml_backend_cpu_graph_n_threads(const struct ggml_cgraph * cgraph, i
     // gather on a CPU split) never qualifies; the split graphs this targets are 1-7 nodes
     // of a few hundred KiB each
     constexpr int    max_nodes = 32;
+    constexpr size_t max_bytes = 16ull*1024*1024;
+
     if (cgraph->n_nodes > max_nodes) {
         return n_threads;
     }
 
+    size_t total_bytes = 0;
+#ifdef _WIN32
+    bool gather_only = (cgraph->n_nodes > 0);
+#endif
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const struct ggml_tensor * node = cgraph->nodes[i];
+#ifdef _WIN32
+        if (node->op != GGML_OP_GET_ROWS && !ggml_op_is_empty(node->op)) {
+            gather_only = false;
+        }
+#endif
         if (!ggml_is_view(node)) {
             total_bytes += ggml_nbytes(node);
+#ifndef _WIN32
             if (total_bytes > max_bytes) {
                 return n_threads;
             }
+#endif
         }
+
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             const struct ggml_tensor * src = node->src[j];
             if (src == NULL) {
@@ -326,13 +340,52 @@ static int ggml_backend_cpu_graph_n_threads(const struct ggml_cgraph * cgraph, i
                 continue;
             }
             total_bytes += ggml_nbytes(src);
+#ifndef _WIN32
             if (total_bytes > max_bytes) {
                 return n_threads;
             }
+#endif
         }
     }
+
+#ifdef _WIN32
+    if (total_bytes <= max_bytes) {
+        return 1;
+    }
+
+    // Windows / hybrid-CPU: large prefill embedding lookup splits (pure GET_ROWS > 16 MiB, e.g.
+    // T >= 448 at n_embd=5120 or T >= 1024 at n_embd=2048) otherwise jump straight from 1 thread
+    // to all N logical cores, causing barrier preemption convoys on a ~0.5 ms memory gather.
+    // Derive the default cap independently from hardware_concurrency() and honor only
+    // GGML_CPU_GATHER_THREADS (0 = uncapped), completely decoupled from GGML_CPU_MOE_OFFLOAD_THREADS.
+    if (gather_only) {
+        static const int gather_cap = []() -> int {
+            const char * e = getenv("GGML_CPU_GATHER_THREADS");
+            if (e != nullptr) {
+                return atoi(e);
+            }
+            const unsigned hw = std::thread::hardware_concurrency();
+            const int half = hw > 0 ? std::max(1, (int) (hw / 2)) : 4;
+            return std::min(4, half);
+        }();
+        if (gather_cap > 0 && gather_cap < n_threads) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: Windows pure-gather split (%zu bytes > %zu): using %d of %d threads "
+                              "(GGML_CPU_GATHER_THREADS overrides; 0 = uncapped)\n",
+                              __func__, total_bytes, max_bytes, gather_cap, n_threads);
+            }
+            return gather_cap;
+        }
+    }
+
+    return n_threads;
+#else
     return 1;
+#endif
 }
+
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
@@ -396,6 +449,8 @@ static const struct ggml_backend_i ggml_backend_cpu_i = {
     /* .stage_release           = */ NULL,
     /* .moe_cache_residency     = */ NULL,
     /* .moe_cache_pass_view     = */ NULL,
+    /* .moe_cache_identity_nosplit = */ NULL,
+    /* .moe_cache_split_scope   = */ NULL,
 };
 
 static ggml_guid_t ggml_backend_cpu_guid(void) {
@@ -1023,6 +1078,18 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_threadpool_pause") == 0) {
         return (void *)ggml_threadpool_pause;
     }
+#ifdef _WIN32
+    if (strcmp(name, "ggml_backend_cpu_pause_threadpool") == 0) {
+        return (void *) +[](ggml_backend_t backend_cpu) {
+            if (backend_cpu != NULL && ggml_backend_is_cpu(backend_cpu)) {
+                auto * ctx = (struct ggml_backend_cpu_context *) backend_cpu->context;
+                if (ctx->threadpool != NULL) {
+                    ggml_threadpool_pause(ctx->threadpool);
+                }
+            }
+        };
+    }
+#endif
     if (strcmp(name, "ggml_backend_cpu_set_threadpool") == 0) {
         return (void *)ggml_backend_cpu_set_threadpool;
     }

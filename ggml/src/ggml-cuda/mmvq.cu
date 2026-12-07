@@ -2775,7 +2775,7 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, bool allow_q8_1_cache) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -2783,6 +2783,7 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<char> src1_q8_1_uncached(ctx.pool());
 
     const size_t ts_src0 = ggml_type_size(src0->type);
     const size_t ts_src1 = ggml_type_size(src1->type);
@@ -2887,7 +2888,7 @@ void ggml_cuda_mul_mat_vec_q(
         // 1-token fused gate/up + GLU: publish the GLU output's Q8_1 (the down projection's input) from the kernel, so the
         // down MUL_MAT_ID finds it in the quantize cache and skips its quantize_q8_1 launch.  GGML_CUDA_MOE_GLU_Q8=0: off.
         static const bool glu_q8_on = [] { const char * e = getenv("GGML_CUDA_MOE_GLU_Q8"); return e == nullptr || atoi(e) != 0; }();
-        if (glu_q8_on && ids && fusion->gate && ggml_cuda_info().devices[ctx.device].warp_size == 32 &&
+        if (allow_q8_1_cache && glu_q8_on && ids && fusion->gate && ggml_cuda_info().devices[ctx.device].warp_size == 32 &&
                 dst->ne[2] == 1 && dst->ne[3] == 1 && dst->ne[0] % QK8_1 == 0 &&
                 ggml_is_contiguous(dst) && dst->ne[1]*(dst->ne[0]/QK8_1) <= GGML_CUDA_MOE_GLU_Q8_CNT) {
             const int64_t ne0_padded = GGML_PAD(dst->ne[0], MATRIX_ROW_PADDING);
@@ -3018,14 +3019,23 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t src1_s11 = src1->nb[1] / ts_src1;
         const int64_t src1_s12 = src1->nb[2] / ts_src1;
         const int64_t src1_s13 = src1->nb[3] / ts_src1;
-        bool src1_q8_1_cached = false;
-        src1_q8_1 = ctx.q8_1_cache_get(src1_key, ctx.curr_stream_no, src1_q8_1_size,
-                                       ne10, ne11, ne12, ne13, src1_s11, src1_s12, src1_s13, src1_q8_1_cached);
-        if (!src1_q8_1_cached) {
+        if (!allow_q8_1_cache) {
+            src1_q8_1_uncached.alloc(src1_q8_1_size);
+            src1_q8_1 = src1_q8_1_uncached.get();
             if (!ctx.q8_1_src_range_ok(src1, (const char *) src1->data)) {
                 GGML_ABORT("fatal error");
             }
             quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, src1_s11, src1_s12, src1_s13, ne10_padded, ne11, ne12, ne13, stream);
+        } else {
+            bool src1_q8_1_cached = false;
+            src1_q8_1 = ctx.q8_1_cache_get(src1_key, ctx.curr_stream_no, src1_q8_1_size,
+                                           ne10, ne11, ne12, ne13, src1_s11, src1_s12, src1_s13, src1_q8_1_cached);
+            if (!src1_q8_1_cached) {
+                if (!ctx.q8_1_src_range_ok(src1, (const char *) src1->data)) {
+                    GGML_ABORT("fatal error");
+                }
+                quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, src1_s11, src1_s12, src1_s13, ne10_padded, ne11, ne12, ne13, stream);
+            }
         }
     }
 
@@ -3050,6 +3060,27 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+    // 7 and 8 tokens, large Q4_K matrix on RDNA3_0: the activation in the order the kernel reads it, repacked once per graph
+    if (allow_q8_1_cache && !ids && fusion == nullptr && dst->type == GGML_TYPE_F32 && dst->ne[1] == src1->ne[1] &&
+            mmvq_use_x2_half(src0, src1, ggml_cuda_info().devices[ctx.device].cc)) {
+        const ggml_tensor * src1_key = src1;
+        while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
+            src1_key = src1_key->view_src;
+        }
+        const int64_t nblocks = ne11*s11;
+        GGML_ASSERT(nblocks > 0 && (nblocks % 2) == 0);   // one record pair per two block_q8_1
+        bool cached = false;
+        void * y = ctx.q8_1_cache_get(src1_key, ctx.curr_stream_no, nblocks*sizeof(block_q8_1x2_half), ne10, ne11, ne12, ne13,
+                                      src1->nb[1]/ts_src1, src1->nb[2]/ts_src1, src1->nb[3]/ts_src1, cached, /*layout=*/ 1);
+        if (!cached) {
+            const int npairs = (int) (nblocks/2);
+            ggml_cuda_kernel_launch(mmvq_q8_1_to_x2_half, ggml_cuda_kernel_launch_params(dim3((npairs + 255)/256), dim3(256), 0, stream),
+                (const block_q8_1 *) src1_q8_1, (block_q8_1x2_half *) y, npairs);
+        }
+        mmvq_launch_x2_half(src0, y, dst, s11, stream);
+        return;
+    }
 
     // Speculative verify (2..16 columns, dense matrix, no fusion, no ids): the WMMA iu8 family, whose cost
     // is nearly flat in the column count.  OPT-IN (`--wmma-verify N`, alias GGML_CUDA_WMMA_MMVQ=N, floor 0 =

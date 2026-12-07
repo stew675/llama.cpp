@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 #include <cstdio>
@@ -25,6 +26,8 @@ struct llama_file {
     size_t tell() const;
     size_t size() const;
 
+    // the path this file was opened from (`"(file*)"` for a FILE* handle).  Used by the host-expert
+    // DIO pool (wip/host-expert-dio-cache) to reopen the GGUF with O_DIRECT after the loader is gone.
     const std::string & path() const;
 
     int file_id() const; // fileno overload
@@ -80,6 +83,13 @@ struct llama_mlock {
     // UNLOCKED -- the `-lme` host-expert holes, which are pageable by contract and are the reason the tier
     // fits at all (TODO #333).  Granularity-aligned outwards, like grow_to(); the two modes are not mixed
     // on one object.  `size()` is the pinned byte count in both modes.
+    void lock_range(size_t offset, size_t len);
+
+    // bytes actually locked (0 if the last grow_to failed); a short value means the range is not
+    // held resident and the pages are ordinary reclaimable page cache
+    size_t size() const;
+
+    // the granularity mlock()/VirtualLock() works at: the address must be a multiple of it
     static size_t granularity();
 
     static const bool SUPPORTED;

@@ -92,14 +92,79 @@ struct ggml_cuda_ar_stage_control {
 // Byte spacing between adjacent arrival ints.  64 bytes (one cache line)
 // ensures each GPU/block's arrival slot lives on its own line, preventing
 // false-sharing stalls on the polling GPU.
+static constexpr size_t GGML_CUDA_AR_ARRIVAL_STRIDE = 64;
+
+// Number of blocks the chunked kernel launches with.  Each block stripes a
+// disjoint slice of the data and synchronizes through its own arrival-token
+// slot so multiple SMs can pump PCIe stores in parallel.
 static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
+static constexpr int    GGML_CUDA_AR_LARGE_SMALL_BLOCKS   = 8;
+static constexpr int    GGML_CUDA_AR_LARGE_DEFAULT_BLOCKS = 16;
+static constexpr size_t GGML_CUDA_AR_LARGE_SMALL_BYTES    = 6 * 1024 * 1024;
+static constexpr int    GGML_CUDA_AR_LARGE_MAX_BLOCKS     = 64;
+static constexpr size_t GGML_CUDA_AR_LARGE_STAGE_BYTES    = 2 * 1024 * 1024; // 2 MiB aggregate per full-duplex stage
+
+// WIP tuning instrumentation: max profiled calls (ring).  ~32 tokens of the
+// 27B at 2-5 ARs/layer/64 layers is plenty for a distribution.
+static constexpr size_t GGML_CUDA_AR_PROF_MAX = 4096;
+
+// ---------------------------------------------------------------------------
+// Chunked kernel AllReduce -- 2 GPUs, supports float, half, and bfloat16.
+//
+// Both GPUs run this kernel simultaneously on independent streams.  sendbuf
+// and recvbuf live in T_dst (the caller's tensor type); host_mine / host_other
+// carry data in T_wire (the on-wire type, possibly narrower than T_dst -- e.g.
+// T_dst=F32 with T_wire=BF16 halves the bytes pushed across PCIe).  When
+// T_dst == T_wire the casts below are no-ops.
+//
+// Each GPU runs three phases:
+//
+//   Phase 1 (all threads): cast sendbuf (T_dst) -> T_wire and store as
+//                          single-instruction-width vectors into host_mine.
+//                          __threadfence_system() commits these writes to host
+//                          memory.
+//   Phase 2 (thread 0):    write token to arrival_mine; spin until
+//                          arrival_other == token.
+//   Phase 3 (all threads): read T_wire vectors from host_other, cast
+//                          each element to T_dst, and sum with the local
+//                          sendbuf value (also rounded through T_wire so that
+//                          both GPUs truncate identically -- this guarantees
+//                          bit-equivalent results across the two devices).
+//
+// Multi-block: blocks stripe vectors across (gridDim.x * blockDim.x) global
+// threads to keep multiple SMs issuing PCIe stores in parallel.  Each block
+// has its own arrival-token slot (offset by blockIdx.x * ARRIVAL_STRIDE);
+// thread 0 of each block signals/spins on that slot independently of other
+// blocks.  Tail elements (the leftover < ELEMS_PER_VEC at the end) are
+// handled only by block 0 to avoid cross-block writes to the same slots.
+// ---------------------------------------------------------------------------
+// WIP n>=2 generalization: these are defined at their canonical sites below,
+// but the kernel needs them before that, so declare them here.
 static constexpr int  GGML_CUDA_AR_POOL_SIZE = 2;
+static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
+
+static constexpr size_t GGML_CUDA_AR_COPY_MAX_BYTES = 32 * 1024 * 1024; // 32 MB
+
+// AR wire size at which the copy-engine path takes over from the chunked-
+// kernel path.  Override via GGML_CUDA_AR_COPY_THRESHOLD.
+static constexpr size_t GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT = 1024 * 1024; // 1 MB
+// Spin-budget check decimation: the kernel re-reads wall_clock64() only every
+// this many polls.  512 = 2x the measured typical spin count (p50 ~184
+// polls, p90 ~283, p99 ~369 on 2x gfx1201 hybrid, depth-16384), rounded up
+// to the next power of two — so the true fast path (arrivals in tens of us)
+// never executes the wall_clock64() check at all, and the timeout overshoot
+// (<= 512 polls, well under 0.1% of the default budget) is irrelevant.
 static constexpr uint32_t GGML_CUDA_AR_SPIN_CHECK_DIV = 512;
 // Per-call CE chunk-size heuristic: chunk_bytes = clamp(nbytes / 4, MIN, MAX).
 // The /4 keeps ~4 chunks in flight at any moment (good D2H/H2D overlap with
 // the peer); the clamps cover the cases where nbytes/4 is too small (per-
 // memcpy fixed cost dominates) or too large (chunk-level pipelining stalls).
 // Env var GGML_CUDA_AR_COPY_CHUNK_BYTES can override with a fixed value.
+static constexpr size_t GGML_CUDA_AR_COPY_CHUNK_BYTES_HEURISTIC_MIN = 512 * 1024;       // 512 KB
+static constexpr size_t GGML_CUDA_AR_COPY_CHUNK_BYTES_HEURISTIC_MAX = 2 * 1024 * 1024;  // 2 MB
+// Absolute floor that an env-var override is allowed to set; this caps the
+// per-slot copy-event array.  256 KB -> up to 128 chunks per 32 MB tensor.
+static constexpr size_t GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN = 256 * 1024;
 static constexpr int GGML_CUDA_AR_COPY_MAX_CHUNKS =
     static_cast<int>((GGML_CUDA_AR_COPY_MAX_BYTES + GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN - 1) /
                     GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN);
@@ -120,6 +185,7 @@ static __global__ void ggml_cuda_ar_kernel(
         int64_t *                   prof_spin,
         int64_t *                   prof_start,  // WIP: wall_clock64 at kernel entry (block 0); NULL disables
         bool                        use_sleep,   // true: __builtin_amdgcn_s_sleep(1) poll; false: dummy asm spin
+        const ggml_cuda_ar_stage_control * __restrict__ control,  // fused-stage state; NULL disables fast path
         bool                        write_next_control,           // last chunk: publish control for the next call
         int         *               poison_dev,                   // host-mapped flag; written on a HARD timeout; NULL disables
         int         *               slow_dev,                     // host-mapped flag; written on a SOFT timeout (diagnostic); NULL disables
@@ -150,6 +216,11 @@ static __global__ void ggml_cuda_ar_kernel(
     constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
     constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
     // Elements per rank slot in the contiguous host wire buffer (T_wire units).
+    constexpr size_t BUF_ELEMS = GGML_CUDA_AR_MAX_BYTES / sizeof(T_wire);
+
+    // Own slot in the contiguous wire buffer; peers are found the same way.
+    T_wire * host_mine = wire_write_base + (size_t)(rank * GGML_CUDA_AR_POOL_SIZE + slot) * BUF_ELEMS;
+
     const int tid       = threadIdx.x;
     const int nt        = blockDim.x;
     const int bid       = blockIdx.x;
@@ -169,6 +240,12 @@ static __global__ void ggml_cuda_ar_kernel(
     constexpr bool input_is_f32 = std::is_same<T_dst, float>::value;
     constexpr bool wire_is_bf16 = std::is_same<T_wire, nv_bfloat16>::value;
     const int * my_arrival = arrival_base +
+        ((size_t)(slot * n_devices + rank) * GGML_CUDA_AR_KERNEL_BLOCKS + bid) * ARRIVAL_INTS;
+    // The control lives in DEVICE memory (only the one-time init values pass
+    // through the host), so volatile reads are fast AND coherent there; the
+    // arrival read is our own slot on the GTT ring, also stage-written and
+    // completed on this stream.  (Plain cached loads of GTT are NOT coherent
+    // -- L2 does not snoop host-mapped writes -- so they must stay volatile.)
     bool stage_done = false;
     if (control != nullptr) {
         stage_done =
@@ -225,6 +302,7 @@ static __global__ void ggml_cuda_ar_kernel(
         s_ar_timeout = 0;
         s_ar_slow    = 0;
         // Arrival slots are contiguous per rank: ((slot*n + rank)*BLOCKS + bid).
+        const size_t arr_int = (size_t)(slot * n_devices + rank) * GGML_CUDA_AR_KERNEL_BLOCKS + bid;
         int * my_slot = arrival_write_base + arr_int * ARRIVAL_INTS;
 
         if (prof_spin != nullptr && bid == 0) {
@@ -246,6 +324,13 @@ static __global__ void ggml_cuda_ar_kernel(
         for (int j = 0; j < n_devices; ++j) {
             if (j == rank) continue;
             const int * other_slot = arrival_base +
+                ((size_t)(slot * n_devices + j) * GGML_CUDA_AR_KERNEL_BLOCKS + bid) * ARRIVAL_INTS;
+            // One conditional branch per poll: exit the poll loop on the
+            // peer's arrival, or on a decimation tick (bit test on the poll
+            // counter, every GGML_CUDA_AR_SPIN_CHECK_DIV polls) to re-check
+            // the spin budget.  A tick without a timeout keeps polling the
+            // SAME peer (outer loop); the arrival exits it.  (Merging the two
+            // checks keeps the hot inner loop to a single branch.)
             while (true) {
                 while (true) {
                     const bool arrived = ggml_cuda_ar_signal_get(other_slot) == token;
@@ -358,8 +443,11 @@ static __global__ void ggml_cuda_ar_kernel(
         // Precompute peer slot bases once (per rank, per call).
         const T_wire * host_peers[GGML_CUDA_MAX_DEVICES];
         int n_peers = 0;
+        for (int j = 0; j < n_devices; ++j) {
             if (j == rank) continue;
             host_peers[n_peers++] =
+                host_wire_base + (size_t)(j * GGML_CUDA_AR_POOL_SIZE + slot) * BUF_ELEMS;
+        }
         for (int i = gtid; i < count_vec; i += gnt) {
             const int off = i * ELEMS_PER_VEC;
             T_wire own[ELEMS_PER_VEC];
@@ -433,12 +521,15 @@ static __global__ void ggml_cuda_ar_stage_kernel(
         int                         n_devices,
         int                         count) {
 
+    constexpr size_t BUF_ELEMS = GGML_CUDA_AR_MAX_BYTES / sizeof(nv_bfloat16);
     constexpr int    ARRIVAL_INTS = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
 
     const int tid = threadIdx.x;
     const int bid = blockIdx.x;
     const int slot  = ggml_cuda_ar_signal_get(&control->slot);
     const int token = ggml_cuda_ar_signal_get(&control->token);
+
+    nv_bfloat16 * wire = host_wire_base + (size_t)(rank * GGML_CUDA_AR_POOL_SIZE + slot) * BUF_ELEMS;
 
     const int gtid = bid * blockDim.x + tid;
     const int gnt  = gridDim.x * blockDim.x;
@@ -455,6 +546,10 @@ static __global__ void ggml_cuda_ar_stage_kernel(
         // Signal EVERY block's arrival slot so the reduce can launch the full
         // block grid (fast phase-3) with uniform stage_done -- not just block 0.
         int * base = arrival_base +
+            ((size_t)(slot * n_devices + rank) * GGML_CUDA_AR_KERNEL_BLOCKS) * ARRIVAL_INTS;
+        for (int b = 0; b < GGML_CUDA_AR_KERNEL_BLOCKS; ++b) {
+            ggml_cuda_ar_signal_set(base + (size_t)b * ARRIVAL_INTS, token);
+        }
         __threadfence_system();
     }
 }
@@ -474,6 +569,7 @@ struct ggml_cuda_ar_host_mapping {
     uint8_t * host = nullptr;   // hipHostFree handle; also the H-side ptr for hipMemcpyAsync
     uint8_t * dev  = nullptr;   // device-side pointer for kernels / hipMemset
 
+    hipError_t alloc(size_t bytes) {
         hipError_t rc = hipHostMalloc(reinterpret_cast<void **>(&host), bytes,
                                       hipHostMallocPortable | hipHostMallocMapped);
         if (rc != hipSuccess) {
@@ -487,6 +583,7 @@ struct ggml_cuda_ar_host_mapping {
             dev  = nullptr;
         }
         return rc;
+    }
 
     void free() {
         if (host) {
@@ -500,6 +597,11 @@ struct ggml_cuda_ar_host_mapping {
 struct ggml_cuda_ar_pipeline {
     int      n_devices;
     int      devices[GGML_CUDA_MAX_DEVICES];
+    size_t   buf_bytes;    // bytes per rank slot in host_wire[]
+    size_t   copy_bytes;   // bytes per device in host_large[] / dev_tmp[]
+    size_t   copy_threshold;
+    size_t   copy_chunk_bytes;
+    size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
     uint64_t call_count;
     bool     use_sleep;      // GGML_CUDA_AR_SLEEP: s_sleep poll vs dummy spin (WIP)
     bool     fused;          // GGML_CUDA_AR_FUSED: stage captured into subgraph graphs (WIP)
@@ -517,13 +619,20 @@ struct ggml_cuda_ar_pipeline {
     // polls its own arrival slot, so the call waits for the slowest of them.  Fewer blocks there cut the per-call
     // latency (8 -> 2 blocks: ~3.7 us per AR on 2 x R9700 at one token; with MTP verify batches 4 blocks measured best).  Larger messages keep the full grid for bandwidth.
     int                      small_blocks;
+    bool                     p2p_lite;   // GGML_CUDA_AR_P2P_LITE (default 1): radiance-style fences on the P2P path
+    size_t                   small_bytes;
     hipEvent_t               prof_t0[GGML_CUDA_AR_PROF_MAX];
     hipEvent_t               prof_t1[GGML_CUDA_AR_PROF_MAX];
     int64_t                  prof_ne[GGML_CUDA_AR_PROF_MAX];
     int64_t *                prof_spin[GGML_CUDA_MAX_DEVICES]; // dev mem: [PROF_MAX][2] wall_clock64 (start,end)
     int64_t *                prof_start[GGML_CUDA_MAX_DEVICES]; // dev mem: [PROF_MAX] wall_clock64 at kernel entry
+    size_t                   prof_n;
+    // --- end WIP instrumentation -----------------------------------------
+
+    // Per-device resources.
     ggml_cuda_ar_host_mapping host_wire;     // pinned staging (chunked kernel), contiguous across ranks: [rank*POOL + slot] * buf_bytes
     ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
+    char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
     hipStream_t              streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
     // WHERE A RANK'S WORK RUNS AND WHERE ITS STAGING COMES FROM.  The DELIVERY fills both from each rank's
     // backend context once per call (`cuda_ctx->stream()`, `cuda_ctx->pool()`), so nothing about its behaviour
@@ -1132,6 +1241,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
     // working alternative to a broken RCCL.  GGML_CUDA_AR_ALLOW_NON_RDNA4=0
     // restores the RDNA4-only gate.
     const bool allow_non_rdna4 = ggml_cuda_ar_env_u64("GGML_CUDA_AR_ALLOW_NON_RDNA4", 1) != 0;
+    for (size_t i = 0; i < n_devices; ++i) {
         hipDeviceProp_t prop;
         ggml_cuda_set_device(devices[i]);
         // `devices[]`/`p->devices[]` hold TABLE POSITIONS; the hip runtime API takes the physical ORDINAL,
@@ -1156,6 +1266,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
                           "(set =0 to fall back to the default path)\n",
                           __func__, arch);
         }
+    }
 
     auto * p = new ggml_cuda_ar_pipeline{};
     p->n_devices        = n_devices;
@@ -1203,10 +1314,17 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
     }
     p->prof_enabled     = ggml_cuda_ar_env_u64("GGML_CUDA_AR_PROFILE", 0) != 0;
     p->small_blocks     = (int) std::min<uint64_t>(std::max<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_SMALL_BLOCKS", 4), 1), GGML_CUDA_AR_KERNEL_BLOCKS);
+    p->small_bytes      = (size_t) ggml_cuda_ar_env_u64("GGML_CUDA_AR_SMALL_BYTES", 64 * 1024);
     p->p2p_lite         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LITE", 1) != 0;
+    p->large_kernel     = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LARGE_KERNEL", 1) != 0;
+    {
+        const uint64_t lb_env = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LARGE_BLOCKS", 0);
+        p->large_blocks = lb_env > 0 ? (int) std::min<uint64_t>(lb_env, GGML_CUDA_AR_LARGE_MAX_BLOCKS) : 0;
+    }
     if (p->prof_enabled) {
         GGML_LOG_WARN("%s: per-call profiling enabled (GGML_CUDA_AR_PROFILE=1); "
                       "this is WIP tuning instrumentation\n", __func__);
+        for (size_t i = 0; i < n_devices; ++i) {
             ggml_cuda_set_device(p->devices[i]);
             if (hipMalloc(reinterpret_cast<void **>(&p->prof_spin[i]),
                           GGML_CUDA_AR_PROF_MAX * 2 * sizeof(int64_t)) != hipSuccess ||
@@ -1216,9 +1334,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
                 ggml_cuda_ar_pipeline_free(p);
                 return nullptr;
             }
+        }
     }
 
     // Per-device streams and event pools.
+    for (size_t i = 0; i < n_devices; ++i) {
         ggml_cuda_set_device(p->devices[i]);
 
         hipStream_t stream = nullptr;
@@ -1266,8 +1386,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
         }
+    }
 
     // Arrival ring: cache-line padded so each GPU's int is on its own line.
+    const size_t arrival_bytes =
+        (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
         GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
     if (p->arrival.alloc(arrival_bytes) != hipSuccess) {
         GGML_LOG_ERROR("%s: alloc for arrival ring failed (%zu bytes)\n",
@@ -1342,6 +1465,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
     // kernel can write the next slot's data while the peer is still reading
     // the previous slot's. Indexed by (slot * buf_bytes) at the call site.
     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
+    const size_t host_wire_total = (size_t) GGML_CUDA_AR_POOL_SIZE * n_devices * p->buf_bytes;
     if (p->host_wire.alloc(host_wire_total) != hipSuccess) {
         GGML_LOG_ERROR("%s: alloc for staging failed (%zu bytes)\n",
                        __func__, host_wire_total);
@@ -1351,6 +1475,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
 
     if (ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P", 0) != 0 && n_devices == 2 && !p->fused) {
         bool ok = true;
+        for (size_t i = 0; i < n_devices && ok; ++i) {
             ggml_cuda_set_device(p->devices[i]);
             const hipError_t pe = hipDeviceEnablePeerAccess(ggml_cuda_get_physical_device(p->devices[1 - i]), 0);
             if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) {
@@ -1365,6 +1490,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
                  // write visible to the owner's local read.  The wire buffer stays fine-grained.
                  hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_arrival[i]), arrival_bytes, hipDeviceMallocUncached) == hipSuccess &&
                  hipMemset(p->p2p_arrival[i], 0, arrival_bytes) == hipSuccess;
+        }
         p->p2p = ok;
         GGML_LOG_WARN("%s: P2P push all-reduce (GGML_CUDA_AR_P2P=1): %s\n", __func__,
                       ok ? "on (wire in each device's fine-grained VRAM, arrival in uncached VRAM)" : "unavailable, staying on host staging");
@@ -1377,6 +1503,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
         // host-side copies.  Initial values match the first acquire_slot
         // (call_count 0 -> slot 0, token 1; F32 input, BF16 wire).
         p->stage_control_host = { 0, 1, 1, 1 };
+        for (size_t i = 0; i < n_devices; ++i) {
             ggml_cuda_set_device(p->devices[i]);
             if (hipMalloc(reinterpret_cast<void **>(&p->stage_control_dev[i]),
                           sizeof(ggml_cuda_ar_stage_control)) != hipSuccess ||
@@ -1392,13 +1519,17 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
                 ggml_cuda_ar_pipeline_free(p);
                 return nullptr;
             }
+        }
+        for (size_t i = 0; i < n_devices; ++i) {
             ggml_cuda_ar_stage_hook_set(p->devices[i], ggml_cuda_ar_stage_hook_fn, p);
+        }
     }
 
     // Copy-engine path: pinned host staging + device scratch, sized for the
     // largest tensor we accept on this path (GGML_CUDA_AR_COPY_MAX_BYTES).
     // dev_tmp is single-buffered; cross-AR safety is enforced by an explicit
     // cross-stream wait in copy_impl on the prior AR's add_kernel-done event.
+    for (size_t i = 0; i < n_devices; ++i) {
         ggml_cuda_set_device(p->devices[i]);
         if (p->host_large[i].alloc(p->copy_bytes) != hipSuccess) {
             GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
@@ -1417,6 +1548,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
         }
+    }
 
     GGML_LOG_INFO("%s: initialized HIP AllReduce pipeline: %zu GPUs, "
                   "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
@@ -1473,6 +1605,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         ggml_cuda_set_device(p->devices[0]);
         std::vector<double> us; us.reserve(p->prof_n);
         double total_us = 0;
+        for (size_t i = 0; i < p->prof_n; ++i) {
             float ms = 0;
             CUDA_CHECK(hipEventElapsedTime(&ms, p->prof_t0[i], p->prof_t1[i]));
             double d = (double) ms * 1e3;
@@ -1480,17 +1613,23 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
             total_us += d;
             CUDA_CHECK(hipEventDestroy(p->prof_t0[i]));
             CUDA_CHECK(hipEventDestroy(p->prof_t1[i]));
+        }
         std::sort(us.begin(), us.end());
+        auto pct = [&](double q) { return us[(size_t)(q * (us.size() - 1))]; };
         fprintf(stderr, "AR-PROFILE: %zu calls, total %.1f ms, avg %.1f us/call | "
                       "min %.1f p50 %.1f p90 %.1f p99 %.1f max %.1f us | "
                       "ne range %" PRId64 "..%" PRId64 "\n",
+                      us.size(), total_us / 1e3, total_us / us.size(),
                       us.front(), pct(0.50), pct(0.90), pct(0.99), us.back(),
                       *std::min_element(p->prof_ne, p->prof_ne + p->prof_n),
                       *std::max_element(p->prof_ne, p->prof_ne + p->prof_n));
         // size histogram: count of calls per distinct ne (sorted)
+        std::vector<std::pair<int64_t, size_t>> hist;
+        for (size_t i = 0; i < p->prof_n; ++i) {
             bool found = false;
             for (auto & h : hist) { if (h.first == p->prof_ne[i]) { h.second++; found = true; break; } }
             if (!found) hist.push_back({p->prof_ne[i], 1});
+        }
         std::sort(hist.begin(), hist.end());
         for (auto & h : hist) {
             fprintf(stderr, "AR-PROFILE:   ne=%" PRId64 "  calls=%zu\n", h.first, h.second);
@@ -1504,12 +1643,16 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
             CUDA_CHECK(hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate,
                                               ggml_cuda_get_physical_device(p->devices[dev])));
             std::vector<double> sp_us; sp_us.reserve(p->prof_n);
+            double spin_total = 0; size_t n_spin = 0;
+            for (size_t i = 0; i < p->prof_n; ++i) {
                 if (spin[2*i] != 0 || spin[2*i+1] != 0) {  // kernel may not have run for late calls
                     double d = (double)(spin[2*i+1] - spin[2*i]) * 1e3 / (double)rate_khz;
                     sp_us.push_back(d); spin_total += d; n_spin++;
                 }
+            }
             if (n_spin > 0) {
                 std::sort(sp_us.begin(), sp_us.end());
+                auto pct = [&](double q) { return sp_us[(size_t)(q * (sp_us.size() - 1))]; };
                 fprintf(stderr,
                     "AR-PROFILE:   dev%d spin: %zu calls, total %.1f ms, avg %.2f us | "
                     "min %.1f p50 %.1f p90 %.1f p99 %.1f max %.1f us (clock %d kHz)\n",
@@ -1532,11 +1675,14 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
                 CUDA_CHECK(hipMemcpy(start.data(), p->prof_start[dev], p->prof_n * sizeof(int64_t), hipMemcpyDeviceToHost));
                 CUDA_CHECK(hipMemcpy(spin.data(), p->prof_spin[dev], 2 * p->prof_n * sizeof(int64_t), hipMemcpyDeviceToHost));
                 std::vector<double> p1_us; p1_us.reserve(p->prof_n);
+                for (size_t i = 0; i < p->prof_n; ++i) {
                     if (start[i] != 0 && spin[2*i] != 0 && spin[2*i] >= start[i]) {
                         p1_us.push_back((double)(spin[2*i] - start[i]) * 1e3 / (double)rate_khz);
                     }
+                }
                 if (!p1_us.empty()) {
                     std::sort(p1_us.begin(), p1_us.end());
+                    auto pct = [&](double q) { return p1_us[(size_t)(q * (p1_us.size() - 1))]; };
                     fprintf(stderr,
                         "AR-PROFILE:   dev%d phase1(entry->signal): p25 %.1f p50 %.1f p75 %.1f "
                         "(min %.1f max %.1f) us (clock %d kHz)\n",
@@ -1636,18 +1782,22 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
 // for bit-equivalence between GPUs and we skip the otherwise-needed
 // post-conversion entirely.
 template <typename T_src, typename T_dst>
+static bool ggml_cuda_ar_allreduce_copy_impl(
         ggml_cuda_ar_pipeline * p,
         T_src * const           src_buf[GGML_CUDA_MAX_DEVICES],
         T_dst * const           dst_buf[GGML_CUDA_MAX_DEVICES],
         const bool              compute[GGML_CUDA_MAX_DEVICES],
         int64_t                 ne,
+        size_t                  nbytes) {
     GGML_ASSERT(p->n_devices == 2);
     GGML_ASSERT(nbytes <= p->copy_bytes);
     GGML_ASSERT(ne <= std::numeric_limits<int>::max());
 
+    const size_t chunk_bytes = ggml_cuda_ar_chunk_bytes(p, nbytes);
     GGML_ASSERT(chunk_bytes > 0);
 
     const int slot = ggml_cuda_ar_acquire_slot(p).slot;
+    const size_t copy_chunks = (nbytes + chunk_bytes - 1) / chunk_bytes;
     GGML_ASSERT(copy_chunks <= GGML_CUDA_AR_COPY_MAX_CHUNKS);
 
     if (p->p2p_large) {
@@ -1701,12 +1851,16 @@ template <typename T_src, typename T_dst>
             CUDA_CHECK(hipMemsetAsync(src_buf[i], 0, nbytes, p->streams[i]));
         }
 
+        for (size_t c = 0; c < copy_chunks; ++c) {
+            const size_t offset = c * chunk_bytes;
+            const size_t this_bytes = (nbytes - offset) < chunk_bytes ?
                 (nbytes - offset) : chunk_bytes;
 
             CUDA_CHECK(hipMemcpyAsync(
                 p->host_large[i].host + offset, reinterpret_cast<char *>(src_buf[i]) + offset, this_bytes,
                 hipMemcpyDeviceToHost, p->streams[i]));
             CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].cpy[c], p->streams[i]));
+        }
     }
 
     // Stage 2: each GPU waits for each peer D2H chunk, pulls that chunk back to
@@ -1726,12 +1880,16 @@ template <typename T_src, typename T_dst>
             CUDA_CHECK(hipStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[i]));
         }
 
+        for (size_t c = 0; c < copy_chunks; ++c) {
+            const size_t offset = c * chunk_bytes;
+            const size_t this_bytes = (nbytes - offset) < chunk_bytes ?
                 (nbytes - offset) : chunk_bytes;
 
             CUDA_CHECK(hipStreamWaitEvent(p->streams[i], p->ev_pool[peer][slot].cpy[c]));
             CUDA_CHECK(hipMemcpyAsync(
                 p->dev_tmp[i] + offset, p->host_large[peer].host + offset, this_bytes,
                 hipMemcpyHostToDevice, p->streams[i]));
+        }
 
         // Mark our reads of host_large[peer] complete so peer's next AR can
         // safely overwrite it.
@@ -1759,6 +1917,7 @@ template <typename T_src, typename T_dst>
     p->dev_tmp_kernel_done_valid = true;
 
     return true;
+}
 
 // Outer-level chunker: copy_impl handles up to copy_bytes per call (limited by
 // the host_large / dev_tmp allocation size).  When the full AR exceeds that,
@@ -1778,6 +1937,8 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
 
     bool ok = true;
         const int64_t outer_ne     = std::min(outer_max_elems, ne - outer_start);
+        const size_t  outer_nbytes = (size_t) outer_ne * sizeof(T_src);
+
         T_src * src[GGML_CUDA_MAX_DEVICES] = {};
         T_dst * dst[GGML_CUDA_MAX_DEVICES] = {};
         for (int i = 0; i < p->n_devices; ++i) {
@@ -1825,8 +1986,14 @@ bool ggml_cuda_ar_allreduce_raw(
         input_nbytes >= p->bf16_threshold;
 
     const ggml_type kernel_type = use_bf16 ? GGML_TYPE_BF16 : input_type;
+    const size_t    type_size   = ggml_type_size(kernel_type);
     GGML_ASSERT(p->buf_bytes >= type_size);
+    const size_t    nbytes      = (size_t) ne * type_size;
+
+    // --- WIP tuning instrumentation: bracket the call on device 0's compute
+    // stream (the caller's stream; both paths' last work lands there).
     const bool prof_on = p->prof_enabled && p->prof_n < GGML_CUDA_AR_PROF_MAX;
+    const size_t prof_idx = p->prof_n;
     if (prof_on) {
         ggml_cuda_set_device(p->devices[0]);
         CUDA_CHECK(hipEventCreateWithFlags(&p->prof_t0[prof_idx], 0));
@@ -2008,7 +2175,20 @@ bool ggml_cuda_ar_allreduce_raw(
     } else {
         // host_buf carries T_wire-typed data; max_chunk_elems is the count that
         // fits in one host_buf at the wire size.
+        const size_t max_chunk_elems = p->buf_bytes / type_size;
+        const size_t input_type_size = ggml_type_size(input_type);
+
+        // Chunked kernel path runs entirely on the caller's compute stream:
+        // since AR is a barrier here, same-stream ordering subsumes any
+        // cross-stream event handshake that the copy-engine path needs, and
+        // skips the cross-stream scheduling overhead that was hurting the
+        // small-tensor (tg) latency on the AR-stream variant.  Only ev.ker is
+        // still recorded at end-of-AR for acquire_slot's pool-wraparound check.
         for (int64_t chunk_start = 0; chunk_start < ne; chunk_start += (int64_t) max_chunk_elems) {
+            const size_t remaining_elems = (size_t) (ne - chunk_start);
+            const size_t chunk_elems = remaining_elems < max_chunk_elems ? remaining_elems : max_chunk_elems;
+            const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
+
             const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
 

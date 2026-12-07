@@ -12,6 +12,44 @@
 // llama_memory_recurrent
 //
 
+// The deep replay form (port of rdna-lab D169 v2.2): a replay rollback deeper than this is only reachable through
+// the long n-gram draft request (`llama_context_params::n_rs_seq_replay`, LLAMA_NGRAM_V2_REPLAY=1 in common) or the
+// test/diagnostic knobs, since common clamps every model drafter to 15.  Above it, and only there, so that the
+// MTP / DFlash depths keep their exact graphs and state bytes:
+//   - a ubatch that keeps nothing pending reads the pending gdn inputs from the cache instead of gathering a copy
+//     of all n_rs_seq + 1 slots (llm_build_delta_net_base::build_recurrent_attn_replay);
+//   - a saved state carries only the live part of a replay row: the conv window plus the columns of the rs_pend
+//     pending tokens, and the same slots of the pending inputs (state_write_data / state_read_data).
+static constexpr uint32_t LLAMA_RS_REPLAY_DEEP_ABOVE = 15;
+
+// [TAG_RECURRENT_REPLAY] Which ubatch stays pending so that seq_rm can roll it back (a "keep" ubatch: its inputs are
+// stored, and the gdn op runs it on the sequential kernel). One rule for llama_memory_recurrent::find_slot and the
+// graph (llm_build_delta_net_base), which must agree.
+//   - up to the model drafters' depth (n_rs_seq <= LLAMA_RS_REPLAY_DEEP_ABOVE): every ubatch of 2..n_rs_seq + 1
+//     tokens per sequence, as before;
+//   - the deep form (long n-gram drafts): only a ubatch whose every token wants its logits, i.e. a verify. A prefill
+//     chunk of 2..n_rs_seq + 1 tokens (the server's prompt tail, a 42-token first chunk) is not a draft and is never
+//     rolled back by seq_rm, so it keeps the plain kernels: chunked with the sequential tail above 16 rows, the same
+//     arithmetic as with replay off. Arming the deep depth therefore changes nothing until a draft is verified.
+static inline bool llama_rs_replay_keep(uint32_t n_rs_seq, const llama_ubatch & ubatch) {
+    const uint32_t n = ubatch.n_seq_tokens;
+    if (n < 2 || n > n_rs_seq + 1) {
+        return false;
+    }
+    if (n_rs_seq <= LLAMA_RS_REPLAY_DEEP_ABOVE) {
+        return true;
+    }
+    if (ubatch.output == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (!ubatch.output[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
 //       see the implementation of llama_kv_cache_context_i for an example how to do it
 class llama_memory_recurrent : public llama_memory_i {
@@ -25,7 +63,7 @@ public:
                      uint32_t   mem_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
-                         bool   rs_replay,
+                     bool       rs_replay,
         const layer_filter_cb & filter);
 
     ~llama_memory_recurrent() = default;
@@ -150,12 +188,20 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    // rs_pend: the pending tokens of every written cell in data order (the live ranges of the deep replay form)
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+            const std::vector<uint32_t> & rs_pend = {}) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
+
+    // the deep replay form (LLAMA_RS_REPLAY_DEEP_ABOVE): states carry the live ranges of the replay rows only
+    bool rs_live_only(const ggml_tensor * t) const;
+    // the live byte ranges {offset in the row, size} of one row of a replay tensor with n_kept pending tokens:
+    // kind 0 = the conv history r, 1 = the PLE history p, 2 = pending k or v, 3 = pending gates then betas
+    void rs_live_ranges(const ggml_tensor * t, int kind, uint32_t n_kept, std::vector<std::pair<size_t, size_t>> & out) const;
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {
@@ -203,6 +249,10 @@ public:
 
     int32_t s_copy(int i) const;
 
+    // rollback snapshots per cell, and the source cell of cell head + i without its rollback (plane 0)
+    uint32_t get_n_rs_seq() const;
+    int32_t  s_src(int i) const;
+    // upstream's replay engine (off by default here, D102/TODO #401)
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i

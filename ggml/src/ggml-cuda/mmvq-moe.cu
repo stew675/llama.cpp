@@ -7,11 +7,62 @@
 #include "mmvq-vecdot.cuh"
 #include "mmvq.cuh"
 #include "moe-expert-cache.h"
+#include "moe-cpu-pool.h"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
 #include <algorithm>
 #include <cstdint>
+
+static __device__ __forceinline__ void mul_mat_vec_q_moe_red_dst_step(
+        const ggml_cuda_mm_fusion_args_device & fusion,
+        const float * __restrict__              dst,
+        const uint32_t                          stride_channel_dst,
+        const uint32_t                          nchannels_dst,
+        const int                               row0,
+        const int                               rows_valid) {
+    int * cnt = fusion.red_cnt + blockIdx.x;
+    __threadfence();
+    int prev = 0;
+    if (threadIdx.x == 0) {
+        prev = atomicAdd(cnt, 1);
+    }
+    prev = ggml_cuda_shfl(prev, 0, 32);
+    if (prev == (int) nchannels_dst - 1) {
+        __threadfence();
+        if ((int) threadIdx.x < rows_valid) {
+            const int   r  = row0 + threadIdx.x;
+            const float s0 = fusion.red_scale != nullptr ? fusion.red_scale[0] : 1.0f;
+            const float * ws_e = fusion.red_wscale;
+            const bool    ws_by_id = fusion.red_wscale_per_expert;
+            auto wscale_at = [&](int e) -> float {
+                if (ws_e == nullptr) return 1.0f;
+                if (!ws_by_id) return ws_e[0];
+                const int32_t id = fusion.red_ids[e*fusion.red_ids_stride];
+                return id >= 0 ? ws_e[id] : 1.0f;
+            };
+            if (!fusion.red_contract) {
+#pragma clang fp contract(off)
+                float sum = ((GGML_CUDA_NT_LOAD(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
+                for (int e = 1; e < (int) nchannels_dst; ++e) {
+                    const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
+                    sum += ((GGML_CUDA_NT_LOAD(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
+                }
+                fusion.red_dst[r] = sum;
+            } else {
+                float sum = ((GGML_CUDA_NT_LOAD(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
+                for (int e = 1; e < (int) nchannels_dst; ++e) {
+                    const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
+                    sum += ((GGML_CUDA_NT_LOAD(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
+                }
+                fusion.red_dst[r] = sum;
+            }
+        }
+        if (threadIdx.x == 0) {
+            *cnt = 0;
+        }
+    }
+}
 
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
@@ -33,11 +84,41 @@ static __global__ void mul_mat_vec_q_moe(
         const void * cold_base, const uint32_t n_res_cold,
         const uint32_t cold_channel_stride, const uint32_t cold_row_stride,
         const void * cold_gate_base, const uint32_t cold_gate_n_res,
-        const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride) {
+        const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride,
+        const int32_t * __restrict__ cpu_up_ids,
+        const int32_t * __restrict__ cpu_gate_ids,
+        const uint32_t cpu_ids_stride,
+        const uint32_t * __restrict__ cpu_fb_flag) {
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    // wip/moe-cpu-overlap B2 R2 (P3-1): conditional GPU true fallback mode. Primary launches pass
+    // cpu_fb_flag == nullptr and take zero extra work; fallback launches read the device-local VRAM
+    // flag ONCE per block with threadIdx.x == 0 (plain cached load) and broadcast it via __shared__
+    // (zero PCIe traffic, zero system-scope atomics; wait_acc_kernel wrote the flag earlier on the
+    // same stream so GPU stream ordering guarantees coherence). Healthy passes (flag == 0) return
+    // immediately. Only the CPU-miss-pool qtypes can ever receive a non-null flag, so every other
+    // type compiles the fallback branch out completely (zero extra code for those instantiations).
+    constexpr bool kCpuPoolType = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K ||
+                                  type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ3_S ||
+                                  type == GGML_TYPE_IQ2_S;
+    bool fb_active = false;
+    if constexpr (kCpuPoolType) {
+        if (cpu_fb_flag != nullptr) {
+            __shared__ uint32_t s_fb_flag;
+            if (threadIdx.x == 0 && threadIdx.y == 0) {
+                s_fb_flag = *cpu_fb_flag;
+            }
+            __syncthreads();
+            if (s_fb_flag == 0u) {
+                return;
+            }
+            fb_active = true;
+        }
+    }
+    const bool fb_mode = kCpuPoolType && fb_active;
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -94,19 +175,109 @@ static __global__ void mul_mat_vec_q_moe(
         return;
     }
 
+    const int rows_left  = row0 < (int) nrows_x ? (int) nrows_x - row0 : 0;
+    const int rows_valid = rows_left < c_rows_per_block ? rows_left : c_rows_per_block;
+
     ggml_cuda_pdl_sync();
+
+    // wip/moe-cpu-overlap B2: resolved per-lane weight table geometry for both the normal remap path
+    // and the fault/timeout GPU true fallback path.
+    const void *   vx_use               = nullptr;
+    uint32_t       channel_x            = 0u;
+    uint32_t       stride_channel_x_use = 0u;
+    uint32_t       stride_row_x_use     = 0u;
+    const void *   vgate_use            = nullptr;
+    uint32_t       gate_channel_x       = 0u;
+    uint32_t       gate_channel_x_st    = 0u;
+    uint32_t       gate_row_x_st        = 0u;
+    uint32_t       bias_channel_up      = 0u;
+    uint32_t       bias_channel_gate    = 0u;
+
+    if (fb_mode) {
+        // wip/moe-cpu-overlap B2 R2 (P0-1/P2-3): only lanes delegated to the CPU pool (cpu_ids
+        // entry >= 0 on either side) are recomputed on GPU. Lanes with negative entries on both
+        // sides were already computed by the primary launch: return without touching dst,
+        // fusion.red_cnt or fusion.glu_q8_cnt. Lane resolution is shared with the unit tests via
+        // moe_cpu_fallback_resolve_glu_lane() in moe-cpu-pool-plan.h.
+        if (shared_expert) {
+            return;   // shared lane was already computed by the primary launch
+        }
+        if (cpu_up_ids == nullptr || cold_base == nullptr) {
+            return;
+        }
+        if constexpr (has_fusion) {
+            if (use_gate && cold_gate_base == nullptr) {
+                return;
+            }
+        }
+        const int32_t enc_up = cpu_up_ids[channel_dst + token_idx * cpu_ids_stride];
+        int32_t enc_gate        = -1;
+        int32_t primary_up_id   = -1;
+        int32_t primary_gate_id = -1;
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                if (cpu_gate_ids == nullptr) {
+                    return;
+                }
+                enc_gate = cpu_gate_ids[channel_dst + token_idx * cpu_ids_stride];
+                if (enc_up >= 0 && enc_gate < 0) {
+                    // Gate was not masked to -1: read its primary remapped id (>= 0).
+                    primary_gate_id = ((const int32_t *) fusion.gate_ids)[channel_dst + token_idx * fusion.gate_ids_stride];
+                }
+            }
+        }
+        if constexpr (has_fusion) {
+            if (use_gate && enc_up < 0 && enc_gate >= 0) {
+                // Up was not masked to -1: read its primary remapped id (>= 0).
+                primary_up_id = ids[channel_dst + token_idx * ids_stride];
+            }
+        }
+        moe_cpu_fallback_lane_in lin{};
+        lin.enc_up             = enc_up;
+        lin.enc_gate           = enc_gate;
+        lin.use_gate           = false;
+        if constexpr (has_fusion) {
+            lin.use_gate = use_gate;
+        }
+        lin.primary_up_id      = primary_up_id;
+        lin.primary_gate_id    = primary_gate_id;
+        lin.has_cold_base      = (cold_base != nullptr);
+        lin.has_cold_gate_base = (cold_gate_base != nullptr);
+        lin.n_res_cold         = n_res_cold;
+        lin.cold_gate_n_res    = cold_gate_n_res;
+        const moe_cpu_fallback_lane_out lo = moe_cpu_fallback_resolve_glu_lane(lin);
+        if (!lo.active) {
+            return;
+        }
+        vx_use               = lo.up_cold ? cold_base : vx;
+        channel_x            = lo.up_idx;
+        stride_channel_x_use = lo.up_cold ? cold_channel_stride : stride_channel_x;
+        stride_row_x_use     = (lo.up_cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
+        bias_channel_up      = lo.up_bias_idx;
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                vgate_use         = lo.gate_cold ? cold_gate_base : vgate;
+                gate_channel_x    = lo.gate_idx;
+                gate_channel_x_st = lo.gate_cold ? cold_gate_channel_stride : stride_channel_x;
+                gate_row_x_st     = (lo.gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
+                bias_channel_gate = lo.gate_bias_idx;
+            }
+        }
+    } else {
     // The shared-expert lane reads its own table at channel 0; its routing id is not in `ids`,
     // so the cache slot lookup and the UVA cold seam apply to the routed lanes only.
     const int32_t raw_id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
     if (raw_id < 0) {
-        // a negative id skips the slot (#26631, upstream d27064223): its dst rows are zero and no expert
-        // table is read for it.  The fused MoE cascade (the fused reduction / the GLU q8_1 publish) is the
-        // delivery's own graph shape, which never emits an id of -1 for either raw_id or raw_gate_id.  Both
-        // must stay non-negative when glu_q8 is armed: this return (and the symmetric raw_gate_id < 0 guard
-        // below) happens before the glu_q8 publish/counter update, so a negative id would leave its counter
-        // stuck.  The plain MUL_MAT_ID dst is what this guard owns.
+        // A negative id skips the slot: its dst rows are zero and no expert table is read.
+        // When red_dst is armed, still participate in the red_cnt barrier so *cnt reaches
+        // nchannels_dst and resets to 0; wait_acc_kernel recomputes red_dst after CPU rows.
         if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
             dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
+        }
+        if constexpr (has_fusion) {
+            if (warp_size == 32 && fusion.red_dst != nullptr && !shared_expert) {
+                mul_mat_vec_q_moe_red_dst_step(fusion, dst, stride_channel_dst, nchannels_dst, row0, rows_valid);
+            }
         }
         return;
     }
@@ -134,18 +305,23 @@ static __global__ void mul_mat_vec_q_moe(
     // uses the host pitch.  The default (cold_base == nullptr, n_res_cold == 0) leaves the resident-only
     // 1a contract untouched.
     const bool     cold      = !shared_expert && cold_base != nullptr && channel_x_raw >= n_res_cold;
-    const void *   vx_use    = cold ? cold_base : vx;
-    const uint32_t channel_x = shared_expert ? 0u : (cold ? (channel_x_raw - n_res_cold) : channel_x_raw);
-    const uint32_t stride_channel_x_use = cold ? cold_channel_stride : stride_channel_x;
-    const uint32_t stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
+    vx_use                  = cold ? cold_base : vx;
+    channel_x               = shared_expert ? 0u : (cold ? (channel_x_raw - n_res_cold) : channel_x_raw);
+    stride_channel_x_use    = cold ? cold_channel_stride : stride_channel_x;
+    stride_row_x_use        = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
+    bias_channel_up         = channel_x;
     // The fused gate lane is a separate expert table with its own remapped id, slot count, and host
     // geometry, so resolve it independently of the up lane.
     const uint32_t gate_channel_x_raw = (uint32_t) raw_gate_id;
     const bool     gate_cold        = !shared_expert && cold_gate_base != nullptr && gate_channel_x_raw >= cold_gate_n_res;
-    const void *   vgate_use        = gate_cold ? cold_gate_base : vgate;
-    const uint32_t gate_channel_x   = shared_expert ? 0u : (gate_cold ? (gate_channel_x_raw - cold_gate_n_res) : gate_channel_x_raw);
-    const uint32_t gate_channel_x_st = gate_cold ? cold_gate_channel_stride : stride_channel_x;
-    const uint32_t gate_row_x_st     = (gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
+    vgate_use         = gate_cold ? cold_gate_base : vgate;
+    gate_channel_x    = shared_expert ? 0u : (gate_cold ? (gate_channel_x_raw - cold_gate_n_res) : gate_channel_x_raw);
+    gate_channel_x_st = gate_cold ? cold_gate_channel_stride : stride_channel_x;
+    gate_row_x_st     = (gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
+    if constexpr (has_fusion) {
+        bias_channel_gate = bias_channel_up;
+    }
+    }
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
@@ -164,8 +340,6 @@ static __global__ void mul_mat_vec_q_moe(
     // past the expert's last row -- into the next expert, and off the end of the tensor for the last
     // expert of the last host tensor (a cold read sources the pinned master in place).  Clamping the item
     // count skips them and leaves the valid-row accumulation order unchanged.
-    const int rows_left  = row0 < (int) nrows_x ? (int) nrows_x - row0 : 0;
-    const int rows_valid = rows_left < c_rows_per_block ? rows_left : c_rows_per_block;
     const int n_items    = rows_valid * blocks_per_row_x;
     const int n_groups = warp_size / (qi/vdr);
     const int kqs      = vdr * (threadIdx.x % (qi/vdr));
@@ -254,7 +428,8 @@ static __global__ void mul_mat_vec_q_moe(
     if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
         float result = tmp[threadIdx.x];
         if constexpr (has_fusion) {
-            const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
+            const uint32_t bias_idx = bias_channel_up*stride_channel_dst + row0 + threadIdx.x;
+            const uint32_t bias_idx_gate = bias_channel_gate*stride_channel_dst + row0 + threadIdx.x;
 
             if constexpr (type == GGML_TYPE_NVFP4) {
                 if (x_scale) {
@@ -275,7 +450,7 @@ static __global__ void mul_mat_vec_q_moe(
                     }
                 }
                 if (gate_bias) {
-                    gate_value += gate_bias[bias_idx];
+                    gate_value += gate_bias[bias_idx_gate];
                 }
                 switch (active_glu) {
                     case GGML_GLU_OP_SWIGLU:
@@ -301,59 +476,11 @@ static __global__ void mul_mat_vec_q_moe(
 
     // MoE down + weighted reduction (fusion.red_dst, 1 token, no shared lane): each expert lane of a row block counts in; the
     // last one sums the block's rows over the experts as moe_weighted_reduction does (same order, same expression).
+    // B2 fallback mode skips the red_cnt barrier here (non-delegated lanes returned early); the host
+    // launches moe_cpu_pool_fallback_red_dst right after a fallback launch instead.
     if constexpr (has_fusion) {
-        if (warp_size == 32 && fusion.red_dst != nullptr && !shared_expert) {
-            int * cnt = fusion.red_cnt + blockIdx.x;
-            __threadfence();
-            int prev = 0;
-            if (threadIdx.x == 0) {
-                prev = atomicAdd(cnt, 1);
-            }
-            prev = ggml_cuda_shfl(prev, 0, 32);
-            if (prev == (int) nchannels_dst - 1) {
-                __threadfence();
-                if ((int) threadIdx.x < rows_valid) {
-                    const int   r  = row0 + threadIdx.x;
-                    const float s0 = fusion.red_scale != nullptr ? fusion.red_scale[0] : 1.0f;
-                    // The down matmul's own weight scale, when it has one (issue #408): the graph applies it as an
-                    // in-place post-pass over this launch's output, so the fold applies it here, BEFORE the graph's
-                    // MUL by the routing weight -- each product rounds on its own, exactly as `dst *= scale` followed
-                    // by the MUL node does.  Per-tensor broadcasts; per-expert indexes by the RAW expert id (a skipped
-                    // slot, id < 0, reads 1.0 and its dst row is zero anyway).  A launch without a scale reads
-                    // ws == 1.0f, whose product is exact, so the scale-free arithmetic is unchanged bit for bit.
-                    const float * ws_e = fusion.red_wscale;
-                    const bool    ws_by_id = fusion.red_wscale_per_expert;
-                    auto wscale_at = [&](int e) -> float {
-                        if (ws_e == nullptr) return 1.0f;
-                        if (!ws_by_id) return ws_e[0];
-                        const int32_t id = fusion.red_ids[e*fusion.red_ids_stride];
-                        return id >= 0 ? ws_e[id] : 1.0f;
-                    };
-                    // This sum must be moe_weighted_reduction's own order AND expression: contracted, HIP clang
-                    // turns `sum + (x * scale) * w` into an fma and the fold stops matching the graph's MUL + ADD
-                    // chain (KLD 0.0021 against it on Qwen3-30B-A3B decode).  fusion.red_contract
-                    // (GGML_CUDA_MWR_EXACT=0) is the pre-r324 sum, and it contracts the standalone kernels too.
-                    if (!fusion.red_contract) {
-#pragma clang fp contract(off)
-                        float sum = ((GGML_CUDA_NT_LOAD(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
-                        for (int e = 1; e < (int) nchannels_dst; ++e) {
-                            const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
-                            sum += ((GGML_CUDA_NT_LOAD(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
-                        }
-                        fusion.red_dst[r] = sum;
-                    } else {
-                        float sum = ((GGML_CUDA_NT_LOAD(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
-                        for (int e = 1; e < (int) nchannels_dst; ++e) {
-                            const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
-                            sum += ((GGML_CUDA_NT_LOAD(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
-                        }
-                        fusion.red_dst[r] = sum;
-                    }
-                }
-                if (threadIdx.x == 0) {
-                    *cnt = 0;
-                }
-            }
+        if (!fb_mode && warp_size == 32 && fusion.red_dst != nullptr && !shared_expert) {
+            mul_mat_vec_q_moe_red_dst_step(fusion, dst, stride_channel_dst, nchannels_dst, row0, rows_valid);
         }
     }
 
@@ -406,7 +533,8 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     if constexpr (!has_fusion) {
-        GGML_UNUSED_VARS(use_gate, tmp_gate, vgate, x_bias, gate_bias, active_glu, glu_limit, x_scale, gate_scale);
+        GGML_UNUSED_VARS(use_gate, tmp_gate, vgate, x_bias, gate_bias, active_glu, glu_limit, x_scale, gate_scale,
+                         bias_channel_up, bias_channel_gate);
     } else if constexpr (type != GGML_TYPE_NVFP4) {
         GGML_UNUSED_VARS(x_scale, gate_scale);
     }
@@ -429,8 +557,12 @@ void mul_mat_vec_q_moe_launch(
     // too (without it the fused kernel would index the compact gate arena with a cold (host) expert id).
     void *  cold_base  = nullptr;
     int64_t n_res_cold = 0;
+    size_t  cold_channel_bytes = 0;
+    size_t  cold_row_bytes     = 0;
     void *  cold_gate_base     = nullptr;
     int64_t cold_gate_n_res    = 0;
+    size_t  cold_gate_channel_bytes = 0;
+    size_t  cold_gate_row_bytes     = 0;
     if (moe_cache_enabled()) {
         (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
         if (fusion.gate != nullptr) {
@@ -440,6 +572,7 @@ void mul_mat_vec_q_moe_launch(
     }
     GGML_ASSERT(fusion.gate == nullptr || fusion.gate_ids != nullptr);
     // The kernel indexes in type-block units; the cold geometry is reported in bytes.
+    const size_t   ts = ggml_type_size(type);
     const uint32_t cold_channel_stride      = cold_channel_bytes      > 0 ? (uint32_t) (cold_channel_bytes      / ts) : 0;
     const uint32_t cold_row_stride          = cold_row_bytes          > 0 ? (uint32_t) (cold_row_bytes          / ts) : 0;
     const uint32_t cold_gate_channel_stride = cold_gate_channel_bytes > 0 ? (uint32_t) (cold_gate_channel_bytes / ts) : 0;
@@ -523,16 +656,25 @@ void mul_mat_vec_q_moe_launch(
     ggml_cuda_mm_fusion_args_device fusion_k = fusion;
     fusion_k.moe_rows_abreast = rows_abreast_on && GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[dev].cc);
 
-    const auto launch = [&](auto rpb_c, auto fusion_c) {
+    const auto launch_raw = [&](auto rpb_c, auto fusion_c,
+                                const void * vx_a, const void * vy_a, const int32_t * ids_a,
+                                const ggml_cuda_mm_fusion_args_device & fus_a,
+                                const uint32_t ids_stride_a,
+                                const int32_t * cpu_up_ids_a, const int32_t * cpu_gate_ids_a,
+                                const uint32_t cpu_ids_stride_a, const uint32_t * fb_flag_a) {
         constexpr int  RPB   = decltype(rpb_c)::value;
         constexpr bool CFUSE = decltype(fusion_c)::value;
         ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, RPB, CFUSE>, launch_params,
-            vx, vy, ids, fusion_k, dst, ncols_x, nchannels_y, nrows_x,
+            vx_a, vy_a, ids_a, fus_a, dst, ncols_x, nchannels_y, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride, nchannels_dst,
+            ncols_dst, ids_stride_a, nchannels_dst,
             cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
-            cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride);
+            cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride,
+            cpu_up_ids_a, cpu_gate_ids_a, cpu_ids_stride_a, fb_flag_a);
+    };
+    const auto launch = [&](auto rpb_c, auto fusion_c) {
+        launch_raw(rpb_c, fusion_c, vx, vy, ids, fusion_k, ids_stride, nullptr, nullptr, 0u, nullptr);
     };
     const auto launch_rpb = [&](auto rpb_c) {
         if (has_fusion) {
@@ -541,11 +683,156 @@ void mul_mat_vec_q_moe_launch(
             launch(rpb_c, std::false_type{});
         }
     };
+    // CPU-miss expert pool (Q4_K, Q6_K, Q8_0, IQ3_S, IQ2_S): when active on this overflow table, bracket
+    // mul_mat_vec_q_moe with the 1-block mapped-memory publish and wait-and-accumulate kernels so
+    // host AVX2/scalar workers compute CPU-delegated misses concurrently with GPU VRAM-hit experts.
+    moe_cpu_pool_launch_ctx cpu_lctx{};
+    const int32_t * cpu_fb_up_ids   = nullptr;
+    const int32_t * cpu_fb_gate_ids = nullptr;
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                  type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
+        if (moe_cpu_pool_any_active() && moe_cache_enabled()) {
+            const bool expect_glu = (fusion.gate != nullptr);
+            const bool unsupported_glu_mod = expect_glu &&
+                (fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                 fusion.gate_scale != nullptr || fusion.x_scale_channel_dst);
+            moe_cpu_pool_table_desc up_desc{};
+            moe_cpu_pool_table_desc gate_desc{};
+            const bool have_up   = moe_cache_get_cpu_pool_table(vx, &up_desc);
+            const bool have_gate = expect_glu && moe_cache_get_cpu_pool_table(fusion.gate, &gate_desc);
+            if ((have_up && up_desc.active) || (have_gate && gate_desc.active)) {
+                // wip/moe-cpu-overlap B2: delegate an op only when every delegated lane has a true GPU
+                // fallback source (cold_base for the up table and, when fused, the gate table, plus the
+                // cpu_ids buffers the conditional fallback decode reads).
+                const bool can_gpu_fallback = (cold_base != nullptr) &&
+                                              (!expect_glu || cold_gate_base != nullptr);
+                const bool have_fb_ids = have_up && up_desc.cpu_ids_dev != nullptr &&
+                                         (!expect_glu || (have_gate && gate_desc.cpu_ids_dev != nullptr));
+                if (!can_gpu_fallback || !have_fb_ids) {
+                    // wip/moe-cpu-overlap B2 R2 (P1-1): this can only fire after remap masking; skipping
+                    // publish/wait here would leave delegated -1 rows at 0.0f. Fail closed: mark the
+                    // device faulted (graph invalidation) so subsequent passes run pure GPU.
+                    const int fdev = (have_up && up_desc.device >= 0)
+                            ? up_desc.device
+                            : ((have_gate && gate_desc.device >= 0) ? gate_desc.device : ggml_cuda_get_device());
+                    static bool warned_no_fallback = false;
+                    if (!warned_no_fallback) {
+                        warned_no_fallback = true;
+                        GGML_LOG_ERROR("moe_cpu_pool: fail-closed on MoE op: GPU fallback unavailable after "
+                                       "remap masking (cold_base=%s, cold_gate_base=%s, cpu_ids=%s); "
+                                       "marking device fault\n",
+                                       cold_base != nullptr ? "ok" : "null",
+                                       (!expect_glu || cold_gate_base != nullptr) ? "ok" : "null",
+                                       have_fb_ids ? "ok" : "missing");
+                    }
+                    moe_cpu_pool_mark_device_fault(fdev, "delegated MoE op lacks GPU fallback cold_base/cpu_ids");
+                } else if (!have_up) {
+                    moe_cpu_pool_mark_device_fault(gate_desc.device, "fused GLU active gate without up_desc");
+                } else {
+                    cpu_lctx = moe_cpu_pool_publish(
+                            up_desc,
+                            have_gate ? &gate_desc : nullptr,
+                            expect_glu,
+                            unsupported_glu_mod,
+                            vy,
+                            ncols_x,
+                            nrows_x,
+                            (uint32_t) nchannels_dst,
+                            ncols_dst,
+                            nchannels_y.z,
+                            stride_channel_y,
+                            stride_col_y,
+                            fusion.glu_op,
+                            fusion.glu_limit,
+                            (void *) stream);
+                    if (cpu_lctx.active) {
+                        cpu_fb_up_ids   = up_desc.cpu_ids_dev;
+                        cpu_fb_gate_ids = expect_glu ? gate_desc.cpu_ids_dev : nullptr;
+                    }
+                }
+            }
+        }
+    }
+
     switch (rpb) {
         case 2:  launch_rpb(std::integral_constant<int, 2>{});  break;
         case 4:  launch_rpb(std::integral_constant<int, 4>{});  break;
         case 8:  launch_rpb(std::integral_constant<int, 8>{});  break;
         default: launch_rpb(std::integral_constant<int, 2>{});  break;
+    }
+
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                  type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
+        if (cpu_lctx.active) {
+            moe_cpu_pool_fusion_args cpu_fargs{};
+            cpu_fargs.glu_q8                = fusion.glu_q8;
+            cpu_fargs.glu_q8_stride_channel = fusion.glu_q8_stride_channel;
+            cpu_fargs.red_dst               = fusion.red_dst;
+            cpu_fargs.red_w                 = fusion.red_w;
+            cpu_fargs.red_scale             = fusion.red_scale;
+            cpu_fargs.red_wscale            = fusion.red_wscale;
+            cpu_fargs.red_ids               = fusion.red_ids;
+            cpu_fargs.red_ids_stride        = fusion.red_ids_stride;
+            cpu_fargs.red_wscale_per_expert = fusion.red_wscale_per_expert;
+            cpu_fargs.red_contract          = fusion.red_contract;
+            moe_cpu_pool_wait_and_accumulate(
+                    cpu_lctx,
+                    dst,
+                    (const float *) fusion.x_bias,
+                    (const float *) fusion.x_scale,
+                    fusion.x_scale_channel_dst,
+                    nrows_x,
+                    (uint32_t) nchannels_dst,
+                    ncols_dst,
+                    stride_channel_dst,
+                    stride_col_dst,
+                    cpu_fargs,
+                    (void *) stream);
+
+            // wip/moe-cpu-overlap B2 R2 (P0-1): keep the primary remapped ids / fusion.gate_ids on the
+            // fallback launch too so an asymmetric lane (one side enc < 0) resolves its VRAM/cold
+            // slot via the exact primary rule; the CPU-pool entries arrive in the separate cpu_* ids
+            // parameters. wait_acc_kernel wrote the VRAM fallback flag; healthy passes return inside
+            // the kernel on s_fb_flag == 0.
+            const uint32_t * fb_flag = cpu_lctx.fallback_flag_dev;
+            if (fb_flag != nullptr && cpu_fb_up_ids != nullptr) {
+                const uint32_t cpu_ids_stride_fb = (uint32_t) nchannels_dst;
+                const auto launch_fb = [&](auto rpb_c, auto fusion_c) {
+                    launch_raw(rpb_c, fusion_c, vx, vy, ids, fusion_k, ids_stride,
+                               cpu_fb_up_ids, cpu_fb_gate_ids, cpu_ids_stride_fb, fb_flag);
+                };
+                const auto launch_fb_rpb = [&](auto rpb_c) {
+                    if (has_fusion) {
+                        launch_fb(rpb_c, std::true_type{});
+                    } else {
+                        launch_fb(rpb_c, std::false_type{});
+                    }
+                };
+                switch (rpb) {
+                    case 2:  launch_fb_rpb(std::integral_constant<int, 2>{});  break;
+                    case 4:  launch_fb_rpb(std::integral_constant<int, 4>{});  break;
+                    case 8:  launch_fb_rpb(std::integral_constant<int, 8>{});  break;
+                    default: launch_fb_rpb(std::integral_constant<int, 2>{});  break;
+                }
+                if (fusion.red_dst != nullptr && ncols_dst == 1u) {
+                    moe_cpu_pool_fallback_red_dst(
+                            fb_flag,
+                            fusion.red_dst,
+                            dst,
+                            fusion.red_w,
+                            fusion.red_scale,
+                            fusion.red_wscale,
+                            fusion.red_ids,
+                            fusion.red_ids_stride,
+                            fusion.red_wscale_per_expert,
+                            fusion.red_contract,
+                            nrows_x,
+                            (uint32_t) nchannels_dst,
+                            stride_channel_dst,
+                            (void *) stream);
+                }
+            }
+        }
     }
 }
 

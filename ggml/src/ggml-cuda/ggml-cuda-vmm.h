@@ -45,8 +45,12 @@ bool   ggml_cuda_slab_cache_unusable(int device);
 // reserve).  Distinguished from `cache_unusable`, which means "creatable, but work + minimum arena do not
 // fit".  `ggml_cuda_slab_decline_reason` is a static-lifetime string for the diagnostic.
 bool   ggml_cuda_slab_declined  (int device);
+// The decline was a memory shortfall (reserve + chunks, or the work buffer, did not fit): an AUTO budget may
+// fall back to the plain no-slab arena instead of disabling the cache.  `cache_unusable` stays streaming.
+bool   ggml_cuda_slab_fit_failed(int device);
 const char * ggml_cuda_slab_decline_reason(int device);
-// The hard cache floor, in MiB (`GGML_CUDA_SLAB_MIN_ARENA_MIB`, default 2048).
+// The hard cache floor, in MiB (`GGML_CUDA_SLAB_MIN_ARENA_MIB`, default 2048; an explicit cache budget
+// below that floors the slab at the budget instead, issue #640).
 size_t ggml_cuda_slab_min_arena_mib();
 // The slab's chunk unit on this device (0 when the slab is disabled).  Arena allocations are rounded up
 // to it, so a table's storage is a whole number of chunks.
@@ -156,6 +160,8 @@ void   ggml_cuda_slab_arena_free (int device, void * ptr, size_t size);
 // Phase-2 (item 6b): slab state accessors used by the device wrappers in ggml-cuda.cu.
 void   ggml_cuda_slab_arm();
 void   ggml_cuda_slab_disarm();
+bool   ggml_cuda_slab_plain_fallback();
+bool   ggml_cuda_slab_plain_fallback_begin();
 bool   ggml_cuda_slab_compute_enabled();
 void   ggml_cuda_slab_set_compute_narrow2(bool enable);
 void   ggml_cuda_slab_set_compute_plain(bool enable);
