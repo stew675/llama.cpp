@@ -13,3 +13,5 @@ void ggml_cuda_dup(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // prompt-cache save, `ROCm error: invalid argument`) while 1-D copies and kernels are accepted, so a
 // region's row block is gathered/scattered on the device instead of issued as one host-side 1-D copy per
 // row (measured: 5 246 rows of 544 B that way = 1.48 s for one prompt-cache save).
+void ggml_cuda_cpy_2d_rows(char * dst, const char * src, size_t width, size_t height,
+                           size_t spitch, size_t dpitch, cudaStream_t stream);

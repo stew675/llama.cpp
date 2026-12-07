@@ -5737,15 +5737,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
     add(cparams.ctx_type);
     add(cparams.n_rs_seq);
     add(cparams.causal_attn);
+    add(cparams.rope_scaling_type);
     add(cparams.rope_freq_base);
     add(cparams.rope_freq_scale);
+    add(cparams.flash_attn);
+    add(cparams.kv_unified);
+    add(cparams.offload_kqv);
+    add(cparams.op_offload);
+    add(cparams.n_batch);
+    add(cparams.n_ubatch);
+    add(cparams.n_threads);
+    add(cparams.n_threads_batch);
+    add(cparams.rs_replay);
+    add(cparams.spec_draft_kv_window);
+    add(cparams.kv_region_pool);
+    add(cparams.kv_resident_cells);
+    add(cparams.mtp_draft_vocab);
+    add(cparams.moe_random_routing);
+    add(cparams.kq_mask_derived);
+    add(cparams.fused_lid);
+    add(cparams.fused_dsv4_hc_pre);
+    add(cparams.fused_dsv4_hc_comb);
+    add(cparams.fused_dsv4_hc_post);
+    add(cparams.fused_top_k_mask);
+    add(cparams.fused_conv_2d_dw);
+    add(cparams.fused_kv_rows);
+    add(cparams.fused_hc_mix);
+    add(cparams.fused_hc_combine);
 
-    for (uint32_t il = 0; il < model.layers.size(); ++il) {
-        if (!model.hparams.has_rope(il)) {
-            continue;
-        }
-        const auto rp = model.get_rope_params(cparams, il);
-        add(il);
+    const auto add_rope = [&io, &add](const llama_rope_params & rp) {
         add(rp.n_rot);
         add(rp.n_offs);
         add(rp.type);
@@ -5757,6 +5777,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
         add(rp.beta_fast);
         add(rp.beta_slow);
         io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
+    };
+
+    for (uint32_t il = 0; il < model.layers.size(); ++il) {
+        if (!model.hparams.has_rope(il)) {
+            continue;
+        }
+        add(il);
+        add_rope(model.get_rope_params(cparams, il));
+    }
+
+    add(model.hparams.indexer_head_size);
+    if (model.hparams.indexer_head_size > 0) {
+        for (uint32_t il = 0; il < model.layers.size(); ++il) {
+            add(il);
+            add_rope(model.get_rope_params_indexer(cparams, il));
+        }
     }
 
     if (const auto * memory = ctx->get_memory()) {
@@ -5791,6 +5827,19 @@ private:
     size_t size_written = 0;
 };
 
+// Batched state reads (LLAMA_STATE_ASYNC, default on; 0 = the per-tensor synchronous reads).  A context checkpoint
+// of a recurrent model is ~75 small tensors (one sequence's cells), split over the devices under -sm tensor, and each
+// synchronous read costs a device sync plus a bounce through the shared pinned chunk.  Instead, queue them all
+// as async copies into one reused pinned staging area, synchronize each backend once, and copy to the caller's
+// buffer on the host.  Restores are batched the same way through the same stage (llama_io_read_host, below;
+// LLAMA_STATE_ASYNC_READ=0 keeps their per-tensor synchronous sets).  States above LLAMA_STATE_ASYNC_MAX_MIB (default
+// 256) keep the old path in both directions, so a whole slot save or load never pins gigabytes.
+//
+// Fold (r96, PR #189): the pinned regions (`state_stage_dev`, one per simple device of the split, or one when the
+// output is not a split) are kept by the context across saves and rounded up to 16 MiB, so a context holds the
+// checkpoint size (never more than LLAMA_STATE_ASYNC_MAX_MIB) in pinned host memory for its lifetime.  They are the
+// context's only staging, so state saves and restores on the same context must not run concurrently; the llama state
+// API is not documented as thread-safe, and this makes that concrete.
 static size_t llama_state_async_max_bytes() {
     static const size_t max_bytes = [] {
         const char * e = getenv("LLAMA_STATE_ASYNC_MAX_MIB");

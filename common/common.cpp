@@ -2137,6 +2137,18 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
     }
 }
 
+bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
+}
+bool common_memory::can_park() const {
+}
+bool common_memory::seq_compact(llama_seq_id seq_id) const {
+    if (!ctx_tgt) {
+        return false;
+    }
+    llama_synchronize(ctx_tgt);
+    return llama_memory_seq_compact(llama_get_memory(ctx_tgt), seq_id);
+}
+
 void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
     if (ctx_dft) {
@@ -2156,6 +2168,19 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+// block 07 (r290): `--wmma-verify off|auto|N` -- the verify band's WMMA iu8 floor (0 = off, the default;
+// -1 = `auto`, which the backend resolves PER TYPE from the measured crossover).  Applied to every device
+// through the backend registry's own proc-address table: this is a kernel-family selector, so it
+// must be in place before the model's launchers are chosen, and the registry lookup is how `common` reaches
+// the RDNA4 CUDA backend without a CUDA symbol and without a new cross-backend interface member.  A backend
+// that does not answer (anything but the RDNA4 CUDA backend) is left alone; with the floor at its default of
+// 0 nothing is called at all, so the delivery's kernels -- and its byte-identical greedy contract, which this
+// option breaks by design while it is on -- are untouched.
+//
+// Why here: `common_model_params_to_llama()` is the one funnel every tool (llama-cli, llama-server,
+// llama-bench, llama-batched-bench, llama-perplexity, ...) passes through AFTER `llama_backend_init()` has
+// registered the backends and BEFORE any model or context exists.  `common_init_from_params()` would not do:
+// the bench tools load the model themselves and never call it.
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -2360,7 +2385,12 @@ std::vector<llama_token> common_tokenize(
 }
 
 std::vector<llama_token> common_tokenize(
+    const struct llama_vocab * vocab,
+           const std::string & text,
+                        bool   add_special,
+                        bool   parse_special,
      const std::vector<std::pair<size_t, size_t>> & text_only) {
+    return llama_tokenize_text_spans(vocab, text, add_special, parse_special, text_only);
 }
 
 std::string common_token_to_piece(const struct llama_context * ctx, llama_token token, bool special) {

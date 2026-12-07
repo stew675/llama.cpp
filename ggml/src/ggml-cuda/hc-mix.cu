@@ -2729,6 +2729,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
     // gate_raw = w_up^T v: 10240 rows x 320 dots (short K -> rpb override)
     if (fuse) {
         const dim3 block_nums(n_embd / 32);
+        const size_t smem = (size_t) n_tokens*blocks_up*sizeof(block_q8_1);
 #define HC_UP_FUSE(NT) do { switch (up_fuse) { \
             case 1: ggml_cuda_kernel_launch(hc_mix_up_collapse_q8<NT, 4>, ggml_cuda_kernel_launch_params{block_nums, dim3(32, 32), smem, stream}, y_v, (const block_q8_0 *) w_up->data, xn, dst_d, (int) n_embd, (int) hc_dim, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t); break; \
             case 2: ggml_cuda_kernel_launch(hc_mix_up_collapse_q8<NT, 2>, ggml_cuda_kernel_launch_params{block_nums, dim3(32, 16), smem, stream}, y_v, (const block_q8_0 *) w_up->data, xn, dst_d, (int) n_embd, (int) hc_dim, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t); break; \
@@ -2823,6 +2824,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
     if (band) {
         const dim3 block_nums((hc_dim + rpb_up - 1) / rpb_up);
         const dim3 block_dims(32, 8);
+        const size_t smem = (size_t) n_tokens*blocks_up*sizeof(block_q8_1);
         const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, smem, stream};
 #define HC_UP_BAND(NT) (pre \
         ? ((up_preload && maxi_ok) \
