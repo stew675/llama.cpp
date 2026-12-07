@@ -15,6 +15,7 @@
 //   * with `iommu=off` the host VA **is** the device VA, which is what lets ONE pointer be both the fill
 //     destination and the kernel's source.  That property is ASSERTED at creation and the GTT store declines
 //     when it does not hold (no fault-and-retry exists on this part: an unregistered page is not in the
+//     GPU's page tables at all, so a second address would be a fatal fault, not a slow path).
 //
 // The region machinery lives here; the buffer type that carves tensors out of it (the delivery's KV-region
 // pattern: a device-carrying buft with the plain device type's vtable contract) lives in `ggml-cuda.cu`,
@@ -22,6 +23,7 @@
 //
 // Windows: `mmap`/`MADV_HUGEPAGE`-shaped residency is POSIX-only here and the single-address premise does
 // not hold on WDDM, so the GTT store DECLINES there and the run keeps today's behaviour.  Nothing in this tier
+// is reachable on a discrete device (`prop.integrated` gates it), and it changes no shared code path.
 #pragma once
 
 #include "ggml.h"

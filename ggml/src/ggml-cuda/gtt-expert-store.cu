@@ -4,12 +4,15 @@
 // This file owns exactly three things:
 //   1. the region's lifetime -- `mmap` + `MADV_HUGEPAGE` + ONE `cudaHostRegister(Mapped[|ReadOnly])`, and at
 //      teardown `cudaHostUnregister` THEN `munmap` (probe 09: the registration is a hold that outlives the
+//      unregister while the VMA lives, so both are required to actually release the pages);
 //   2. the bump allocator the buffer type carves from;
 //   3. the census.
 //
 // It deliberately contains no policy: `-lme` -> bytes, the heat ranking and which tensors are resident are
+// the model loader's (`plan_host_expert_placement`), so the discrete path and this one share one decision.
 
 #include "gtt-expert-store.cuh"
+#include "ggml-host-alloc.h"
 
 #include "common.cuh"
 
@@ -27,15 +30,33 @@
 #include <cerrno>
 #endif
 
+struct gtt_block_t {
+    size_t off;
+    size_t len;
+};
+
+// One GTT store per device.  A `-sm tensor` split over several APUs would open one per device; gfx1151 is one
+// device here, and the plan only ever asks the device it found.
 struct gtt_store_t {
     int      device    = -1;
     bool     opened    = false;   // a budget was accepted (the region may not exist yet: `no_alloc`/`--fit`)
+    size_t   extent    = 0;       // the planned extent (the budget), page rounded down
+    ggml_host_alloc_t alloc = nullptr; // unified growable/readonly/noreserve/one_address scope
     void *   base      = nullptr; // the region: host VA == device VA (asserted)
+    size_t   created   = 0;       // the extent actually mapped and registered
     bool     ro        = false;   // registered ReadOnly
+    size_t   used      = 0;       // bytes currently reserved (sum of live allocations)
+    // The free list: sorted, coalesced byte ranges of the region nobody holds.  Created as one range when the
+    // region is made; a reserve splits it, a release merges back.  The expert cache makes ~n_tables allocations
+    // of 100-450 MiB each, so a first-fit linear scan over a handful of ranges is the whole data structure.
     std::vector<gtt_block_t> free_ranges;
+    size_t   carve_min = 0;
+    size_t   carve_max = 0;
     double   create_ms = 0.0;     // mmap + MADV_HUGEPAGE + the ONE registration + the mlock
     bool     want_lock = false;   // MOE_EXPERT_GTT_MLOCK
+    size_t   locked    = 0;       // bytes mlock() actually took (0 = reclaimable tier)
     int      n_carves  = 0;
+    size_t   fill      = 0;       // bytes the loader read from the GGUF into the GTT store
     int      n_tables  = 0;
     int64_t  n_slots   = 0;
     char     source[192] = {0};   // the budget's source, verbatim from the plan
@@ -88,6 +109,7 @@ size_t ggml_cuda_gtt_store_lockable() {
     if (rl.rlim_cur == RLIM_INFINITY) {
         return SIZE_MAX;
     }
+    return (size_t) rl.rlim_cur;
 #endif
 }
 
@@ -105,8 +127,11 @@ static size_t gtt_meminfo_kib(const char * key) {
         return 0;
     }
     char line[256];
+    const size_t klen = strlen(key);
+    size_t out = 0;
     while (fgets(line, sizeof(line), f) != nullptr) {
         if (strncmp(line, key, klen) == 0 && line[klen] == ':') {
+            out = (size_t) strtoull(line + klen + 1, nullptr, 10);
             break;
         }
     }
@@ -133,6 +158,8 @@ static void gtt_smaps_of(const void * base, size_t * huge_kib, size_t * rss_kib)
     snprintf(want, sizeof(want), "%lx", (unsigned long) (uintptr_t) base);
     char line[512];
     bool in = false;
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        // a header line looks like `7f...-7f... rw-p 00000000 00:00 0 ...`
         if (strchr(line, '-') != nullptr && (line[0] >= '0' && line[0] <= '9') &&
                 strncmp(line, want, strlen(want)) == 0 && line[strlen(want)] == '-') {
             in = true;
@@ -145,6 +172,12 @@ static void gtt_smaps_of(const void * base, size_t * huge_kib, size_t * rss_kib)
         if (!in) {
             continue;
         }
+        if (strncmp(line, "AnonHugePages:", 14) == 0) {
+            *huge_kib = (size_t) strtoull(line + 14, nullptr, 10);
+        } else if (strncmp(line, "Rss:", 4) == 0) {
+            *rss_kib = (size_t) strtoull(line + 4, nullptr, 10);
+        }
+    }
     fclose(f);
 #endif
 }
@@ -154,25 +187,12 @@ static void gtt_smaps_of(const void * base, size_t * huge_kib, size_t * rss_kib)
 // ---------------------------------------------------------------------------------------------------------
 
 static void gtt_store_release_locked(gtt_store_t & s) {
-#if !defined(_WIN32)
-    if (s.base != nullptr) {
-        // unregister FIRST, then unmap: probe 09 measured the hold surviving `hipHostUnregister` while the
-        // VMA lives, so releasing in the other order would leave the pages pinned with no way back.
-        const cudaError_t err = cudaHostUnregister(s.base);
-        if (err != cudaSuccess) {
-            (void) cudaGetLastError();
-            GGML_LOG_WARN("%s: device %d: cudaHostUnregister of the %.2f GiB GTT expert store failed: %s\n", __func__,
-                    s.device, (double) s.created / 1073741824.0, cudaGetErrorString(err));
-        }
-        if (s.locked != 0) {
-            (void) munlock(s.base, s.created);
-        }
-        if (munmap(s.base, s.created) != 0) {
-            GGML_LOG_WARN("%s: device %d: munmap of the GTT expert store failed: %s\n", __func__, s.device,
-                    strerror(errno));
-        }
+    if (s.alloc != nullptr) {
+        // the unified allocator frees in the measured order: unregister -> munlock -> munmap (probe 09:
+        // the registration hold outlives cudaHostUnregister while the VMA lives).
+        ggml_host_alloc_free(s.alloc);
+        s.alloc = nullptr;
     }
-#endif
     s.base    = nullptr;
     s.created = 0;
     s.used    = 0;
@@ -204,83 +224,42 @@ static bool gtt_store_create_locked(gtt_store_t & s, char * err, size_t errn) {
     struct timespec t0 = {0, 0}, t1 = {0, 0};
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    size_t extent = s.extent & ~(page - 1);
     if (extent < page) {
         snprintf(err, errn, "the %.2f MiB budget rounds to nothing at this page size", (double) s.extent / 1048576.0);
         return false;
     }
 
-    void * p = mmap(nullptr, extent, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) {
-        snprintf(err, errn, "mmap of %.2f MiB failed: %s", (double) extent / 1048576.0, strerror(errno));
+    ggml_host_alloc_desc d{};
+    d.scope       = s.ro ? GGML_HOST_ALLOC_SCOPE_DEVICE_RO : GGML_HOST_ALLOC_SCOPE_DEVICE;
+    d.size        = extent;
+    d.alignment   = 4096;
+    d.readonly    = s.ro;
+    d.noreserve   = true;
+    d.portable    = false;   // Mapped (+ ReadOnly), no Portable -- the historical GTT registration flags
+    d.mapped      = true;
+    d.no_lock     = !s.want_lock;
+    d.one_address = true;    // iommu=off: host pointer == device pointer, or nothing
+    d.tag         = "gtt-expert-store";
+    s.alloc = ggml_host_alloc_new(&d);
+    if (s.alloc == nullptr) {
+        snprintf(err, errn, "unified host allocation of %.2f MiB failed (mmap/register/one-address)",
+                 (double) extent / 1048576.0);
         return false;
     }
-    // Best-effort: without THP the GTT store is still correct, just a 4 KiB tier (and the read rate is the thing
-    // the census reports, so a machine that refused THP is visible rather than silent).
-    if (madvise(p, extent, MADV_HUGEPAGE) != 0) {
-        GGML_LOG_WARN("%s: device %d: MADV_HUGEPAGE on the %.2f GiB GTT expert store failed: %s (the GTT store will be "
-                      "4 KiB pages; the census reports the realised granularity)\n", __func__, s.device,
-                      (double) extent / 1073741824.0, strerror(errno));
+    char * p = (char *) ggml_host_alloc_host_ptr(s.alloc);
+    if (s.ro && !ggml_host_alloc_readonly(s.alloc)) {
+        GGML_LOG_WARN("%s: device %d: cudaHostRegister(Mapped|ReadOnly) of the %.2f GiB GTT expert store was "
+                      "refused; registering it WRITABLE instead -- expect the writable read rate\n",
+                      __func__, s.device, (double) extent / 1073741824.0);
+        s.ro = false;
     }
-
-    const unsigned int flags = cudaHostRegisterMapped | (s.ro ? cudaHostRegisterReadOnly : 0u);
-    cudaError_t reg = cudaHostRegister(p, extent, flags);
-    if (reg != cudaSuccess) {
-        const char * msg = cudaGetErrorString(reg);
-        (void) cudaGetLastError();
-        // A driver that refuses the ReadOnly arm is not a reason to lose the GTT store: fall back to the writable
-        // registration ONCE and say so (the census then reports `writable`, which is the 60 GB/s arm).
-        if (s.ro) {
-            GGML_LOG_WARN("%s: device %d: cudaHostRegister(Mapped|ReadOnly) of the %.2f GiB GTT expert store was "
-                          "refused (%s); registering it WRITABLE instead -- expect the writable read rate\n",
-                          __func__, s.device, (double) extent / 1073741824.0, msg);
-            reg = cudaHostRegister(p, extent, cudaHostRegisterMapped);
-            if (reg == cudaSuccess) {
-                s.ro = false;
-            }
-        }
-        if (reg != cudaSuccess) {
-            msg = cudaGetErrorString(reg);
-            (void) cudaGetLastError();
-            (void) munmap(p, extent);
-            snprintf(err, errn, "cudaHostRegister of %.2f MiB failed: %s", (double) extent / 1048576.0, msg);
-            return false;
-        }
-    }
-
-    // ONE address, or nothing.  With `iommu=off` the runtime returns the host pointer unchanged (measured);
-    // if it ever returns a second address, the loader's fill (`read_raw` into `tensor->data`) and the
-    // kernel's read would disagree, and there is no fault-and-retry on this part to catch it.
-    void * d = p;
-    if (cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess) {
-        (void) cudaGetLastError();
-        d = p;
-    }
-    if (d != p) {
-        (void) cudaHostUnregister(p);
-        (void) munmap(p, extent);
-        snprintf(err, errn, "the runtime gave the registered region a SECOND address (host %p, device %p); the "
-                 "GTT store needs one (iommu=off)", p, d);
-        return false;
-    }
-
-    // `mlock` is what makes the tier a RESERVATION, and it is the only thing that makes it visible to the
-    // memory accounting (probe 16: `Unevictable`/`Mlocked` report 0 for a merely-registered region, which is
-    // reclaimable all the same).  The pages are already resident -- the registration faulted them in -- so
-    // this is a bookkeeping pass over the VMA, not a second walk of DRAM.  The model loader has already
-    // clamped the extent to `RLIMIT_MEMLOCK`, so a failure here means something else took the limit between
-    // the check and this call: lock what we can, keep going, and let the census say the true number.
-    s.locked = 0;
-    if (s.want_lock) {
-        if (mlock(p, extent) == 0) {
-            s.locked = extent;
-        } else {
-            // Partial locking is possible (mlock fails on the page it cannot charge), so report the truth
-            // rather than a boolean: the tier is then partly a reservation and partly reclaimable.
-            GGML_LOG_WARN("%s: device %d: mlock of the %.2f GiB GTT store failed: %s -- the tier is "
-                          "RECLAIMABLE and will stall under memory pressure (raise RLIMIT_MEMLOCK; "
-                          "`ulimit -l` shows it)\n", __func__, s.device, (double) extent / 1073741824.0,
-                          strerror(errno));
-        }
+    s.locked = ggml_host_alloc_locked_bytes(s.alloc);
+    if (s.want_lock && s.locked == 0) {
+        GGML_LOG_WARN("%s: device %d: mlock of the %.2f GiB GTT store failed -- the tier is "
+                      "RECLAIMABLE and will stall under memory pressure (raise RLIMIT_MEMLOCK; "
+                      "`ulimit -l` shows it)\n", __func__, s.device, (double) extent / 1073741824.0);
     }
 
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -322,6 +301,7 @@ bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * sour
         // already capped its budget by `ggml_cuda_gtt_store_free_bytes()`, so this is a share, not a grow: the
         // region, its extent, its registration and its source string all stay the first model's.
         if (extent_bytes < s.extent) {
+            size_t best = 0;
             for (const auto & r : s.free_ranges) {
                 best = r.len > best ? r.len : best;
             }
@@ -374,14 +354,19 @@ bool ggml_cuda_gtt_store_open(int device, size_t extent_bytes, const char * sour
 // First fit over the free list.  `align` is a page: a GGUF expert slab is 0.45-0.92 MiB, so the padding costs
 // well under 1 %.  Caller holds the lock.
 static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t align) {
+    if (size == 0 || s.base == nullptr) {
         return nullptr;
+    }
     for (size_t i = 0; i < s.free_ranges.size(); i++) {
         const gtt_block_t r = s.free_ranges[i];
+        const size_t off = (r.off + align - 1) & ~(align - 1);
+        const size_t pad = off - r.off;
         if (r.len < pad || size > r.len - pad) {
             continue;
         }
         // Take [off, off + size): the head (if any) stays free, the tail (if any) stays free.
         gtt_block_t head{r.off, pad};
+        gtt_block_t tail{off + size, r.len - pad - size};
         s.free_ranges.erase(s.free_ranges.begin() + (long) i);
         if (tail.len > 0) {
             s.free_ranges.insert(s.free_ranges.begin() + (long) i, tail);
@@ -389,6 +374,9 @@ static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t alig
         if (head.len > 0) {
             s.free_ranges.insert(s.free_ranges.begin() + (long) i, head);
         }
+        s.used += size;
+        s.carve_min = s.carve_min == 0 ? size : (size < s.carve_min ? size : s.carve_min);
+        s.carve_max = size > s.carve_max ? size : s.carve_max;
         s.n_carves += 1;
         return (char *) s.base + off;
     }
@@ -396,44 +384,66 @@ static void * gtt_store_reserve_locked(gtt_store_t & s, size_t size, size_t alig
 }
 
 void * ggml_cuda_gtt_store_reserve(int device, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || size == 0) {
         return nullptr;
+    }
     std::lock_guard<std::mutex> lock(g_store_mutex);
     gtt_store_t & s = g_stores[device];
     if (!s.opened || s.base == nullptr) {
         return nullptr;
     }
+    void * p = gtt_store_reserve_locked(s, size, 4096);
     if (p == nullptr && s.base != nullptr) {
+        size_t best = 0;   // NOT `ggml_cuda_gtt_store_largest_free()`: that takes this same lock
         for (const auto & r : s.free_ranges) {
             best = r.len > best ? r.len : best;
         }
         GGML_LOG_ERROR("%s: device %d: a %.2f MiB reserve does not fit the %.2f MiB GTT store (%.2f MiB held, "
+                       "largest free run %.2f MiB)\n", __func__, device, (double) size / 1048576.0,
                        (double) s.created / 1048576.0, (double) s.used / 1048576.0, (double) best / 1048576.0);
     }
     return p;
 }
 
 void ggml_cuda_gtt_store_release(int device, void * p, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || p == nullptr || size == 0) {
         return;
+    }
     std::lock_guard<std::mutex> lock(g_store_mutex);
     gtt_store_t & s = g_stores[device];
     if (!s.opened || s.base == nullptr) {
         return;
     }
-        return;
-    // Insert in offset order and coalesce with both neighbours (the list is sorted and disjoint by invariant).
-        i++;
-    // a double release would corrupt the list: refuse an overlap instead of coalescing garbage.
-                          (i > 0 && s.free_ranges[i - 1].off + s.free_ranges[i - 1].len > off);
-    if (overlaps) {
+    const size_t off = (size_t) ((char *) p - (char *) s.base);
+    if (off >= s.created || size > s.created - off) {
+        GGML_LOG_ERROR("%s: device %d: release of %p + %.2f MiB is outside the GTT store\n", __func__, device,
+                       p, (double) size / 1048576.0);
         return;
     }
+    // Insert in offset order and coalesce with both neighbours (the list is sorted and disjoint by invariant).
+    size_t i = 0;
+    while (i < s.free_ranges.size() && s.free_ranges[i].off < off) {
+        i++;
+    }
+    // a double release would corrupt the list: refuse an overlap instead of coalescing garbage.
+    const bool overlaps = (i < s.free_ranges.size() && off + size > s.free_ranges[i].off) ||
+                          (i > 0 && s.free_ranges[i - 1].off + s.free_ranges[i - 1].len > off);
+    if (overlaps) {
+        GGML_LOG_ERROR("%s: device %d: release of %p + %.2f MiB overlaps a free range (double release?)\n",
+                       __func__, device, p, (double) size / 1048576.0);
+        return;
+    }
+    s.free_ranges.insert(s.free_ranges.begin() + (long) i, gtt_block_t{off, size});
+    s.used = s.used >= size ? s.used - size : 0;
     i = 0;
+    while (i + 1 < s.free_ranges.size()) {
         if (s.free_ranges[i].off + s.free_ranges[i].len == s.free_ranges[i + 1].off) {
             s.free_ranges[i].len += s.free_ranges[i + 1].len;
             s.free_ranges.erase(s.free_ranges.begin() + (long) (i + 1));
         } else {
             i++;
         }
+    }
 }
 
 // How many bytes a SECOND load may still place in the live GTT store: SIZE_MAX when no store is open on this
@@ -449,6 +459,7 @@ size_t ggml_cuda_gtt_store_free_bytes(int device) {
     if (!s.opened || s.base == nullptr) {
         return SIZE_MAX;
     }
+    size_t best = 0;
     for (const auto & r : s.free_ranges) {
         best = r.len > best ? r.len : best;
     }
@@ -461,6 +472,7 @@ size_t ggml_cuda_gtt_store_largest_free(int device) {
     }
     std::lock_guard<std::mutex> lock(g_store_mutex);
     const gtt_store_t & s = g_stores[device];
+    size_t best = 0;
     for (const auto & r : s.free_ranges) {
         best = r.len > best ? r.len : best;
     }
@@ -469,14 +481,27 @@ size_t ggml_cuda_gtt_store_largest_free(int device) {
 
 void * ggml_cuda_gtt_store_carve(int device, size_t size) {
     // The ALL-RESIDENT placement arm: one allocation per load, never released.
+    return ggml_cuda_gtt_store_reserve(device, size);
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// the census
+// ---------------------------------------------------------------------------------------------------------
+
+// One line, at INFO (so it is read at `-lv 4`, like every other census) -- and it says what this session does
+// NOT do: the GTT store is an ALL-RESIDENT tier here.  Eviction, the warm copy-engine arm and prefill streaming
+// are P3/P4/P5, so a run whose expert set does not fit the budget is a *hot subset* whose non-resident
+// experts stay on their layer's device, not a streaming tier.
 void ggml_cuda_gtt_store_report(int device, size_t filled_bytes, int n_tables, int64_t n_slots) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return;
     }
+    size_t extent = 0, created = 0, used = 0, carve_min = 0, carve_max = 0;
     int    n_carves = 0;
     double create_ms = 0.0;
     bool   locked_any = false;
+    size_t locked = 0;
+    size_t lockable = ggml_cuda_gtt_store_lockable();
     bool ro = false;
     char source[192] = {0};
     void * base = nullptr;
@@ -504,11 +529,15 @@ void ggml_cuda_gtt_store_report(int device, size_t filled_bytes, int n_tables, i
     }
 
     const double mib = 1024.0 * 1024.0;
+    size_t huge_kib = 0;
+    size_t rss_kib  = 0;
     gtt_smaps_of(base, &huge_kib, &rss_kib);
 
     // The budget assertion (P1.2): the GTT store is registered, non-swappable host memory, so it must stay under
     // the machine's own memory -- the measured over-commit this replaces (2026-10-19: a 123 GiB box went to
     // 121 GiB resident + 13 GiB swap) is exactly what an unchecked GTT store would repeat.
+    const size_t avail_kib = gtt_meminfo_kib("MemAvailable");
+    const size_t total_kib = gtt_meminfo_kib("MemTotal");
     const double thp = created > 0 ? 100.0 * (double) huge_kib / ((double) created / 1024.0) : 0.0;
     // The reservation's own line: what we asked to lock, what we got, and the limit that decides it.
     char lim[32];

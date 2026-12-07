@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 
 //
 // llama_kv_cache_iswa
@@ -160,6 +161,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
     return mb;
 }
 
+uint32_t llama_kv_cache_iswa::graph_extra_entries() const {
+    return kv_base->graph_extra_entries() + kv_swa->graph_extra_entries();
 }
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -208,9 +211,19 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
     do {
         balloc.split_reset();
 
+        // equal-length non-causal sequences (e.g. the draft blocks of several server slots) share one ubatch;
+        // LLAMA_KV_ISWA_EQUAL_BATCH=0 restores the per-sequence split (see GREEDY-PURITY.md §145)
+        static const bool equal_batch = [] {
+            const char * e = getenv("LLAMA_KV_ISWA_EQUAL_BATCH");
+            return e == nullptr || atoi(e) != 0;
+        }();
+
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
+            // sequences of one length stay whole in an equal split too: the draft blocks of several slots take one pass
+            const bool by_seq = embd_all && (unified || !equal_batch || !balloc.seqs_equal(n_ubatch));
+
+            auto ubatch = by_seq ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;

@@ -96,6 +96,7 @@ uint16_t * ggml_cuda_mmb_slot_reserve(ggml_backend_cuda_context & ctx, int slot,
 uint16_t * ggml_cuda_mmb_reserve_auto(ggml_backend_cuda_context & ctx, const ggml_tensor * t, size_t n);
 void ggml_cuda_mmb_mark_bf16_slot(const ggml_tensor * t, int slot);
 int  ggml_cuda_mmb_bf16_slot(const ggml_tensor * t);
+bool ggml_cuda_mmb_bf16_dense_exact_active();
 void ggml_cuda_mmb_marks_clear();
 // select the mark set used by the mark/lookup helpers below (per backend context; set at the start
 // of ggml_backend_cuda_graph_optimize and _graph_compute before any op runs)
@@ -121,6 +122,7 @@ bool ggml_cuda_mmb_active();
 bool ggml_cuda_mmb_down16();
 bool ggml_cuda_mmb_res16();
 bool ggml_cuda_mmb_blk16();
+bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * lo, const ggml_tensor * xn, ggml_tensor * dst, int hc, float scale, float bias, bool use_fma = false);
 bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * glu);
 void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu,
                                   const void * l1_arena_g = nullptr, const int32_t * l1_prs_g = nullptr, int l1_slots_g = 0,

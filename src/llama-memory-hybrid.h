@@ -35,12 +35,16 @@ public:
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
-                     bool   rs_replay,
+                 bool       rs_replay,
                      bool   offload,
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
+    // wip/kv-residency (TODO #118) B-A: the attention cache may take the attendance pool
+                     bool   kv_pool     = false,
+                     int32_t kv_pool_cells = 0,
+
                             /* K/V of the sparse attention layers in a mapped file in this dir */
                const char * attn_mmap_dir = nullptr,
     const layer_filter_cb & filter_attn_mmap = nullptr);
@@ -75,6 +79,11 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    // wip/kv-residency (TODO #118) B-A: the attendance pool lives on the attention cache
+    void kv_pool_bytes(size_t & vram, size_t & ram) const override;
+
+    // llama_memory_i: the attention cache's Hadamard rotation entries
+    uint32_t graph_extra_entries() const override;
 
     uint32_t n_layers_in_file() const override;
 
@@ -127,6 +136,9 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the attention cache of a hybrid model is the one that can
+    // be windowed, so the stage question is ITS question.  Without this forward the graph's declare hook is
+    // unreachable on every hybrid model (Qwen3.5/3.6/3.8, the delivery's main shapes).
     //
     // llama_memory_hybrid_context
     //

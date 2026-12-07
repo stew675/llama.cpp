@@ -10,6 +10,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <iterator>
 #include <set>
 #include <vector>
 
@@ -93,6 +94,8 @@ public:
             seq_pos[s].clear();
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
         }
+
+        n_multi = 0;
     }
 
     void reset_shift() {
@@ -147,6 +150,82 @@ public:
         return has_shift;
     }
 
+    // the index of the last used cell below lim + 1, 0 if none (the attention range when cells from lim up are parked)
+    uint32_t used_max_p1_below(uint32_t lim) const {
+        const auto it = used.lower_bound(lim);
+        return it == used.begin() ? 0 : *std::prev(it) + 1;
+    }
+
+    // move the non-empty cell isrc to the empty cell idst: its sequences, position, extension and shift go with it
+    void mv(uint32_t isrc, uint32_t idst) {
+        assert(isrc < pos.size());
+        assert(idst < pos.size());
+
+        assert(pos[idst] == -1);
+        assert(pos[isrc] != -1);
+
+        seq_pos_rm(isrc);
+
+        pos  [idst] = pos  [isrc];
+        ext  [idst] = ext  [isrc];
+        shift[idst] = shift[isrc];
+        seq  [idst] = seq  [isrc];
+
+        pos  [isrc] = -1;
+        ext  [isrc].reset();
+        shift[isrc] = 0;
+        seq  [isrc].reset();
+
+        used.erase (isrc);
+        used.insert(idst);
+
+        seq_pos_add(idst);
+    }
+
+    // move the non-empty cells src[k] to dst + k, in any order; the target cells must be empty or among src
+    void mv(const std::vector<uint32_t> & src, uint32_t dst) {
+        const size_t n = src.size();
+
+        std::vector<llama_pos>         tmp_pos  (n);
+        std::vector<llama_kv_cell_ext> tmp_ext  (n);
+        std::vector<llama_pos>         tmp_shift(n);
+        std::vector<seq_set_t>         tmp_seq  (n);
+
+        for (size_t k = 0; k < n; ++k) {
+            const uint32_t i = src[k];
+
+            assert(i < pos.size());
+            assert(pos[i] != -1);
+
+            tmp_pos  [k] = pos  [i];
+            tmp_ext  [k] = ext  [i];
+            tmp_shift[k] = shift[i];
+            tmp_seq  [k] = seq  [i];
+
+            rm(i);
+        }
+
+        for (size_t k = 0; k < n; ++k) {
+            const uint32_t i = dst + k;
+
+            assert(i < pos.size());
+            assert(pos[i] == -1);
+
+            pos  [i] = tmp_pos  [k];
+            ext  [i] = tmp_ext  [k];
+            shift[i] = tmp_shift[k];
+            seq  [i] = tmp_seq  [k];
+
+            if (seq[i].count() > 1) {
+                n_multi++;
+            }
+
+            used.insert(i);
+
+            seq_pos_add(i);
+        }
+    }
+
     // move cell isrc to idst (used during defrag)
     //void mv(uint32_t isrc, uint32_t idst) {
     //    assert(isrc < pos.size());
@@ -182,6 +261,10 @@ public:
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
 
+            if (res.seq[j].count() > 1) {
+                res.n_multi++;
+            }
+
             assert(shift[idx] == 0);
         }
 
@@ -201,6 +284,9 @@ public:
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
 
+            if (res.seq[j].count() > 1) {
+                res.n_multi++;
+            }
 
             assert(shift[idx] == 0);
         }
@@ -227,10 +313,17 @@ public:
                 seq_pos_rm(i + j);
             }
 
+            if (seq[idx].count() > 1) {
+                n_multi--;
+            }
+
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
 
+            if (seq[idx].count() > 1) {
+                n_multi++;
+            }
 
             if (pos[idx] != -1) {
                 seq_pos_add(i + j);
@@ -259,10 +352,17 @@ public:
                 seq_pos_rm(idx);
             }
 
+            if (seq[idx].count() > 1) {
+                n_multi--;
+            }
+
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
 
+            if (seq[idx].count() > 1) {
+                n_multi++;
+            }
 
             if (pos[idx] != -1) {
                 seq_pos_add(idx);
@@ -278,6 +378,9 @@ public:
         assert(pos[i] != -1);
 
         seq_pos_rm(i);
+        if (seq[i].count() > 1) {
+            n_multi--;
+        }
         seq[i].reset();
 
         pos[i] = -1;
@@ -295,6 +398,9 @@ public:
         assert(pos[i] != -1);
         assert(seq_id >= 0);
 
+        if (seq[i].count() == 2) {
+            n_multi--;
+        }
         seq[i].reset(seq_id);
         seq_pos_dec(seq_id, i);
 
@@ -313,7 +419,8 @@ public:
 
     // remove seq_id from its cells at positions in [p0, p1)
     // return the lowest index of a cell that becomes empty, or size() if none does
-    uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    // only cells below index lim are looked at (a parked sequence owns the ones above)
+    uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t lim = UINT32_MAX) {
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
 
@@ -324,7 +431,7 @@ public:
             const uint32_t i = it->second;
             ++it; // advance first: seq_rm(i, seq_id) erases this entry from sp
 
-            if (seq_rm(i, seq_id)) {
+            if (i < lim && seq_rm(i, seq_id)) {
                 res = std::min(res, i);
             }
         }
@@ -338,6 +445,9 @@ public:
 
         if (seq[i].test(seq_id)) {
             seq_pos_rm(i);
+            if (seq[i].count() > 1) {
+                n_multi--;
+            }
             seq[i].reset();
 
             seq[i].set(seq_id);
@@ -348,6 +458,9 @@ public:
 
         if (seq[i].any()) {
             seq_pos_rm(i);
+            if (seq[i].count() > 1) {
+                n_multi--;
+            }
             seq[i].reset();
 
             pos[i] = -1;
@@ -372,6 +485,11 @@ public:
         return seq[i].count();
     }
 
+    // the number of cells that carry more than one sequence
+    uint32_t get_n_multi_seq() const {
+        return n_multi;
+    }
+
     // the full set of sequences this cell is visible to
     const seq_set_t & seq_get_all(uint32_t i) const {
         assert(i < pos.size());
@@ -387,6 +505,21 @@ public:
         return seq[i].test(seq_id);
     }
 
+    // cells [0, n) hold seq_id alone in position order, i.e. seq_pos_get(seq_id) is {(pos[i], i) : i < n} when it
+    // has n entries: one pass over the cell arrays instead of a walk of the position set
+    bool seq_is_compact(llama_seq_id seq_id, uint32_t n) const {
+        if (n > pos.size()) {
+            return false;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            if (is_empty(i) || !seq_has(i, seq_id) || seq_count(i) != 1) {
+                return false;
+            }
+            if (i > 0 && pos[i] <= pos[i - 1]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // the (pos, cell) pairs of sequence seq_id, ordered by position
@@ -395,6 +528,14 @@ public:
         assert(seq_id < LLAMA_MAX_SEQ);
 
         return seq_pos[seq_id];
+    }
+
+    // bit i%64 of word i/64 is set if cell i carries sequence seq_id; empty if the sequence never had a cell
+    const std::vector<uint64_t> & seq_bits_get(llama_seq_id seq_id) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        return seq_bits[seq_id];
     }
 
     // the token of the cell of sequence seq_id at the largest position <= p
@@ -423,6 +564,10 @@ public:
 
         seq[i].set(seq_id);
         seq_pos_inc(seq_id, i);
+
+        if (seq[i].count() == 2) {
+            n_multi++;
+        }
     }
 
     // return the sequence id of this cell
@@ -620,6 +765,9 @@ public:
         has_shift = true;
 
         if (pos[i] < 0) {
+            if (seq[i].count() > 1) {
+                n_multi--;
+            }
             seq[i].reset();
             pos[i] = -1;
             shift[i] = 0;
@@ -683,6 +831,9 @@ private:
 
     // the bitset seq[i] tells us which sequences are currently occupying the i-th cell
     std::vector<seq_set_t> seq;
+
+    // the number of cells that carry more than one sequence (llama_memory_seq_cp); 0 lets kq_mask_derivable_seqs skip its scan
+    uint32_t n_multi = 0;
 
     // the set seq_pos[s] holds one (pos, cell) pair per cell that carries sequence s, ordered by position
     // this way seq_pos[s].begin() and seq_pos[s].rbegin() give us the min/max positions currently in the cache

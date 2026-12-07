@@ -739,6 +739,60 @@ static void test_split(testing & t) {
         t.assert_equal(6u, ba.get_n_used());
     });
 
+    t.test("seqs_equal_predicate", [&](testing & t) {
+        {
+            // two single-sequence sets of the same length, fitting one ubatch
+            batch_builder bb;
+            for (int i = 0; i < 4; ++i) {
+                bb.add(i, {0}, false);
+                bb.add(i, {1}, false);
+            }
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+            t.assert_true("two equal-length single-sequence sets fit one ubatch", ba.seqs_equal(8));
+
+            llama_ubatch ub = ba.split_equal(8, true, 0);
+            t.assert_equal("split_equal keeps both sequences whole", 8u, ub.n_tokens);
+            t.assert_equal(2u, ub.n_seqs);
+            t.assert_equal(4u, ub.n_seq_tokens);
+        }
+        {
+            // unequal lengths
+            batch_builder bb;
+            for (int i = 0; i < 4; ++i) {
+                bb.add(i, {0}, false);
+            }
+            bb.add(0, {1}, false);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+            t.assert_true("unequal lengths decline", !ba.seqs_equal(8));
+            t.assert_true("a batch wider than n_ubatch declines", !ba.seqs_equal(4));
+        }
+        {
+            // one sequence only
+            batch_builder bb;
+            bb.add(0, {0}, false);
+            bb.add(1, {0}, false);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+            t.assert_true("a single sequence declines", !ba.seqs_equal(4));
+        }
+        {
+            // a coupled token (one token belongs to two sequences)
+            batch_builder bb;
+            bb.add(0, {0, 1}, false);
+            bb.add(0, {0}, false);
+            bb.add(0, {1}, false);
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+            t.assert_true("a coupled token declines", !ba.seqs_equal(8));
+        }
+    });
+
     t.test("ubatch_reserve", [&](testing & t) {
         llama_batch_allocr ba(1);
 
