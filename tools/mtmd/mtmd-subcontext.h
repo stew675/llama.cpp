@@ -66,9 +66,10 @@ struct mtmd_backends {
     // the reserve splits the graph in place, so the graph to allocate is built again after it
     ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
 
-    // device nullptr means CPU
+    // device nullptr means CPU; host_weights: the model's large weights live in the device's host buffer type
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
+                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data,
+                  bool host_weights);
     ~mtmd_backends();
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;

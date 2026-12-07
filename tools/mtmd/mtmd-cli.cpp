@@ -140,7 +140,7 @@ struct mtmd_cli_context {
             exit(1);
         }
 
-        tmpls = common_chat_templates_init(model, params.chat_template);
+        tmpls = common_chat_templates_init(model, params.chat_template, "", "", common_chat_scan_params_from(params));
         use_jinja = params.use_jinja;
         chat_history.clear();
         LOG_INF("%s: chat template example:\n%s\n", __func__, common_chat_format_example(tmpls.get(), params.use_jinja, params.default_template_kwargs).c_str());
@@ -162,12 +162,14 @@ struct mtmd_cli_context {
         mtmd_context_params mparams = mtmd_context_params_default();
         mparams.use_gpu          = params.mmproj_use_gpu;
         mparams.device           = params.mmproj_device;
+        mparams.host_weights     = params.mmproj_host_weights;
         mparams.print_timings    = true;
         mparams.n_threads        = params.cpuparams.n_threads;
         mparams.flash_attn_type  = params.flash_attn_type;
         mparams.warmup           = params.warmup;
         mparams.image_min_tokens = params.image_min_tokens;
         mparams.image_max_tokens = params.image_max_tokens;
+        mparams.model_scan       = params.model_scan;
         {
             // non-causal models need the whole image in one ubatch
             const int n_ubatch = llama_n_ubatch(lctx);

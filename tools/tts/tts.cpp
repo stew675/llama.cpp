@@ -88,6 +88,7 @@ int main(int argc, char ** argv) {
     mtmd_context_params mtmd_params = mtmd_context_params_default();
     mtmd_params.use_gpu   = params.mmproj_use_gpu;
     mtmd_params.device    = params.mmproj_device;
+    mtmd_params.host_weights = params.mmproj_host_weights;
     mtmd_params.n_threads = params.cpuparams.n_threads;
     mtmd::context_ptr mctx(mtmd_init_from_file(params.mmproj.path.c_str(), model, mtmd_params));
     if (!mctx) {
@@ -135,7 +136,7 @@ int main(int argc, char ** argv) {
     }
 
     // a model with a "tts" chat template (e.g. LFM3-Audio) speaks the prompt rendered from it
-    auto tmpls = common_chat_templates_init(model, "");
+    auto tmpls = common_chat_templates_init(model, "", "", "", common_chat_scan_params_from(params));
     std::string prompt;
     try {
         prompt = common_chat_get_tts_prompt(tmpls.get(), params.prompt, params.tts_lang, params.tts_voice, [&](const std::string & word) {

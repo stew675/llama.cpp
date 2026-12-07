@@ -749,6 +749,9 @@ struct common_params {
     bool no_kv_offload     = false; // disable KV offloading
     bool warmup            = true;  // warmup run
     bool check_tensors     = false; // validate tensor data
+    bool        model_scan         = false; // scan model files for data their loader never reads (--model-scan)
+    bool        chat_template_scan = false; // scan a chat template for the commands it adds to the conversation (--chat-template-scan)
+    std::vector<std::string> chat_template_trust; // sha256 hex of chat templates the template scan skips (--chat-template-trust)
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
@@ -758,6 +761,13 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+
+    // `--kv-attendance-pool` (the `--kv-region-pool` spelling is kept as an alias): the ATTENDANCE POOL --
+    // the attention KV as an AUTHORITATIVE pinned host MIRROR plus a compact device pool of indexer pages
+    // that the sparse QSA decode arm resolves through.  0 = off, non-zero = on.  Only a qwen4exp trunk cache
+    // can take it (its decode read is the sparse QSA arm).  The pool's SIZE is derived from the model (one
+    // decode band of the indexer working set, `indexer_top_k x QSA_DECODE_BAND`), so a legacy numeric value
+    // is accepted for compatibility and ignored -- the size is not a user knob (TODO #313, closed r247).
     int32_t kv_region_pool = 0;
 
     // `--kv-window`: the RESIDENT WINDOW (block 15 Goal A) -- how much of the attention KV stays in VRAM, in
@@ -797,6 +807,7 @@ struct common_params {
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
+    bool mmproj_host_weights = false;           // keep the multimodal model's weights in host memory, compute on the GPU
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
