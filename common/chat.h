@@ -13,6 +13,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -397,10 +398,59 @@ struct common_chat_templates_deleter {
 
 typedef std::unique_ptr<struct common_chat_templates, common_chat_templates_deleter> common_chat_templates_ptr;
 
+// the chat template scan (block 0018, --chat-template-scan, off by default): a template is a Jinja program the runtime runs on
+// every request, so the scan looks for shell commands, downloads, decoders, script URLs, encoded blobs and Jinja sandbox
+// escapes in its source and in the text it renders around a few probe conversations, and for the text it adds only when a
+// message holds some words.
+//
+// The findings are GRADED, because the two halves are not equally strong evidence (issue #468): `refusing` holds what only a
+// payload needs (a command, a download, a decoder, a script URL, an encoded blob, a sandbox escape); `warning` holds the
+// heuristic half -- text that depends on the words of a message -- which agentic templates add on purpose (a retry hint after
+// a failed tool call, a soft switch such as '/no_think').
+//
+// Who supplied the template decides what refuses (the maintainer's call, 2026-12-10): a template that came with the MODEL
+// FILE refuses on either half, because the user never chose it and cannot see it (the threat model of PR #419); a template the
+// USER supplied with --chat-template / --chat-template-file refuses on `refusing` and only WARNS about `warning`.  The exact
+// bytes of a reviewed template skip the scan with --chat-template-trust <sha256> (LLAMA_ARG_CHAT_TEMPLATE_TRUST).
+struct common_chat_scan_findings {
+    std::vector<std::string> refusing; // a command, a download, a decoder, a script URL, an encoded blob, a sandbox escape
+    std::vector<std::string> warning;  // the template adds text when a message holds some words (heuristic)
+};
+
+enum common_chat_template_origin {
+    COMMON_CHAT_TEMPLATE_ORIGIN_MODEL, // the template came with the model file
+    COMMON_CHAT_TEMPLATE_ORIGIN_USER,  // --chat-template / --chat-template-file
+};
+
+struct common_chat_scan_params {
+    bool                        enabled = false;                         // --chat-template-scan (off by default)
+    common_chat_template_origin origin  = COMMON_CHAT_TEMPLATE_ORIGIN_MODEL;
+    std::vector<std::string>    trust;                                   // sha256 hex (lower case) of templates that skip the scan
+};
+
+// thrown when the scan refuses a template: a distinct type, so a caller adds its own advice only where it applies (the
+// --no-jinja advice for a template that fails to PARSE is wrong for one the scan refused)
+struct common_chat_scan_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 common_chat_templates_ptr common_chat_templates_init(const struct llama_model * model,
                                                      const std::string &        chat_template_override,
                                                      const std::string &        bos_token_override = "",
-                                                     const std::string &        eos_token_override = "");
+                                                     const std::string &        eos_token_override = "",
+                                                     const common_chat_scan_params & scan          = {});
+
+// the scan parameters a tool passes for a template it is about to build from its parsed parameters
+common_chat_scan_params common_chat_scan_params_from(const struct common_params & params);
+
+// the static half of the template scan: one line per finding in the template source (empty: none)
+std::vector<std::string> common_chat_template_scan_source(const std::string & src);
+
+// the sha256 of a template source (lower case hex): what --chat-template-trust pins and the scan's census line prints
+std::string common_chat_template_sha256(const std::string & src);
+
+// the whole scan of one template source and of the text `tmpls` renders around its probe conversations, graded
+common_chat_scan_findings common_chat_template_scan(const struct common_chat_templates * tmpls, const std::string & src);
 
 // override special tokens for testing
 void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
