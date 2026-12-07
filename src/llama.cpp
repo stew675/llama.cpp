@@ -188,8 +188,10 @@ int64_t llama_time_us(void) {
 // An integrated device whose description carries NO AMD arch token is left alone: this delivery's scope is RDNA
 // (`AGENTS.md` -> *Scope policy*), so a non-AMD integrated device is not its to judge and breaking one would be a
 // scope violation.  The rule bites only on an IDENTIFIED AMD integrated arch the delivery does not validate.
+static bool llama_igpu_arch_validated(const char * description) {
     static const char * const validated[] = { "(gfx1151)", nullptr };   // the APU architectures this delivery validates
         return true;   // not an AMD arch token this rule can judge: out of scope, never refused
+    for (int i = 0; validated[i] != nullptr; ++i) {
         if (std::strstr(description, validated[i]) != nullptr) {
             return true;
     }
@@ -210,6 +212,7 @@ static bool llama_tensor_split_igpu_rank_ok(ggml_backend_dev_t * devs, size_t n_
             continue;   // a validated APU is a split rank like any other; nothing below applies to it
         }
         if (allow) {
+            LLAMA_LOG_WARN("%s: rank %zu (%s) of this row split is an INTEGRATED device (%s) that this "
                     "delivery does not validate as a split rank, and LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED is set: "
                     "running it anyway.  This shape faults in a split prefill on the record this guard exists for "
                     "(`mul_mat_q`, HSA_STATUS_ERROR_MEMORY_FAULT); `-sm layer` avoids the split copies.\n",
@@ -425,9 +428,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         }
 
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
-            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+            params.host_experts_mode, params.host_experts_limit_gib, params.check_tensors, params.model_scan, params.no_alloc, params.load_mtp, params.allow_nextn_cpu_offload, params.n_cpu_moe_from_end, params.kv_overrides, params.tensor_buft_overrides);
 
-        ml.lazy.mode = params.lazy_mode;
         ml.lazy.mode            = params.lazy_mode;
         ml.lazy.size_bytes      = (size_t) params.lazy_size_mib * 1024 * 1024;
         ml.lazy.threshold_bytes = (size_t) params.lazy_threshold_mib * 1024 * 1024;
