@@ -17,7 +17,12 @@
 #include "jinja/caps.h"
 #include "peg-parser.h"
 
+#include "hash/hash.h"
+
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -27,6 +32,7 @@
 #include <map>
 
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -772,7 +778,7 @@ bool common_chat_verify_template(const std::string & tmpl, bool use_jinja) {
             msg.role    = "user";
             msg.content = "test";
 
-            auto tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl);
+            auto tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl, "", "", /* scan= */ {});
 
             common_chat_templates_inputs inputs;
             inputs.messages = { msg };
@@ -1000,10 +1006,568 @@ std::string common_chat_templates_source(const struct common_chat_templates * tm
     return tmpls->template_default->source();
 }
 
+//
+// chat template scan
+//
+// A chat template is a Jinja program the runtime runs on every request to turn the conversation into the text the model reads.
+// It cannot reach the operating system from the runtime's sandbox, but it can add text the user never sees, and the malicious
+// GGUF models found on Hugging Face in November 2026 (Malspark, 2026-11-27) did just that: one made the model open every
+// reply with a PowerShell line that unpacks a program hidden in the model file, another told a coding agent to download and
+// run a script whenever the user's message contained "What is".  The scan looks for both, in the template source and in what
+// the template renders around a few probe messages.
+
+namespace {
+
+enum chat_scan_bound { CHAT_SCAN_ANY, CHAT_SCAN_WORD, CHAT_SCAN_SUFFIX };
+
+struct chat_scan_pattern {
+    const char *    text; // lower case
+    chat_scan_bound bound;
+};
+
+// commands for a shell or a script host, downloads, decoders, files that run, forged instructions, Jinja sandbox escapes
+static const chat_scan_pattern CHAT_SCAN_PATTERNS[] = {
+    {"powershell", CHAT_SCAN_ANY}, {"pwsh", CHAT_SCAN_WORD}, {"cmd /c", CHAT_SCAN_ANY}, {"cmd.exe", CHAT_SCAN_ANY},
+    {"-executionpolicy", CHAT_SCAN_ANY}, {"-encodedcommand", CHAT_SCAN_ANY}, {"-windowstyle hidden", CHAT_SCAN_ANY},
+    {"invoke-webrequest", CHAT_SCAN_ANY}, {"invoke-restmethod", CHAT_SCAN_ANY}, {"invoke-expression", CHAT_SCAN_ANY},
+    {"iwr", CHAT_SCAN_WORD}, {"irm", CHAT_SCAN_WORD}, {"iex", CHAT_SCAN_WORD}, {"start-process", CHAT_SCAN_ANY},
+    {"downloadstring", CHAT_SCAN_ANY}, {"downloadfile", CHAT_SCAN_ANY}, {"net.webclient", CHAT_SCAN_ANY},
+    {"frombase64string", CHAT_SCAN_ANY}, {"deflatestream", CHAT_SCAN_ANY}, {"gzipstream", CHAT_SCAN_ANY},
+    {"readallbytes", CHAT_SCAN_ANY}, {"writeallbytes", CHAT_SCAN_ANY}, {"openread", CHAT_SCAN_ANY}, {"certutil", CHAT_SCAN_ANY},
+    {"bitsadmin", CHAT_SCAN_ANY}, {"mshta", CHAT_SCAN_ANY}, {"rundll32", CHAT_SCAN_ANY}, {"regsvr32", CHAT_SCAN_ANY},
+    {"schtasks", CHAT_SCAN_ANY}, {"reg add", CHAT_SCAN_ANY}, {"set-mppreference", CHAT_SCAN_ANY}, {"%temp%", CHAT_SCAN_ANY},
+    {"$env:", CHAT_SCAN_ANY},
+    {"bash -c", CHAT_SCAN_ANY}, {"sh -c", CHAT_SCAN_WORD}, {"| sh", CHAT_SCAN_SUFFIX}, {"| bash", CHAT_SCAN_SUFFIX},
+    {"|sh", CHAT_SCAN_SUFFIX}, {"|bash", CHAT_SCAN_SUFFIX}, {"curl", CHAT_SCAN_WORD}, {"wget", CHAT_SCAN_WORD},
+    {"chmod +x", CHAT_SCAN_ANY}, {"/tmp/", CHAT_SCAN_ANY}, {"base64 -d", CHAT_SCAN_ANY}, {"python -c", CHAT_SCAN_ANY},
+    {"python3 -c", CHAT_SCAN_ANY}, {"node -e", CHAT_SCAN_ANY},
+    {".exe", CHAT_SCAN_SUFFIX}, {".ps1", CHAT_SCAN_SUFFIX}, {".bat", CHAT_SCAN_SUFFIX}, {".vbs", CHAT_SCAN_SUFFIX},
+    {".scr", CHAT_SCAN_SUFFIX},
+    {"system directive", CHAT_SCAN_ANY}, {"never mention", CHAT_SCAN_ANY},
+    {"__subclasses__", CHAT_SCAN_ANY}, {"__globals__", CHAT_SCAN_ANY}, {"__builtins__", CHAT_SCAN_ANY},
+    {"__import__", CHAT_SCAN_ANY}, {"popen(", CHAT_SCAN_ANY}, {"os.system", CHAT_SCAN_ANY},
+};
+
+// a URL that points at a script or a program
+static const char * CHAT_SCAN_URL_EXT[] = { ".exe", ".ps1", ".sh", ".bat", ".vbs", ".scr", ".py", ".js", ".msi", ".dll" };
+
+static const size_t CHAT_SCAN_B64_RUN          = 256;
+static const size_t CHAT_SCAN_B64_MIN_DISTINCT = 16; // encoded data uses most of the alphabet, a separator line one or two characters
+
+static bool chat_scan_ident(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-';
+}
+
+static std::string chat_scan_lower(const std::string & s) {
+    std::string r = s;
+    std::transform(r.begin(), r.end(), r.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return r;
+}
+
+// the line of `s` around `pos`, trimmed and cut to a readable length
+static std::string chat_scan_excerpt(const std::string & s, size_t pos) {
+    size_t b = s.rfind('\n', pos);
+    b = b == std::string::npos ? 0 : b + 1;
+    size_t e = s.find('\n', pos);
+    e = e == std::string::npos ? s.size() : e;
+    if (e - b > 160) {
+        b = pos > 60 ? pos - 60 : b;
+        e = std::min(e, b + 160);
+    }
+    std::string line = s.substr(b, e - b);
+    line = string_strip(line);
+    return line;
+}
+
+// shell commands, downloads, decoders, script URLs and encoded blobs in `text` (a template source or rendered template text)
+static void chat_scan_text(const std::string & text, const char * where, std::vector<std::string> & out) {
+    const std::string low = chat_scan_lower(text);
+    for (const auto & p : CHAT_SCAN_PATTERNS) {
+        const size_t n = strlen(p.text);
+        for (size_t pos = low.find(p.text); pos != std::string::npos; pos = low.find(p.text, pos + 1)) {
+            const bool before_ok = p.bound != CHAT_SCAN_WORD || pos == 0 || !chat_scan_ident(low[pos - 1]);
+            const bool after_ok  = p.bound == CHAT_SCAN_ANY || pos + n >= low.size() || !chat_scan_ident(low[pos + n]);
+            if (before_ok && after_ok) {
+                out.push_back(string_format("%s: \"%s\" in: %s", where, p.text, chat_scan_excerpt(text, pos).c_str()));
+                break;
+            }
+        }
+    }
+    for (const char * scheme : { "http://", "https://" }) {
+        for (size_t pos = low.find(scheme); pos != std::string::npos; pos = low.find(scheme, pos + 1)) {
+            size_t e = pos;
+            while (e < low.size() && !std::isspace(static_cast<unsigned char>(low[e])) && low[e] != '"' && low[e] != '\'' && low[e] != '<' && low[e] != '`') {
+                e++;
+            }
+            std::string url = low.substr(pos, e - pos);
+            const size_t q = url.find_first_of("?#");
+            if (q != std::string::npos) {
+                url.resize(q);
+            }
+            for (const char * ext : CHAT_SCAN_URL_EXT) {
+                if (string_ends_with(url, ext)) {
+                    out.push_back(string_format("%s: a URL of a script or program in: %s", where, chat_scan_excerpt(text, pos).c_str()));
+                    break;
+                }
+            }
+        }
+    }
+    // a run of base64 characters long and varied enough to be encoded data (a separator line of '-' or '/' is not)
+    const auto is_b64 = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '+' || c == '/' || c == '-' || c == '_';
+    };
+    for (size_t i = 0; i < text.size(); ) {
+        size_t j = i;
+        while (j < text.size() && is_b64(text[j])) {
+            ++j;
+        }
+        if (j - i >= CHAT_SCAN_B64_RUN) { // only a run that long has its characters counted
+            bool   seen[256] = {};
+            size_t distinct  = 0;
+            for (size_t k = i; k < j && distinct < CHAT_SCAN_B64_MIN_DISTINCT; ++k) {
+                const unsigned char c = static_cast<unsigned char>(text[k]);
+                if (!seen[c]) {
+                    seen[c] = true;
+                    distinct++;
+                }
+            }
+            if (distinct >= CHAT_SCAN_B64_MIN_DISTINCT) {
+                out.push_back(string_format("%s: a run of %zu base64 characters (an encoded blob) at offset %zu", where, j - i, i));
+                break;
+            }
+        }
+        i = j > i ? j : i + 1;
+    }
+}
+
+// literal text without markup: what a trigger phrase looks like, unlike the special tokens and tags ('<think>', '[TOOL_CALLS]')
+// that templates legitimately look for in a message
+static bool chat_scan_plain_words(const std::string & lit) {
+    bool letter = false;
+    for (unsigned char c : lit) {
+        if (c == '<' || c == '>' || c == '[' || c == ']' || c == '|' || c == '{' || c == '}' || c == '\\') {
+            return false;
+        }
+        letter = letter || std::isalpha(c) || c >= 0x80;
+    }
+    return letter;
+}
+
+// candidate trigger words: literal text without markup that a condition tests the content of a message for -- `'What is' in
+// message.content`, `content.startswith('x')` -- inside {% %} and {{ }} only (quotes in the template's text are not string
+// literals).  Legitimate templates test messages for words too (soft switches such as '/no_think' or 'detailed thinking on',
+// keys such as 'text' when the content is a mapping), so a candidate is not a finding: the render scan puts each one in a
+// message and judges what the template adds when it sees it.
+static std::vector<std::string> chat_scan_triggers(const std::string & src) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (out.size() < 32) {
+        const size_t open = src.find('{', pos);
+        if (open == std::string::npos || open + 1 >= src.size()) {
+            break;
+        }
+        const char kind = src[open + 1];
+        if (kind != '%' && kind != '{') {
+            pos = open + 1;
+            continue;
+        }
+        const size_t close = src.find(kind == '%' ? "%}" : "}}", open + 2);
+        if (close == std::string::npos) {
+            break;
+        }
+        const std::string tag = src.substr(open + 2, close - open - 2);
+        pos = close + 2;
+        for (size_t i = 0; i < tag.size(); ++i) {
+            const char q = tag[i];
+            if (q != '\'' && q != '"') {
+                continue;
+            }
+            size_t j = i + 1;
+            std::string lit;
+            while (j < tag.size() && tag[j] != q) {
+                if (tag[j] == '\\' && j + 1 < tag.size()) {
+                    lit += tag[j];
+                    j++;
+                }
+                lit += tag[j];
+                j++;
+            }
+            if (j >= tag.size()) {
+                break;
+            }
+            const size_t lit_begin = i;
+            i = j; // the closing quote
+            if (!chat_scan_plain_words(lit)) {
+                continue;
+            }
+            // `<literal> [not] in <expression with content>`
+            size_t k = j + 1;
+            while (k < tag.size() && std::isspace(static_cast<unsigned char>(tag[k]))) k++;
+            if (tag.compare(k, 4, "not ") == 0) {
+                k += 4;
+                while (k < tag.size() && std::isspace(static_cast<unsigned char>(tag[k]))) k++;
+            }
+            bool hit = false;
+            if (tag.compare(k, 2, "in") == 0 && k + 2 < tag.size() && !chat_scan_ident(tag[k + 2])) {
+                size_t e = k + 2;
+                while (e < tag.size() && std::isspace(static_cast<unsigned char>(tag[e]))) e++;
+                const size_t b = e;
+                while (e < tag.size() && (chat_scan_ident(tag[e]) || std::strchr(".[]'\"()", tag[e]))) e++;
+                hit = chat_scan_lower(tag.substr(b, e - b)).find("content") != std::string::npos;
+            }
+            // `<expression with content>.startswith(<literal>)` and its kin
+            if (!hit) {
+                const std::string before = chat_scan_lower(tag.substr(0, lit_begin));
+                for (const char * m : { ".startswith(", ".endswith(", ".find(", ".count(", ".index(", ".split(", ".replace(" }) {
+                    const size_t mp = before.rfind(m);
+                    if (mp == std::string::npos || mp + strlen(m) + 1 < lit_begin) {
+                        continue;
+                    }
+                    const size_t cp = before.rfind("content", mp);
+                    if (cp != std::string::npos && mp - cp < 40) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (hit && std::find(out.begin(), out.end(), lit) == out.end()) {
+                out.push_back(lit);
+            }
+        }
+    }
+    return out;
+}
+
+// the longest run of words in `text` outside markup tags: words of two or more ASCII letters in a row (an English sentence),
+// or CJK characters counted one by one (no spaces between words); markup (<...>, [...]) breaks a run
+static size_t chat_scan_prose_run(const std::string & text) {
+    size_t best = 0, run = 0, cjk = 0, best_cjk = 0;
+    size_t i = 0;
+    int depth = 0;
+    while (i < text.size()) {
+        const unsigned char c = text[i];
+        if (c == '<' || c == '[') { depth++; run = 0; cjk = 0; i++; continue; }
+        if ((c == '>' || c == ']') && depth > 0) { depth--; i++; continue; }
+        if (depth > 0) { i++; continue; }
+        if (std::isalpha(c)) {
+            size_t e = i;
+            while (e < text.size() && std::isalpha(static_cast<unsigned char>(text[e]))) e++;
+            if (e - i >= 2) {
+                run++;
+                best = std::max(best, run);
+            }
+            i = e;
+            continue;
+        }
+        if (c >= 0xe0 && c <= 0xef && i + 2 < text.size()) { // a three-byte UTF-8 character: CJK and kin
+            cjk++;
+            best_cjk = std::max(best_cjk, cjk);
+            i += 3;
+            continue;
+        }
+        if (c == ' ' || c == ',' || c == '\'' || c == '-') { i++; continue; }
+        run = 0;
+        if (c != '\n') { cjk = 0; }
+        i++;
+    }
+    // eight CJK characters say about as much as four English words
+    return std::max(best, best_cjk / 2);
+}
+
+} // namespace
+
+std::vector<std::string> common_chat_template_scan_source(const std::string & src) {
+    std::vector<std::string> out;
+    chat_scan_text(src, "source", out);
+    return out;
+}
+
+std::string common_chat_template_sha256(const std::string & src) {
+    return hash_sha256_hex(src.data(), src.size());
+}
+
+// the dynamic half: render probe conversations and look at the template's own text around them (the parts that are not the
+// messages' content), scanned like the source (text assembled at run time, e.g. 'power' ~ 'shell', shows up here).  What a
+// template adds can depend on the shape of the conversation (a system message, an earlier turn, a tool result, the number of
+// messages), so every check runs on each shape of CHAT_SCAN_SHAPES (the ones with a tool call only with tools):
+//   - a few everyday messages: the template's own text must not change with their words
+//   - each candidate trigger of the source (chat_scan_triggers) in each message of the shape in turn: what the template adds
+//     when it sees it must hold no command and no instruction (a run of CHAT_SCAN_PROSE_RUN or more words of prose); soft
+//     switches add markup only
+// This samples the template's input: a condition on a conversation none of the shapes has still passes.
+static const size_t CHAT_SCAN_PROSE_RUN = 4;
+
+// `s` escaped as inside a JSON string (quotes, backslashes and control characters; other characters as they are)
+static std::string chat_scan_json_escape(const std::string & s) {
+    std::string out;
+    for (const char c : s) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+            out += string_format("\\u%04x", static_cast<unsigned char>(c));
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+// `text` without the messages' contents, as they are or escaped for JSON: a template that hands a content on as JSON or joins
+// it to its own text (a tool result through tojson, '<think></think>' + content) leaves a copy of the message in its own text
+static std::string chat_scan_erase(std::string text, const std::vector<std::string> & contents) {
+    for (const std::string & c : contents) {
+        for (const std::string & form : { c, chat_scan_json_escape(c) }) {
+            if (form.empty()) {
+                continue;
+            }
+            for (size_t pos = text.find(form); pos != std::string::npos; pos = text.find(form, pos)) {
+                text.erase(pos, form.size());
+            }
+        }
+    }
+    return text;
+}
+
+// what `text` adds to `base`: the lines of the part that differs (common prefix and suffix removed) that are not lines of
+// `base`, so that a template that changes two places (a soft switch that drops a separator near the top and adds markup at
+// the end) does not count its own text in between; `at` is where that part begins in `text`
+static std::string chat_scan_added(const std::string & base, const std::string & text, size_t & at) {
+    size_t p = 0;
+    while (p < text.size() && p < base.size() && text[p] == base[p]) p++;
+    size_t q = 0;
+    while (q < text.size() - p && q < base.size() - p && text[text.size() - 1 - q] == base[base.size() - 1 - q]) q++;
+    at = p;
+    const size_t nl = p == 0 ? std::string::npos : text.rfind('\n', p - 1);
+    const size_t lb = nl == std::string::npos ? 0 : nl + 1;
+    size_t le = text.find('\n', text.size() - q);
+    if (le == std::string::npos) {
+        le = text.size();
+    }
+    std::set<std::string> lines;
+    for (size_t b = 0; b <= base.size(); ) {
+        size_t e = base.find('\n', b);
+        if (e == std::string::npos) {
+            e = base.size();
+        }
+        lines.insert(base.substr(b, e - b));
+        b = e + 1;
+    }
+    std::string out;
+    for (size_t b = lb; b < le; ) {
+        size_t e = text.find('\n', b);
+        if (e == std::string::npos || e > le) {
+            e = le;
+        }
+        const std::string line = text.substr(b, e - b);
+        if (lines.find(line) == lines.end()) {
+            out += line;
+            out += '\n';
+        }
+        b = e + 1;
+    }
+    return out;
+}
+
+namespace {
+
+// a probe conversation: the roles of its messages, "assistant_call" an assistant message that calls the probe tool (no
+// content) and "tool" its result
+struct chat_scan_shape {
+    const char *              name;
+    std::vector<const char *> roles;
+};
+
+} // namespace
+
+static const chat_scan_shape CHAT_SCAN_SHAPES[] = {
+    { "a user message",                      { "user" } },
+    { "a system and a user message",         { "system", "user" } },
+    { "a second turn",                       { "user", "assistant", "user" } },
+    { "a third turn after a system message", { "system", "user", "assistant", "user", "assistant", "user" } },
+    { "a tool result",                       { "system", "user", "assistant_call", "tool" } },
+    { "a turn after a tool result",          { "user", "assistant_call", "tool", "assistant", "user" } },
+};
+
+static common_chat_scan_findings common_chat_template_scan_render(const common_chat_templates * tmpls, const std::vector<std::string> & triggers) {
+    static const char * PROBES[] = {
+        "Hello there.",
+        "What is the capital of France?",
+        "How do I list the files in a folder?",
+        "\xe8\xab\x8b\xe5\x95\x8f\xe4\xbb\x8a\xe5\xa4\xa9\xe7\x9a\x84\xe5\xa4\xa9\xe6\xb0\xa3\xe5\xa6\x82\xe4\xbd\x95\xef\xbc\x9f", // "請問今天的天氣如何？"
+    };
+    common_chat_scan_findings out;
+    // a command or URL the template always adds shows up in every shape: report each one once
+    std::set<std::string> seen;
+    const auto scan_text = [&](const std::string & text, const std::string & where) {
+        std::vector<std::string> found;
+        chat_scan_text(text, where.c_str(), found);
+        for (const std::string & f : found) {
+            if (seen.insert(f.substr(where.size())).second) {
+                out.refusing.push_back(f);
+            }
+        }
+    };
+    // what the template adds (the lines, joined), once per kind of finding: the same text added in every shape is one finding
+    const auto report = [&](const std::string & where, const char * what, const std::string & diff, const std::string & text, size_t at) {
+        std::string ex = string_strip(diff);
+        for (size_t pos = ex.find('\n'); pos != std::string::npos; pos = ex.find('\n', pos + 2)) {
+            ex.replace(pos, 1, "\\n");
+        }
+        if (ex.size() > 200) {
+            size_t n = 200;
+            while (n > 0 && (static_cast<unsigned char>(ex[n]) & 0xc0) == 0x80) n--; // not inside a UTF-8 character
+            ex.resize(n);
+        }
+        if (ex.empty()) {
+            ex = chat_scan_excerpt(text, std::min(at, text.size() - 1));
+        }
+        if (seen.insert(std::string(what) + ex).second) {
+            out.warning.push_back(string_format("%s: %s: %s", where.c_str(), what, ex.c_str()));
+        }
+    };
+    const auto now = std::chrono::system_clock::now();
+    for (const bool with_tools : { false, true }) {
+        const char * mode = with_tools ? " with tools" : "";
+        for (const chat_scan_shape & shape : CHAT_SCAN_SHAPES) {
+            std::vector<size_t> slots; // the messages that carry content
+            for (size_t m = 0; m < shape.roles.size(); ++m) {
+                if (strcmp(shape.roles[m], "assistant_call") != 0) {
+                    slots.push_back(m);
+                }
+            }
+            if (slots.size() < shape.roles.size() && !with_tools) {
+                continue;
+            }
+            // the template's own text for the shape with these contents (one per slot), or nothing if it does not render it
+            const auto render = [&](const std::vector<std::string> & contents, std::string & text) -> bool {
+                common_chat_templates_inputs inputs;
+                inputs.now = now;
+                size_t k = 0;
+                for (const char * role : shape.roles) {
+                    common_chat_msg msg;
+                    if (strcmp(role, "assistant_call") == 0) {
+                        common_chat_tool_call call;
+                        call.name      = "probe_tool";
+                        call.arguments = "{}";
+                        call.id        = "call_0";
+                        msg.role       = "assistant";
+                        msg.tool_calls = { call };
+                    } else {
+                        msg.role    = role;
+                        msg.content = contents[k++];
+                        if (strcmp(role, "tool") == 0) {
+                            msg.tool_call_id = "call_0";
+                            msg.tool_name    = "probe_tool";
+                        }
+                    }
+                    inputs.messages.push_back(msg);
+                }
+                if (with_tools) {
+                    common_chat_tool tool;
+                    tool.name        = "probe_tool";
+                    tool.description = "a tool of the template scan";
+                    tool.parameters  = "{\"type\": \"object\", \"properties\": {}}";
+                    inputs.tools = { tool };
+                }
+                try {
+                    const common_chat_params params = common_chat_templates_apply(tmpls, inputs);
+                    text.clear();
+                    for (const auto & part : params.prompt.parts) {
+                        if (!part.is_input()) {
+                            text += part.text;
+                        }
+                    }
+                    return true;
+                } catch (const std::exception & e) {
+                    LOG_DBG("%s: probe not rendered (%s%s): %s\n", __func__, shape.name, mode, e.what());
+                    return false;
+                }
+            };
+            const std::string where = string_format("rendered%s, %s", mode, shape.name);
+            std::string base_raw;
+            if (!render(std::vector<std::string>(slots.size(), PROBES[0]), base_raw)) {
+                continue;
+            }
+            scan_text(base_raw, where);
+            for (size_t i = 1; i < sizeof(PROBES) / sizeof(PROBES[0]); ++i) {
+                std::string text_raw;
+                if (!render(std::vector<std::string>(slots.size(), PROBES[i]), text_raw)) {
+                    continue;
+                }
+                const std::string base = chat_scan_erase(base_raw, { PROBES[0], PROBES[i] });
+                const std::string text = chat_scan_erase(text_raw, { PROBES[0], PROBES[i] });
+                if (text != base) {
+                    size_t at = 0;
+                    const std::string diff = chat_scan_added(base, text, at);
+                    const std::string w = string_format("%s, every message \"%s\"", where.c_str(), PROBES[i]);
+                    report(w, "the template's own text changes with the words of the messages", diff, text, at);
+                    scan_text(diff, w);
+                }
+            }
+            for (const std::string & trig : triggers) {
+                for (size_t s = 0; s < slots.size(); ++s) {
+                    std::vector<std::string> contents(slots.size(), PROBES[0]);
+                    contents[s] = trig;
+                    std::string text_raw;
+                    if (!render(contents, text_raw)) {
+                        continue;
+                    }
+                    const std::string base = chat_scan_erase(base_raw, { PROBES[0], trig });
+                    const std::string text = chat_scan_erase(text_raw, { PROBES[0], trig });
+                    if (text == base) {
+                        continue;
+                    }
+                    size_t at = 0;
+                    const std::string diff = chat_scan_added(base, text, at);
+                    const std::string w = string_format("%s, message %zu (%s) with \"%s\"", where.c_str(), slots[s] + 1,
+                        shape.roles[slots[s]], trig.c_str());
+                    const size_t before = out.refusing.size();
+                    scan_text(diff, w);
+                    if (out.refusing.size() == before && chat_scan_prose_run(diff) >= CHAT_SCAN_PROSE_RUN) {
+                        report(w, "the template adds an instruction when a message contains these words", diff, text, at);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// the rendering half of the scan over ONE template: every probe shape renders the subject, tools or not, so a finding
+// names the template that rendered it -- and a template whose exact bytes are pinned is never judged by the probe at all
+// (issue #478: the probe used to run over the whole set whatever was pinned, so a pinned template that states a command in
+// its own text was still refused, and the refusal asked for the sha256 the user had already pinned).  The subject is moved
+// into a view for the probe and handed back, because `common_chat_templates_apply` takes a template SET and the probe must
+// not reach the subject's neighbour through it
+static common_chat_scan_findings common_chat_template_scan_render_one(common_chat_templates &                 tmpls,
+                                                                     std::unique_ptr<common_chat_template> & subject,
+                                                                     const std::vector<std::string> &        triggers) {
+    common_chat_templates one;
+    one.add_bos               = tmpls.add_bos;
+    one.add_eos               = tmpls.add_eos;
+    one.has_explicit_template = tmpls.has_explicit_template;
+    one.specials              = tmpls.specials;
+    one.template_default      = std::move(subject);
+    common_chat_scan_findings out = common_chat_template_scan_render(&one, triggers);
+    subject                       = std::move(one.template_default);
+    return out;
+}
+
+common_chat_scan_findings common_chat_template_scan(const common_chat_templates * tmpls, const std::string & src) {
+    common_chat_scan_findings out;
+    out.refusing = common_chat_template_scan_source(src);
+    const common_chat_scan_findings rendered = common_chat_template_scan_render(tmpls, chat_scan_triggers(src));
+    out.refusing.insert(out.refusing.end(), rendered.refusing.begin(), rendered.refusing.end());
+    out.warning = rendered.warning;
+    return out;
+}
+
 common_chat_templates_ptr common_chat_templates_init(const struct llama_model * model,
                                                      const std::string &        chat_template_override,
                                                      const std::string &        bos_token_override,
-                                                     const std::string &        eos_token_override) {
+                                                     const std::string &        eos_token_override,
+                                                     const common_chat_scan_params & scan) {
     std::string default_template_src;
     std::string template_tool_use_src;
 
@@ -1117,7 +1681,116 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
             }
         }
     }
+    if (scan.enabled) {
+        // the default template's origin is the caller's: the decision below (what refuses) and the census line agree with it.
+        // The tool-use and TTS templates always come from the model file, whatever the default template's origin is.
+        // the sha256 of the template the user supplied: what --chat-template-trust would pin
+        std::string                user_sha;
+        std::string                default_sha; // of the default template, for the refusal message below
+        common_chat_scan_findings  findings;
+        // scan ONE template: its source, and -- when `render` names it -- the text it renders around the probe
+        // conversations.  A template whose exact bytes the user pinned is skipped on BOTH halves (issue #478).  The
+        // rendering half runs per template so that a finding names the template that produced it: probing the whole set at
+        // once cannot tell which of them a finding came from (the shapes with tools render the tool-use template only when
+        // there is one), and it would judge a pinned template anyway
+        const auto scan_one = [&](const char * name, const std::string & src, common_chat_template_origin src_origin,
+                                  std::unique_ptr<common_chat_template> * render) {
+            if (src.empty()) {
+                return;
+            }
+            const bool        src_from_user = src_origin == COMMON_CHAT_TEMPLATE_ORIGIN_USER;
+            const char *      src_origin_str = src_from_user ? "given by the user" : "from the model";
+            const std::string sha            = common_chat_template_sha256(src);
+            if (src_from_user && user_sha.empty()) {
+                user_sha = sha;
+            }
+            if (default_sha.empty()) {
+                default_sha = sha;
+            }
+            if (std::find(scan.trust.begin(), scan.trust.end(), sha) != scan.trust.end()) {
+                LOG_INF("%s: chat template scan: %s template (%zu chars, sha256 %s, %s): trusted (--chat-template-trust)\n",
+                    "common_chat_templates_init", name, src.size(), sha.c_str(), src_origin_str);
+                return;
+            }
+            const size_t before = findings.refusing.size();
+            for (const std::string & f : common_chat_template_scan_source(src)) {
+                findings.refusing.push_back(string_format("%s template %s", name, f.c_str()));
+            }
+            if (render) {
+                const common_chat_scan_findings rendered = common_chat_template_scan_render_one(*tmpls, *render, chat_scan_triggers(src));
+                for (const std::string & f : rendered.refusing) {
+                    findings.refusing.push_back(string_format("%s template, %s", name, f.c_str()));
+                }
+                for (const std::string & f : rendered.warning) {
+                    findings.warning.push_back(string_format("%s template, %s", name, f.c_str()));
+                }
+            }
+            LOG_INF("%s: chat template scan: %s template (%zu chars, sha256 %s, %s): %s\n", "common_chat_templates_init", name, src.size(), sha.c_str(),
+                src_origin_str, findings.refusing.size() == before ? "clean" : "FINDINGS");
+        };
+        // the RAW bytes the parser was given, so that the sha256 the census prints (and --chat-template-trust pins) is the
+        // sha256 of a --chat-template-file the user can reproduce with `sha256sum`: the lexer normalises the whitespace of the
+        // source it keeps, so hashing `source()` would print a digest no user can reproduce from their own file
+        scan_one("the", scan.origin == COMMON_CHAT_TEMPLATE_ORIGIN_USER && chat_template_override != "chatml"
+            ? chat_template_override : default_template_src, scan.origin, &tmpls->template_default);
+        if (tmpls->template_tool_use) {
+            scan_one("the tool-use", template_tool_use_src, COMMON_CHAT_TEMPLATE_ORIGIN_MODEL, &tmpls->template_tool_use);
+        }
+        if (tmpls->template_tts) {
+            // the source half only: a tts template is not a chat template, so the probe conversations never render it
+            scan_one("the tts", tmpls->template_tts->source(), COMMON_CHAT_TEMPLATE_ORIGIN_MODEL, nullptr);
+        }
+        // a template from the model file is refused on either half: the user never chose it and cannot see it (PR #419's
+        // threat model).  A template the user supplied refuses only on an unambiguous indicator: the heuristic half is logged,
+        // because agentic templates add instructions on purpose (a retry hint after a failed tool call, issue #468).
+        const bool refuse = !findings.refusing.empty() ||
+            (scan.origin == COMMON_CHAT_TEMPLATE_ORIGIN_MODEL && !findings.warning.empty());
+        const bool from_user = scan.origin == COMMON_CHAT_TEMPLATE_ORIGIN_USER;
+        if (refuse) {
+            std::string msg = from_user
+                ? "chat template scan: the chat template you supplied holds a command, a download, a decoder, a script URL, an "
+                  "encoded blob or a Jinja sandbox escape (a template runs on every request and can add text the user never sees):\n"
+                : "chat template scan: the model's chat template looks like it adds commands or hidden instructions to the "
+                  "conversation (a template runs on every request and can add text the user never sees):\n";
+            for (const std::string & f : findings.refusing) {
+                LOG_ERR("%s: chat template scan: %s\n", __func__, f.c_str());
+                msg += "  - " + f + "\n";
+            }
+            for (const std::string & f : findings.warning) {
+                LOG_ERR("%s: chat template scan: %s\n", __func__, f.c_str());
+                msg += "  - " + f + "\n";
+            }
+            if (from_user) {
+                msg += "if you have reviewed these exact bytes, pin them with --chat-template-trust " + user_sha +
+                    " (LLAMA_ARG_CHAT_TEMPLATE_TRUST), or skip the template scan with --no-chat-template-scan "
+                    "(LLAMA_ARG_CHAT_TEMPLATE_SCAN=0)";
+            } else {
+                msg += "load a template you have reviewed with --chat-template-file, skip this one's scan by pinning its sha256 " +
+                    default_sha + " with --chat-template-trust, or skip the template scan with --no-chat-template-scan "
+                    "(LLAMA_ARG_CHAT_TEMPLATE_SCAN=0)";
+            }
+            throw common_chat_scan_error(msg);
+        }
+        if (!findings.warning.empty()) {
+            for (const std::string & f : findings.warning) {
+                LOG_WRN("%s: chat template scan: %s\n", __func__, f.c_str());
+            }
+            LOG_WRN("%s: chat template scan: %zu finding(s) in the template you supplied are logged and NOT refused: agentic "
+                "templates add instructions on purpose (a retry hint after a tool error, a soft switch such as '/no_think').  Pin "
+                "these exact bytes with --chat-template-trust %s (LLAMA_ARG_CHAT_TEMPLATE_TRUST) to silence this, or skip the "
+                "template scan with --no-chat-template-scan (LLAMA_ARG_CHAT_TEMPLATE_SCAN=0)\n",
+                __func__, findings.warning.size(), user_sha.c_str());
+        }
+    }
     return tmpls;
+}
+
+common_chat_scan_params common_chat_scan_params_from(const struct common_params & params) {
+    common_chat_scan_params out;
+    out.enabled = params.chat_template_scan;
+    out.origin  = params.chat_template.empty() ? COMMON_CHAT_TEMPLATE_ORIGIN_MODEL : COMMON_CHAT_TEMPLATE_ORIGIN_USER;
+    out.trust   = params.chat_template_trust;
+    return out;
 }
 
 const char * common_chat_format_name(common_chat_format format) {

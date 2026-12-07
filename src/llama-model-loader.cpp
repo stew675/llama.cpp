@@ -597,6 +597,24 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
 
 
+// the scan of a GGUF for data that loaders never read (gguf_init_from_file_scan: non-zero bytes after the data section,
+// non-zero padding, metadata carrying an encoded payload), the hiding places of the malicious GGUF models found on Hugging Face
+// in November 2026; with llama_model_params::model_scan (--model-scan) a file with any of them fails to load
+static void llama_model_scan_check(const gguf_context * ctx, const char * what) {
+    const int64_t n = gguf_get_scan_findings(ctx);
+    const std::string text = gguf_get_scan_report(ctx);
+    const size_t eol = text.find('\n');
+    const std::string summary  = eol == std::string::npos ? text : text.substr(0, eol);
+    const std::string findings = eol == std::string::npos ? std::string() : text.substr(eol + 1);
+    if (n == 0) {
+        LLAMA_LOG_INFO("%s: model scan: %s: no hidden data (%s)\n", __func__, what, summary.c_str());
+        return;
+    }
+    LLAMA_LOG_ERROR("%s: model scan: %s: %" PRId64 " finding(s) (%s):\n%s", __func__, what, n, summary.c_str(), findings.c_str());
+    throw std::runtime_error(format("model scan: %s holds data that loaders never read, a known way to hide a payload in a "
+        "model file:\n%sif you trust this file, --no-model-scan (LLAMA_ARG_MODEL_SCAN=0) loads it anyway", what, findings.c_str()));
+}
+
 llama_model_loader::llama_model_loader(
         struct gguf_context * meta,
         llama_model_set_tensor_data_t set_tensor_data,
@@ -608,6 +626,7 @@ llama_model_loader::llama_model_loader(
         llama_host_experts_mode host_experts_mode,
         int64_t host_experts_limit_gib,
         bool check_tensors,
+        bool scan_files,
         bool no_alloc,
         bool load_mtp,
         bool allow_nextn_cpu_offload,
@@ -694,10 +713,13 @@ llama_model_loader::llama_model_loader(
             /*.ctx      = */ &ctx,
         };
 
-        metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));
+        metadata_ptr.reset(scan_files ? gguf_init_from_file_scan(fname.c_str(), params) : gguf_init_from_file(fname.c_str(), params));
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
             throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
+        }
+        if (scan_files) {
+            llama_model_scan_check(metadata, fname.c_str());
         }
 
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
@@ -798,10 +820,13 @@ llama_model_loader::llama_model_loader(
                 /*.no_alloc = */ true,
                 /*.ctx      = */ &ctx,
             };
-            gguf_context_ptr ctx_gguf { gguf_init_from_file(fname_split, split_params) };
+            gguf_context_ptr ctx_gguf { scan_files ? gguf_init_from_file_scan(fname_split, split_params) : gguf_init_from_file(fname_split, split_params) };
             ggml_context_ptr ctx_ptr(ctx);
             if (!ctx_gguf) {
                 throw std::runtime_error(format("%s: failed to load GGUF split from %s", __func__, fname_split));
+            }
+            if (scan_files) {
+                llama_model_scan_check(ctx_gguf.get(), fname_split);
             }
 
             bool allow_override_tensor = false;
@@ -888,10 +913,13 @@ llama_model_loader::llama_model_loader(
             /*.ctx      = */ &ctx,
         };
 
-        metadata_ptr.reset(gguf_init_from_file_ptr(file, params));
+        metadata_ptr.reset(scan_files ? gguf_init_from_file_ptr_scan(file, params) : gguf_init_from_file_ptr(file, params));
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
             throw std::runtime_error(format("%s: failed to load model from file pointer", __func__));
+        }
+        if (scan_files) {
+            llama_model_scan_check(metadata, "(file pointer)");
         }
 
         // mmap places tensors at their file offsets, so an embedded GGUF must be aligned in the file too
@@ -919,6 +947,11 @@ llama_model_loader::llama_model_loader(
             weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
         }
     } else {
+        // metadata given by the caller (llama_model_init_from_user): no file to check, the metadata rules still apply
+        if (scan_files) {
+            gguf_scan_metadata(metadata);
+            llama_model_scan_check(metadata, "(metadata given by the caller)");
+        }
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
     }

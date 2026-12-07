@@ -485,6 +485,7 @@ struct llama_model_loader {
         llama_host_experts_mode host_experts_mode,
         int64_t host_experts_limit_gib,
         bool check_tensors,
+        bool scan_files,
         bool no_alloc,
         bool load_mtp,
         bool allow_nextn_cpu_offload,

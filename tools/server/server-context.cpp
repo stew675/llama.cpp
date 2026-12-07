@@ -1636,6 +1636,7 @@ private:
             mparams.image_min_tokens = params_base.image_min_tokens;
             mparams.image_max_tokens = params_base.image_max_tokens;
             mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
+            mparams.model_scan       = params_base.model_scan;
             mparams.media_marker     = media_marker.c_str();
             // progress callback
             mparams.progress_callback           = load_progress_callback;
@@ -2104,7 +2105,7 @@ private:
             bool enable_thinking = false;
 
             try {
-                chat_templates = common_chat_templates_init(model_tgt, params_base.chat_template);
+                chat_templates = common_chat_templates_init(model_tgt, params_base.chat_template, "", "", common_chat_scan_params_from(params_base));
 
                 SRV_TRC("%s: chat template, example_format: '%s'\n", __func__,
                     common_chat_format_example(chat_templates.get(), params_base.use_jinja, params_base.default_template_kwargs).c_str());
@@ -2115,8 +2116,13 @@ private:
                 const bool template_supports_thinking = params_base.use_jinja && common_chat_templates_support_enable_thinking(chat_templates.get());
                 enable_thinking = params_base.enable_reasoning != 0 && template_supports_thinking;
                 SRV_TRC("%s: chat template, thinking = %d\n", __func__, enable_thinking);
+            } catch (const common_chat_scan_error & e) {
+                // the scan refused the template: its message names the escape, so the generic parse advice (--no-jinja, a chatml
+                // template) does not apply and would break tool calling for this model (issue #468)
+                SRV_ERR("%s: chat template error: %s\n", __func__, e.what());
+                return false;
             } catch (const std::exception & e) {
-                SRV_ERR("%s: chat template parsing error: %s\n", __func__, e.what());
+                SRV_ERR("%s: chat template error: %s\n", __func__, e.what());
                 SRV_ERR("%s: please consider disabling jinja via --no-jinja, or use a custom chat template via --chat-template\n", __func__);
                 SRV_ERR("%s: for example: --no-jinja --chat-template chatml\n", __func__);
                 return false;

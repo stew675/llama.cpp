@@ -2228,6 +2228,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     }
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
+    mparams.model_scan      = params.model_scan;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
 

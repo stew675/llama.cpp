@@ -419,6 +419,8 @@ extern "C" {
                                       // (the SPECULATIVE head).  Default false: the main model's
                                       // -ncmoe/-cmoe never offloads the head.  A separately loaded MTP
                                       // draft model sets this so its own --spec-draft-n-cpu-moe works.
+        bool model_scan;      // scan each GGUF file for data the loader never reads (gguf_init_from_file_scan): a file with
+                              // such data fails to load.  Opt-in (--model-scan, LLAMA_ARG_MODEL_SCAN=1)
     };
 
     struct llama_sampler_seq_config {

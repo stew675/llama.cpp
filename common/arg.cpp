@@ -14,6 +14,7 @@
 #include "preset.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -3219,6 +3220,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.fit_params_min_ctx = value;
         }
     ).set_env("LLAMA_ARG_FIT_CTX"));
+    add_opt(common_arg(
+        {"--model-scan"},
+        {"--no-model-scan"},
+        string_format("scan model files for data their loader never reads, and refuse to load one that has it: bytes after the "
+            "tensor data, non-zero padding, encoded metadata (default: %s)",
+            params.model_scan ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.model_scan = value;
+        }
+    ).set_env("LLAMA_ARG_MODEL_SCAN"));
+    add_opt(common_arg(
+        {"--chat-template-scan"},
+        {"--no-chat-template-scan"},
+        string_format("scan a chat template for the commands and hidden instructions it adds to the conversation, and refuse one "
+            "that has them.  A template from the model file is refused for any finding; one you supply with --chat-template(-file) "
+            "only for a command, a download, a decoder, a script URL, an encoded blob or a sandbox escape (default: %s)",
+            params.chat_template_scan ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.chat_template_scan = value;
+        }
+    ).set_env("LLAMA_ARG_CHAT_TEMPLATE_SCAN"));
+    add_opt(common_arg(
+        {"--chat-template-trust"}, "SHA256[,...]",
+        "skip the template scan for a chat template whose exact bytes you have reviewed, given by its sha256 (a changed "
+        "template is scanned again).  Repeatable or comma-separated, case-insensitive hex, a 'sha256:' prefix is accepted",
+        [](common_params & params, const std::string & value) {
+            for (auto & sha : string_split<std::string>(value, ',')) {
+                sha = string_strip(sha);
+                if (sha.compare(0, 7, "sha256:") == 0 || sha.compare(0, 7, "SHA256:") == 0) {
+                    sha = sha.substr(7);
+                }
+                std::transform(sha.begin(), sha.end(), sha.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (sha.size() != 64 || sha.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                    throw std::invalid_argument("expected a sha256 as 64 hex characters");
+                }
+                params.chat_template_trust.push_back(sha);
+            }
+        }
+    ).set_env("LLAMA_ARG_CHAT_TEMPLATE_TRUST"));
     add_opt(common_arg(
         {"--check-tensors"},
         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),

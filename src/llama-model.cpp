@@ -4508,6 +4508,7 @@ llama_model_params llama_model_default_params() {
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
         /*.allow_nextn_cpu_offload     =*/ false,
+        /*.model_scan                  =*/ false,
     };
 
     return result;

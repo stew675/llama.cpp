@@ -133,6 +133,9 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // scan the mmproj file for data its loader never reads (gguf_init_from_file_scan) and refuse to load it if it has any (default off)
+    bool model_scan;
 };
 
 MTMD_API const char * mtmd_default_marker(void);

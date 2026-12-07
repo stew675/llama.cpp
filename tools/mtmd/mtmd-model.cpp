@@ -47,7 +47,8 @@ struct mtmd_model_loader {
     mtmd_model_loader(const char * fname,
             bool skip_tensors = false,
             mtmd_progress_callback progress_cb = nullptr,
-            void * progress_user_data = nullptr)
+            void * progress_user_data = nullptr,
+            bool scan = false)
         : fname(fname),
           progress_callback(progress_cb),
           progress_callback_user_data(progress_user_data) {
@@ -58,7 +59,7 @@ struct mtmd_model_loader {
             /*.ctx      = */ &meta,
         };
 
-        ctx_gguf = gguf_context_ptr(gguf_init_from_file(fname, params));
+        ctx_gguf = gguf_context_ptr(scan ? gguf_init_from_file_scan(fname, params) : gguf_init_from_file(fname, params));
         if (!ctx_gguf.get()) {
             throw std::runtime_error(mtmd_format("%s: failed to load mmproj model from %s. Does this file exist?\n", __func__, fname));
         }
@@ -4682,7 +4683,20 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
     mtmd_model_loader loader(fname,
         /* skip_tensors */ false,
         params.progress_callback,
-        params.progress_callback_user_data);
+        params.progress_callback_user_data,
+        params.model_scan);
+
+    // the same scan as the text model's (llama_model_scan_check): an mmproj file can carry a hidden payload just as well
+    if (params.model_scan) {
+        const std::string text = gguf_get_scan_report(loader.ctx_gguf.get());
+        const size_t eol = text.find('\n');
+        if (gguf_get_scan_findings(loader.ctx_gguf.get()) != 0) {
+            throw std::runtime_error(mtmd_format("model scan: %s holds data that loaders never read, a known way to hide a payload "
+                "in a model file:\n%sif you trust this file, --no-model-scan (LLAMA_ARG_MODEL_SCAN=0) skips the check",
+                fname, eol == std::string::npos ? "" : text.substr(eol + 1).c_str()));
+        }
+        LOG_INF("%s: model scan: %s: no hidden data (%s)\n", __func__, fname, text.substr(0, eol).c_str());
+    }
 
     auto load = [&](mtmd_modality modality) {
         auto model = std::make_unique<mtmd_model>();

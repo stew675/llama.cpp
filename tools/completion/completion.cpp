@@ -155,7 +155,7 @@ int llama_completion(int argc, char ** argv) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     // note: the time for chat template initialization is not negligible:
-    auto chat_templates = common_chat_templates_init(model, params.chat_template);
+    auto chat_templates = common_chat_templates_init(model, params.chat_template, "", "", common_chat_scan_params_from(params));
 
     // start measuring performance timings from here
     llama_perf_context_reset(ctx);

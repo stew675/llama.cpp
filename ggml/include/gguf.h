@@ -207,6 +207,34 @@ extern "C" {
     // writes the meta data to pointer "data"
     GGML_API void   gguf_get_meta_data(const struct gguf_context * ctx, void * data);
 
+    // gguf_init_from_file / gguf_init_from_file_ptr, and while the file is parsed, a scan for data that loaders never read, where a
+    // GGUF file can carry a hidden payload (the tensor data itself is not checked).  The scan uses the parser's own reader: it
+    // adds no open and reads only the bytes it checks.  It looks for
+    //   - what follows the end of the data section: non-zero bytes, or more than GGUF_SCAN_MAX_TAIL bytes whatever they hold.
+    //     Zeros pass (a split that holds only metadata ends with alignment zeros); the tail is read in chunks only up to its
+    //     first non-zero byte, and a tail longer than GGUF_SCAN_MAX_TAIL is not read at all.  Not checked by
+    //     gguf_init_from_file_ptr_scan: an open FILE may hold more after the GGUF
+    //   - non-zero bytes in the padding before the data section and after the last tensor, and -- when the alignment is above
+    //     GGUF_SCAN_MAX_UNCHECKED_ALIGNMENT -- in every tensor's padding (a smaller alignment leaves too little room to matter)
+    //   - metadata carrying encoded or binary data: a string (or a key name) with a run of GGUF_SCAN_B64_RUN or more base64
+    //     characters that uses at least GGUF_SCAN_B64_MIN_DISTINCT different characters (encoded data uses most of the alphabet;
+    //     a separator token such as "-----" or "/////" uses one or two); a key name above 256 bytes; a byte or bool array
+    //     above 1 MiB (other than tokenizer.ggml.precompiled_charsmap); a bool holding a value other than 0 or 1; any other
+    //     array above 1 MiB, other than the tokenizer's per-token arrays (their length is the token count); a string array
+    //     above 64 KiB, other than tokenizer.ggml.tokens/merges; or any value above 64 MiB
+    // The result is kept in the context: gguf_get_scan_findings returns the number of findings (-1: the context was not scanned),
+    // gguf_get_scan_report a summary line and one line per finding.  gguf_scan_metadata runs the metadata rules alone on a
+    // context made in memory (gguf_init_empty and gguf_set_*) and keeps its result the same way.
+#define GGUF_SCAN_MAX_UNCHECKED_ALIGNMENT 4096
+#define GGUF_SCAN_MAX_TAIL                (1u << 20)
+#define GGUF_SCAN_B64_RUN                 256
+#define GGUF_SCAN_B64_MIN_DISTINCT        16
+    GGML_API struct gguf_context * gguf_init_from_file_scan    (const char * fname, struct gguf_init_params params);
+    GGML_API struct gguf_context * gguf_init_from_file_ptr_scan(FILE * file,        struct gguf_init_params params);
+    GGML_API int64_t               gguf_get_scan_findings(const struct gguf_context * ctx);
+    GGML_API const char *          gguf_get_scan_report  (const struct gguf_context * ctx);
+    GGML_API int64_t               gguf_scan_metadata    (struct gguf_context * ctx);
+
 #ifdef  __cplusplus
 }
 #endif

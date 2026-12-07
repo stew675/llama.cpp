@@ -3,7 +3,9 @@
 #include "ggml-impl.h"
 #include "gguf.h"
 
+#include <algorithm>
 #include <cinttypes>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -225,6 +227,10 @@ struct gguf_context {
     size_t alignment = GGUF_DEFAULT_ALIGNMENT;
     size_t offset    = 0; // offset of `data` from beginning of file
     size_t size      = 0; // size of `data` in bytes
+    size_t info_end  = 0; // offset where the tensor info ends (before the padding up to `offset`)
+
+    int64_t     scan_findings = -1; // the scan's findings (gguf_init_from_file_scan, gguf_scan_metadata), -1: not scanned
+    std::string scan_report;        // a summary line and one line per finding
 
     void * data = nullptr;
 };
@@ -350,6 +356,16 @@ struct gguf_reader {
         return data_offset;
     }
 
+    // the offset where the source ends, as far as it is known (a short read at the end of the source lowers it)
+    uint64_t end() const {
+        return data_offset + nbytes_remain;
+    }
+
+    // reads up to `size` bytes and returns how many it read: fewer only at the end of the source
+    size_t read_upto(void * dst, const size_t size) const {
+        return read_raw(dst, static_cast<size_t>(std::min<uint64_t>(size, nbytes_remain)));
+    }
+
     // position in the file where the GGUF data starts, alignment is relative to it, not to the file
     uint64_t start() const {
         return start_offset;
@@ -439,7 +455,245 @@ bool gguf_read_emplace_helper(const struct gguf_reader & gr, std::vector<struct 
     return true;
 }
 
-static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr, struct gguf_init_params params) {
+// the scan of a GGUF for data that loaders never read (gguf_init_from_file_scan, gguf_scan_metadata; see gguf.h).  It runs on
+// the parser's own reader while the file is parsed, so it adds no open and reads only the bytes it checks.
+
+enum gguf_scan_mode {
+    GGUF_SCAN_NONE,
+    GGUF_SCAN_NO_TAIL, // an open FILE: the GGUF may be followed by more of a larger file, so what follows it is not checked
+    GGUF_SCAN_FULL,
+};
+
+struct gguf_scan_state {
+    std::string report;
+    int64_t     n_findings = 0;
+
+    void finding(const char * fmt, ...) {
+        char buf[512];
+        va_list args;
+        va_start(args, fmt);
+        vsnprintf(buf, sizeof(buf), fmt, args);
+        va_end(args);
+        report += buf;
+        report += '\n';
+        n_findings++;
+    }
+};
+
+static bool gguf_scan_is_b64(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_';
+}
+
+// the longest run of GGUF_SCAN_B64_RUN or more base64 characters ([A-Za-z0-9+/], with '-' and '_' for the URL-safe form) in s
+// that uses at least GGUF_SCAN_B64_MIN_DISTINCT different characters, 0 if there is none: encoded data uses most of the
+// alphabet, while the separator tokens of a vocabulary ("----...", "////...", "//----...") use one or two.  Only a run long
+// enough to be a finding has its characters counted: a vocabulary is hundreds of thousands of short strings.
+static size_t gguf_scan_b64_run(const char * s, size_t n) {
+    size_t best = 0;
+    for (size_t i = 0; i < n; ) {
+        size_t j = i;
+        while (j < n && gguf_scan_is_b64(s[j])) {
+            ++j;
+        }
+        if (j - i >= GGUF_SCAN_B64_RUN && j - i > best) {
+            bool   seen[128] = {};
+            size_t distinct  = 0;
+            for (size_t k = i; k < j && distinct < GGUF_SCAN_B64_MIN_DISTINCT; ++k) {
+                const unsigned char c = static_cast<unsigned char>(s[k]);
+                if (!seen[c]) {
+                    seen[c] = true;
+                    distinct++;
+                }
+            }
+            if (distinct >= GGUF_SCAN_B64_MIN_DISTINCT) {
+                best = j - i;
+            }
+        }
+        i = j > i ? j : i + 1;
+    }
+    return best;
+}
+
+// metadata carrying encoded or binary data (the already parsed key-value pairs: nothing is read again)
+static void gguf_scan_kv(const std::vector<gguf_kv> & kvs, gguf_scan_state & st) {
+    const size_t max_bytes_array  = 1u << 20;
+    const size_t max_string_array = 64u << 10;
+    const size_t max_value        = 64u << 20;
+    // the tokenizer's own per-token arrays grow with the vocabulary, so they are the one kind of metadata allowed to be
+    // large: their length is the token count (the writer cannot put an arbitrary payload there without breaking the
+    // tokenizer), while every other array is bounded.  A payload hidden in a bool array, in a numeric array, in a string
+    // array of short strings, or in a key name is exactly the class this scan exists for, so none of those is exempt.
+    size_t n_vocab = 0;
+    for (const gguf_kv & kv : kvs) {
+        if (kv.key == "tokenizer.ggml.tokens" && kv.get_type() == GGUF_TYPE_STRING) {
+            n_vocab = kv.get_ne();
+        }
+    }
+    for (const gguf_kv & kv : kvs) {
+        const char * key = kv.key.c_str();
+        const size_t key_run = gguf_scan_b64_run(kv.key.data(), kv.key.size());
+        if (key_run >= GGUF_SCAN_B64_RUN) {
+            st.finding("the key name '%s' holds a run of %zu base64 characters", key, key_run);
+        }
+        if (kv.key.size() > 256) {
+            st.finding("the key name is %zu bytes long", kv.key.size());
+        }
+        const bool per_token = kv.key == "tokenizer.ggml.tokens" || kv.key == "tokenizer.ggml.merges" ||
+            (n_vocab > 0 && kv.get_ne() == n_vocab);
+        if (kv.get_type() == GGUF_TYPE_STRING) {
+            size_t total = 0;
+            for (const std::string & s : kv.data_string) {
+                total += s.size();
+                const size_t run = gguf_scan_b64_run(s.data(), s.size());
+                if (run >= GGUF_SCAN_B64_RUN) {
+                    st.finding("metadata '%s' holds a run of %zu base64 characters", key, run);
+                    break;
+                }
+            }
+            if (total > max_value) {
+                st.finding("metadata '%s' holds %zu bytes of strings", key, total);
+            } else if (kv.is_array && total > max_string_array && !per_token) {
+                // a payload split into short strings is under the per-string base64 rule: bound the array instead
+                st.finding("metadata '%s' holds %zu bytes of strings in %zu entries", key, total, kv.get_ne());
+            }
+        } else {
+            const size_t total = kv.data.size();
+            const bool bytes = kv.get_type() == GGUF_TYPE_UINT8 || kv.get_type() == GGUF_TYPE_INT8 || kv.get_type() == GGUF_TYPE_BOOL;
+            const bool charsmap = kv.key == "tokenizer.ggml.precompiled_charsmap";
+            if ((bytes && total > max_bytes_array && !charsmap) || total > max_value) {
+                st.finding("metadata '%s' holds %zu bytes of %s", key, total, gguf_type_name(kv.get_type()));
+            } else if (total > max_bytes_array && !per_token && !charsmap) {
+                // a numeric array up to 64 MiB could carry a payload; only the tokenizer's per-token arrays are exempt
+                st.finding("metadata '%s' holds %zu bytes of %s in %zu entries", key, total, gguf_type_name(kv.get_type()), kv.get_ne());
+            }
+            if (kv.get_type() == GGUF_TYPE_BOOL) {
+                // a bool is 0 or 1 in every writer we know; a bool array of arbitrary bytes is a hiding place
+                for (const int8_t b : kv.data) {
+                    if (b != 0 && b != 1) {
+                        st.finding("metadata '%s' is a bool array holding a value other than 0 or 1", key);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// non-zero bytes in the padding [begin, end), read in small chunks through the reader; a region past the end of the source
+// holds nothing (a truncated file fails later, when its tensor data is read)
+static void gguf_scan_padding(const gguf_reader & gr, uint64_t begin, uint64_t end, const char * what, gguf_scan_state & st) {
+    if (begin >= end || !gr.seek(begin)) {
+        return;
+    }
+    uint8_t  buf[4096];
+    uint64_t n_nonzero = 0;
+    uint64_t first     = 0;
+    for (uint64_t pos = begin; pos < end; ) {
+        const size_t len = gr.read_upto(buf, static_cast<size_t>(std::min<uint64_t>(end - pos, sizeof(buf))));
+        if (len == 0) {
+            break;
+        }
+        for (size_t i = 0; i < len; ++i) {
+            if (buf[i] != 0) {
+                if (n_nonzero == 0) {
+                    first = pos + i;
+                }
+                n_nonzero++;
+            }
+        }
+        pos += len;
+    }
+    if (n_nonzero > 0) {
+        st.finding("%" PRIu64 " non-zero bytes in the %s (offset %" PRIu64 " to %" PRIu64 ", first at %" PRIu64 ")",
+            n_nonzero, what, begin, end, first);
+    }
+}
+
+// what follows the data section.  Zeros pass: llama-gguf-split (--no-tensor-first-split) and other writers leave alignment
+// zeros after a split that holds only metadata.  An appended program or archive is non-zero by definition, so the first
+// non-zero byte is the finding, and the read stops there (the tail is read in chunks only as far as that byte).  Do not
+// tighten this back to "any byte after the data section": that refuses files written by the tools of this repository.
+// A tail longer than GGUF_SCAN_MAX_TAIL is a finding whatever it holds, and is not read: the writers leave a few bytes there
+// (at most 14 bytes in the files looked at so far), and reading a crafted run of zeros to its end would make
+// every load read as much as the file is long.
+static void gguf_scan_tail(const gguf_reader & gr, uint64_t data_end, uint64_t src_end, gguf_scan_state & st, uint64_t & n_zero) {
+    n_zero = 0;
+    if (src_end > data_end && src_end - data_end > GGUF_SCAN_MAX_TAIL) {
+        st.finding("%" PRIu64 " bytes follow the end of the data section (offset %" PRIu64 " to %" PRIu64 "), more than the %u "
+            "bytes a writer leaves there; not read", src_end - data_end, data_end, src_end, (unsigned) GGUF_SCAN_MAX_TAIL);
+        return;
+    }
+    if (!gr.seek(data_end)) {
+        return; // the source ends inside the data section: nothing follows it
+    }
+    std::vector<uint8_t> buf(64u << 10);
+    for (uint64_t pos = data_end; ; ) {
+        const size_t len = gr.read_upto(buf.data(), buf.size());
+        if (len == 0) {
+            return;
+        }
+        for (size_t i = 0; i < len; ++i) {
+            if (buf[i] != 0) {
+                st.finding("non-zero data after the end of the data section: %" PRIu64 " bytes follow it (offset %" PRIu64
+                    " to %" PRIu64 "), the first non-zero one at %" PRIu64, src_end - data_end, data_end, src_end, pos + i);
+                return;
+            }
+        }
+        pos    += len;
+        n_zero += len;
+    }
+}
+
+static void gguf_scan_reader(struct gguf_context * ctx, const gguf_reader & gr, const gguf_scan_mode mode) {
+    gguf_scan_state st;
+
+    const uint64_t src_end    = gr.end();
+    const uint64_t data_begin = ctx->offset;
+    const uint64_t data_end   = ctx->offset + ctx->size; // tensors are contiguous, each padded to the alignment
+    uint64_t tensors_end = data_begin;
+    if (!ctx->info.empty()) {
+        const gguf_tensor_info & last = ctx->info.back();
+        tensors_end = data_begin + last.offset + ggml_nbytes(&last.t);
+    }
+
+    // 1. what follows the data section
+    char tail[160] = "";
+    if (mode == GGUF_SCAN_FULL) {
+        uint64_t n_zero = 0;
+        const int64_t before = st.n_findings;
+        gguf_scan_tail(gr, data_end, src_end, st, n_zero);
+        if (st.n_findings == before && n_zero > 0) {
+            snprintf(tail, sizeof(tail), ", %" PRIu64 " zero bytes after it", n_zero);
+        }
+    } else {
+        snprintf(tail, sizeof(tail), ", what follows it not checked (read from an open FILE, which may hold more after the GGUF)");
+    }
+
+    // 2. padding: before the data section, after the last tensor, and every tensor's when the alignment is large
+    if (!ctx->info.empty()) {
+        gguf_scan_padding(gr, ctx->info_end, data_begin, "padding before the data section", st);
+    }
+    gguf_scan_padding(gr, tensors_end, data_end, "padding after the last tensor", st);
+    if (ctx->alignment > GGUF_SCAN_MAX_UNCHECKED_ALIGNMENT) {
+        for (size_t i = 0; i + 1 < ctx->info.size(); ++i) {
+            const gguf_tensor_info & ti = ctx->info[i];
+            gguf_scan_padding(gr, data_begin + ti.offset + ggml_nbytes(&ti.t), data_begin + ctx->info[i + 1].offset,
+                "padding after a tensor", st);
+        }
+    }
+
+    // 3. metadata carrying encoded or binary data
+    gguf_scan_kv(ctx->kv, st);
+
+    char head[384];
+    snprintf(head, sizeof(head), "source ends at %" PRIu64 ", data section %" PRIu64 " to %" PRIu64 "%s, alignment %zu, %zu tensors, %zu keys\n",
+        src_end, data_begin, data_end, tail, ctx->alignment, ctx->info.size(), ctx->kv.size());
+    ctx->scan_findings = st.n_findings;
+    ctx->scan_report   = head + st.report;
+}
+
+static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr, struct gguf_init_params params,
+        const gguf_scan_mode scan = GGUF_SCAN_NONE) {
     struct gguf_context * ctx = new gguf_context;
 
     bool ok = true;
@@ -773,6 +1027,8 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     }
     GGML_ASSERT(int64_t(ctx->info.size()) == n_tensors);
 
+    ctx->info_end = gr.tell();
+
     // we require the data section to be aligned, so take into account any padding
     if (n_tensors > 0 && !gr.seek(gr.start() + GGML_PAD(gr.tell() - gr.start(), ctx->alignment))) {
         GGML_LOG_ERROR("%s: failed to seek to beginning of data section\n", __func__);
@@ -812,6 +1068,16 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 return nullptr;
             }
             ctx->size += padded_size;
+        }
+    }
+
+    // the scan (gguf_init_from_file_scan): on this reader, before any tensor data is read, so it adds no open
+    if (scan != GGUF_SCAN_NONE) {
+        gguf_scan_reader(ctx, gr, scan);
+        if (!gr.seek(ctx->offset)) {
+            GGML_LOG_ERROR("%s: failed to seek back to the data section after the scan\n", __func__);
+            gguf_free(ctx);
+            return nullptr;
         }
     }
 
@@ -959,7 +1225,7 @@ static size_t gguf_file_reader_callback(void * userdata, void * output, uint64_t
     return nread;
 }
 
-struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_params params) {
+static struct gguf_context * gguf_init_from_file_impl(FILE * file, struct gguf_init_params params, const gguf_scan_mode scan) {
     if (!file) {
         return nullptr;
     }
@@ -974,7 +1240,15 @@ struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_para
         /*.offset = */ static_cast<uint64_t>(cur),
     };
     const struct gguf_reader gr(gguf_file_reader_callback, &reader, SIZE_MAX, reader.offset, gguf_reader::file_remain(file));
-    return gguf_init_from_reader(gr, params);
+    return gguf_init_from_reader(gr, params, scan);
+}
+
+struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_params params) {
+    return gguf_init_from_file_impl(file, params, GGUF_SCAN_NONE);
+}
+
+struct gguf_context * gguf_init_from_file_ptr_scan(FILE * file, struct gguf_init_params params) {
+    return gguf_init_from_file_impl(file, params, GGUF_SCAN_NO_TAIL);
 }
 
 struct gguf_buffer_reader {
@@ -1010,7 +1284,7 @@ struct gguf_context * gguf_init_from_buffer(const void * data, size_t size, stru
     return gguf_init_from_reader(gr, params);
 }
 
-struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_params params) {
+static struct gguf_context * gguf_init_from_fname(const char * fname, struct gguf_init_params params, const gguf_scan_mode scan) {
     FILE * file = ggml_fopen(fname, "rb");
 
     if (!file) {
@@ -1018,9 +1292,35 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
         return nullptr;
     }
 
-    struct gguf_context * result = gguf_init_from_file_ptr(file, params);
+    struct gguf_context * result = gguf_init_from_file_impl(file, params, scan);
     fclose(file);
     return result;
+}
+
+struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_params params) {
+    return gguf_init_from_fname(fname, params, GGUF_SCAN_NONE);
+}
+
+struct gguf_context * gguf_init_from_file_scan(const char * fname, struct gguf_init_params params) {
+    return gguf_init_from_fname(fname, params, GGUF_SCAN_FULL);
+}
+
+int64_t gguf_get_scan_findings(const struct gguf_context * ctx) {
+    return ctx->scan_findings;
+}
+
+const char * gguf_get_scan_report(const struct gguf_context * ctx) {
+    return ctx->scan_report.c_str();
+}
+
+int64_t gguf_scan_metadata(struct gguf_context * ctx) {
+    gguf_scan_state st;
+    gguf_scan_kv(ctx->kv, st);
+    char head[160];
+    snprintf(head, sizeof(head), "metadata only (no file), %zu keys\n", ctx->kv.size());
+    ctx->scan_findings = st.n_findings;
+    ctx->scan_report   = head + st.report;
+    return st.n_findings;
 }
 
 void gguf_free(struct gguf_context * ctx) {
