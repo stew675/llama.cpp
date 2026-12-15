@@ -732,6 +732,7 @@ extern "C" {
         // only used by GGML_SCHED_PAIR_DEBUG diagnostics.  APPENDED at the very end for the positional-
         // initializer reason above; zero-initialized for backends that do not answer (the elapsed-time debug
         // output is then simply skipped).
+        bool    (*event_elapsed_time)(ggml_backend_dev_t dev_a, ggml_backend_dev_t dev_b, ggml_backend_event_t a, ggml_backend_event_t b, double * ms);
     };
 
 

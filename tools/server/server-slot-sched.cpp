@@ -869,6 +869,7 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
     compat_add(buf, params.n_batch);
     compat_add(buf, params.n_ubatch);
     compat_add(buf, params.wmma_verify);
+    compat_add(buf, (uint8_t) params.two_lane_prefill);
     compat_add(buf, params.kv_region_pool);
     compat_add(buf, params.kv_resident_cells);
 

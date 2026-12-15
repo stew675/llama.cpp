@@ -5652,6 +5652,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
     add(cparams.n_threads);
     add(cparams.n_threads_batch);
     add(cparams.rs_replay);
+    add(cparams.prefill_lanes);
     add(cparams.spec_draft_kv_window);
     add(cparams.kv_region_pool);
     add(cparams.kv_resident_cells);
