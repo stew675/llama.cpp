@@ -1199,6 +1199,10 @@ public:
         return metrics;
     }
 
+    const llama_model * get_model() const {
+        return ctx_tgt != nullptr ? llama_get_model(ctx_tgt) : nullptr;
+    }
+
     void reset_metrics_bucket() {
         metrics.reset_bucket();
     }
@@ -1328,6 +1332,15 @@ private:
     int64_t prefill_step_start = 0;     // start of the step being assembled
     bool    prefill_step_prev  = false; // the step that just finished carried prompt tokens
     bool    prefill_idle_prev  = false; // the previous step was a deferred (decode-only) step
+
+    // LLAMA_SERVER_PREFILL_SHORT_FIRST (on unless 0): when a recurrent / hybrid model has more prompts to read than
+    // the step has whole ubatches, the ubatches go to the prompts with the fewest tokens left.  See
+    // share_prompt_ubatches().
+    const bool prefill_short_first = [] {
+        const char * e = getenv("LLAMA_SERVER_PREFILL_SHORT_FIRST");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    std::vector<int32_t> prefill_skipped; // per slot: steps in a row that gave its prompt nothing
 
     // rotating start for the fair-share walk, so the tie-break is not always slot 0
     int32_t slot_next = 0;
@@ -2002,11 +2015,12 @@ private:
         // the prompt admission policy, so a log always says which one ran (wip/session-scheduling)
         // `chunk` is the cap on a step that carries decode work; a step with no decoder waiting takes the
         // whole window (`no-decode = n_batch`), which is why the chunk is not a throughput setting.
-        SRV_INF("prefill admission: fair share = %s, chunk = %s, skew = %d, duty = %d, no-decode = n_batch\n",
+        SRV_INF("prefill admission: fair share = %s, chunk = %s, skew = %d, duty = %d, short_first = %s, no-decode = n_batch\n",
                 prefill_fair ? "on" : "off",
                 prefill_chunk < 0 ? "n_ubatch" : prefill_chunk == 0 ? "off" : std::to_string(prefill_chunk).c_str(),
                 prefill_skew,
-                prefill_duty <= 1 ? 1 : prefill_duty);
+                prefill_duty <= 1 ? 1 : prefill_duty,
+                prefill_short_first ? "on" : "off");
 
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -2891,6 +2905,55 @@ private:
         compact_solo_slot();
     }
 
+    // A prompt of a recurrent / hybrid model that goes on past this step takes whole ubatches only (the fill loop,
+    // issue #538), so a step has room for budget/n_ubatch of them.  With more prompts than that (two are enough when
+    // -b == -ub) the fair share is less than an ubatch, each prompt is rounded up to one, and the lowest slots took
+    // every step: a short follow-up waited for the whole cold prompt of a lower slot.  Give the ubatches to the
+    // prompts with the fewest tokens left instead.  A prompt that got nothing for 4 steps in a row goes first, so a
+    // long prompt under a stream of short ones still makes progress.
+    // Returns false when there is room for every prompt, or for no whole ubatch, or when a request is paused (it may
+    // not be able to resume yet, and a step whose ubatches all went to it would be empty); the fair share applies then.
+    bool share_prompt_ubatches(std::vector<int32_t> & prompt_budget, int32_t budget, std::vector<size_t> active, const std::vector<int64_t> & remaining) {
+        constexpr int32_t k_wait_limit = 4;
+        const int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        const bool is_paused = std::any_of(active.begin(), active.end(), [&](size_t k) { return slots[k].state == SLOT_STATE_PREEMPTED; });
+        if (!prefill_short_first || !model_recurrent || is_paused || n_ubatch <= 0 || budget < n_ubatch || (int32_t) active.size() <= budget / n_ubatch) {
+            prefill_skipped.clear();
+            return false;
+        }
+        prefill_skipped.resize(slots.size(), 0);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (std::find(active.begin(), active.end(), i) == active.end()) {
+                prefill_skipped[i] = 0; // a slot that is no longer waiting starts its next prompt at the back
+            }
+        }
+
+        std::vector<int64_t> left(slots.size(), 0);
+        for (const size_t k : active) {
+            const auto & s = slots[k];
+            left[k] = remaining[k];
+            if (s.state == SLOT_STATE_STARTED && s.task->params.cache_prompt) {
+                // not started yet: the part it has in the cache is not read again
+                left[k] -= (int64_t) s.prompt.tokens.get_common_prefix(s.task->tokens);
+            }
+            left[k] = std::max<int64_t>(left[k], 1);
+        }
+
+        std::stable_sort(active.begin(), active.end(), [&](size_t a, size_t b) {
+            const bool wait_a = prefill_skipped[a] >= k_wait_limit;
+            const bool wait_b = prefill_skipped[b] >= k_wait_limit;
+            return wait_a != wait_b ? wait_a : left[a] < left[b];
+        });
+
+        for (const size_t k : active) {
+            const int32_t take = left[k] <= budget ? (int32_t) left[k] : budget / n_ubatch * n_ubatch;
+            prompt_budget[k]   = take;
+            budget            -= take;
+            prefill_skipped[k] = take > 0 ? 0 : prefill_skipped[k] + 1;
+        }
+        return true;
+    }
+
     // Max-min fair (water-filling) split of the prompt window across the slots that still have prompt tokens
     // to place.  Each pass gives every remaining slot budget/n_active tokens; a slot that needs less leaves
     // the difference in the pool, and the pool is shared again among the slots that can still use it.  The
@@ -2948,6 +3011,10 @@ private:
 
             active.push_back(k);
             remaining[k] = r;
+        }
+
+        if (share_prompt_ubatches(prompt_budget, budget, active, remaining)) {
+            return;
         }
 
         // No permanent starvation: even when the decode tokens have committed the whole window (only
@@ -7520,7 +7587,33 @@ static json get_res_models(const server_context_meta & meta) {
     };
 }
 
-static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping) {
+// wip/host-expert-coverage step 3: the host-expert pool verdict as a /props field a client can read.  It
+// mirrors the operator-visible WARN line's MIRROR / NEAR-MIRROR / COMPLEMENT / NONE vocabulary and names
+// the effective fill mode (buffered page-cache arm or O_DIRECT).
+static json host_experts_props(const llama_model * model) {
+    llama_host_expert_verdict v;
+    json j = json::object();
+    if (model != nullptr && llama_model_host_expert_verdict(model, &v)) {
+        j["state"]        = v.state;
+        j["slots"]        = v.slots;
+        j["n_experts"]    = v.n_experts;
+        j["coverage_pct"] = v.coverage_pct;
+        j["fill_mode"]    = v.fill_mode;
+        j["verdict"]      = string_format("%s %d/%d (%.1f %%) fills: %s", v.state.c_str(), v.slots, v.n_experts,
+                                   v.coverage_pct, v.fill_mode.c_str());
+    } else {
+        j["state"]        = "NONE";
+        j["slots"]        = 0;
+        j["n_experts"]    = 0;
+        j["coverage_pct"] = 0.0;
+        j["fill_mode"]    = "";
+        j["verdict"]      = "NONE 0/0 (0.0 %) fills: ";
+    }
+    return j;
+}
+
+static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping,
+                          const json & host_experts = json()) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
     task_params tparams;
@@ -7558,6 +7651,9 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
     };
+    if (!host_experts.is_null()) {
+        props["host_experts"] = host_experts;
+    }
 
     if (!params.server_connect_code.empty()) {
         props["connect_code"] = params.server_connect_code;
@@ -7758,7 +7854,7 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_props);
         } else {
-            res->ok(get_res_props(*meta, params, false));
+            res->ok(get_res_props(*meta, params, false, host_experts_props(ctx_server.get_model())));
         }
         return res;
     };
@@ -9225,7 +9321,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
 
     if (is_sleeping) {
         cached_models  = get_res_models(*meta);
-        cached_props   = get_res_props(*meta, params, true);
+        cached_props   = get_res_props(*meta, params, true, host_experts_props(ctx_server.get_model()));
         cached_metrics = ctx_server.get_metrics();
 
         should_reset_buckets = false;

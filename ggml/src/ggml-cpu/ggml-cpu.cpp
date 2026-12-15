@@ -780,6 +780,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_LIGHTNING_INDEXER:
             // the packed mask only, not the cell positions and visible ranges that can replace it
             return op->src[3] != nullptr;
+        case GGML_OP_HC_MIX:
+        case GGML_OP_HC_COMBINE:
+            // the CPU reference implements the F32 stream form only
+            return src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -898,6 +902,9 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
     /* .gtt_store_arena           = */ nullptr,
     /* .gtt_store_free_bytes      = */ nullptr,
     /* .gtt_store_arena_min       = */ nullptr,
+    /* .mem_pool_separate              = */ nullptr,
+    /* .event_elapsed_time             = */ nullptr,
+    /* .moe_cache_host_pool_verdict    = */ nullptr,
 };
 
 // CPU backend - backend (reg)
