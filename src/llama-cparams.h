@@ -80,6 +80,8 @@ struct llama_cparams {
     ggml_type type_k;          // KV cache types, as handed to the memory module (the qwen4exp
     ggml_type type_v;          // QSA arm selection needs to know what the sparse kernel can read)
     bool pipeline_parallel;
+    bool two_lane_prefill = false; // requested via --two-lane-prefill / -tlp (default off); resolved into prefill_lanes in sched_reserve()
+    int32_t prefill_lanes = 1; // resolved lane count: 1, or 2 with two-lane prefill on an eligible layout
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 

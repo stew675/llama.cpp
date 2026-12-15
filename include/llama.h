@@ -494,6 +494,9 @@ extern "C" {
                           // input: an M-RoPE model's text positions are degenerate, so the much smaller
                           // derived mask serves every batch.  A 2-D batch that arrives anyway forces one
                           // mid-run re-reserve instead (see llama_context::decode).
+        bool two_lane_prefill; // run consecutive prefill ubatches on two backend schedulers with interleaved
+                               // splits (--two-lane-prefill / -tlp).  DEFAULT false (off); when requested on a
+                               // layout that cannot pair the arm gate logs a WARN and stays single-lane.
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -504,6 +507,9 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // --- the delivery's KV-placement options (block 15; all three are also command-line flags, and all
+        // three DEFAULT TO OFF: a placement that changes decode cannot be a default) ---
         int32_t spec_draft_kv_window;  // MTP draft context only (`--spec-draft-kv-window`): its KV window in
                                        // CELLS per sequence (-1 = auto policy, 0 = a full `n_ctx` cache,
                                        // N = N cells; DEFAULT 0 since r247).  A window DROPS the drafter's
@@ -682,12 +688,18 @@ extern "C" {
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
     // halo-hybrid: number of prefill lanes the context resolved (1, or 2 with --two-lane-prefill / -tlp on an eligible layout)
+    LLAMA_API uint32_t llama_n_prefill_lanes(const struct llama_context * ctx);
 
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
+
+    // MoE expert cache early auto-sizing (wip/moe-cache-autosize): let the backend make its
+    // enable/floor decision once the target context is created and before an auxiliary (MTP draft)
+    // context exists, so a "disabled" cache cannot leave the draft sized for it.  No-op when no
+    // host-resident expert weights are present or the backend has no cache.
     LLAMA_API void llama_model_moe_cache_preflight(const struct llama_model * model, size_t aux_reserve_bytes);
 
     // r143: the inverse of the preflight -- the model that registered host-resident expert tables is going

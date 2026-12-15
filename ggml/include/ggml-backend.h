@@ -325,6 +325,7 @@ extern "C" {
     GGML_API void                 ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event);
 // elapsed milliseconds between two event records (a first, b second); negative when b was recorded before a.
 // Both events must have completed before the query.  Backend-provided; same backend family required.
+GGML_API bool                 ggml_backend_event_elapsed_time(ggml_backend_event_t a, ggml_backend_event_t b, double * ms);
 
     //
     // Backend device
@@ -390,6 +391,12 @@ extern "C" {
     GGML_API ggml_backend_buffer_type_t    ggml_backend_dev_host_buffer_type(ggml_backend_dev_t device);
     GGML_API ggml_backend_buffer_t         ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t device, void * ptr, size_t size, size_t max_tensor_size);
 
+    // wip/host-expert-master-drop (TODO #55): the host buffer type a POOL-BACKED host expert MASTER should
+    // use, or NULL when the backend has no such mode (then host expert weights stay in the pinned host
+    // buffer).  The returned type is a host buffer type that carries its device (so the scheduler still
+    // places the expert op on that GPU) but whose allocation is NOT pinned: with `--host-experts pool` the
+    // loader backs the tensor with the read-only model mapping (page cache) and every GPU read of it is
+    // served through the bounded pinned host pool.
     GGML_API ggml_backend_buffer_type_t    ggml_backend_dev_moe_host_master_buft(ggml_backend_dev_t device);
 
     // Wrap an existing host pointer (for example a range of the read-only model mapping) in a buffer of
@@ -630,6 +637,17 @@ extern "C" {
     // The two lanes may share persistent state (KV / recurrent caches): the submission is admitted only when the
     // lanes have the same split structure or leave no cache hazards (GGML_SCHED_PAIR_DEBUG=1 logs the decision);
     // otherwise the graphs run one after the other, still correct, just without overlap.
+    GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async_pair(ggml_backend_sched_t sched_a, ggml_backend_sched_t sched_b);
+    // Copy host-resident graph inputs to their split backend with stream-ordered async copies instead of a host wait
+    // and a synchronous copy. The caller must not modify the input data until the graph has been computed
+    // (ggml_backend_sched_synchronize).
+    GGML_API void                 ggml_backend_sched_set_async_inputs(ggml_backend_sched_t sched, bool enable);
+    // Issue each cross-backend copy right after the split that produces its source, on the producer's queue, and
+    // make the consumer wait on an event instead of copying when it is submitted. Without this a copy is enqueued
+    // on the producer's queue only when the consumer is submitted, i.e. behind whatever else was queued there
+    // meanwhile (the other lane of ggml_backend_sched_graph_compute_async_pair), which serializes the devices.
+    // Same caller contract as async inputs: synchronize before the next graph. Needs backends with events.
+    GGML_API void                 ggml_backend_sched_set_eager_copies(ggml_backend_sched_t sched, bool enable);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
@@ -663,6 +681,21 @@ extern "C" {
         GGML_BACKEND_SPLIT_AXIS_PARTIAL  = 11, // each backend has a partial sum
         GGML_BACKEND_SPLIT_AXIS_NONE     = 98, // the entire data is on a single device, effectively running without parallelization
 
+        // Same shape and element positions on every backend, but each backend holds its OWN values: a
+        // per-device scalar.  Produced only by a reduction that no single backend can complete, currently
+        // the MoE amax row max (`build_amax_src1_f16`) pooled over an axis-0 split, where each backend can
+        // only see its own slice of the row.
+        //
+        // It is legal ONLY to consume it elementwise on the backend that produced it, with its inverse
+        // applied to that backend's own partial BEFORE the cross-device reduction (which is what makes the
+        // per-device value cancel exactly: `e` is a power of two, so the scaling commutes with the sum).
+        // It must never be copied, gathered, reconciled or read back as one tensor, and only `-sm
+        // relaxed-tensor` permits it -- the graph is otherwise rejected rather than silently relaxed.
+        //
+        // Its consumer is elementwise with a MIRRORED, PARTIAL or axis-split other operand -- never with a
+        // single-device (`GGML_BACKEND_SPLIT_AXIS_NONE`) tensor: the meta backend's single-device compatibility
+        // check admits MIRRORED only, so a NONE + PER_DEVICE mix is a loud assert rather than a silent layout
+        // guess.  Measured on `flint` (2 devices, the mode's own model): 374 PER_DEVICE nodes, 0 such mixes.
 
         // for internal bookkeeping only:
         GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99,
