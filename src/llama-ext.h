@@ -497,3 +497,26 @@ LLAMA_API uint32_t llama_spec_draft_kv_cells(uint32_t n_ctx_seq, uint32_t n_ubat
 // Did `--fit` hand a decision down?  Writes it to `cells` (0 = it decided no window is needed) and returns
 // true, so a cache can tell "the fit decided the KV stays fully resident" from "nobody sized `auto`".
 LLAMA_API bool llama_kv_region_resident_cells_decided(uint32_t * cells);
+
+//
+// wip/host-expert-coverage step 3: the RESOLVED host-expert pool verdict, for the server's /props field.
+// `state` is MIRROR / NEAR-MIRROR / COMPLEMENT (a host pool was laid out at that coverage) or NONE (no
+// host pool was built); `fill_mode` names the effective fill transport (buffered page-cache arm or
+// O_DIRECT).  Returns true when a device answered; the server renders NONE when no answer exists.
+//
+struct llama_host_expert_verdict {
+    std::string state;
+    std::string fill_mode;
+    int    slots        = 0;
+    int    n_experts    = 0;
+    double coverage_pct = 0.0;
+};
+
+LLAMA_API bool llama_model_host_expert_verdict(const struct llama_model * model,
+                                               struct llama_host_expert_verdict * out);
+
+// wip/slab-draft-aux-reserve: the MoE expert cache preflight whose slab aux reserve is AUTHORITATIVE --
+// the target+draft CONTEXT reserve derived by `common` (weights are already resident before the slab),
+// not the flat weights-inclusive model-load default.  Once this has run, a later model-load preflight
+// (the separate draft model's own load) must not overwrite the slab's reserve.
+LLAMA_API void llama_model_moe_cache_preflight_derived(const struct llama_model * model, size_t aux_reserve_bytes);

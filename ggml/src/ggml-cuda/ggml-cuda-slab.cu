@@ -647,8 +647,21 @@ static size_t ggml_cuda_slab_chunk_bytes() {
 // fit-slab-accounting revival (G3): the MTP/DFlash draft context's VRAM, passed to the MoE preflight
 // before the slab is armed.  The reserve uses it because the draft is created AFTER the slab.
 static size_t g_slab_aux_reserve_bytes = 0;
-void ggml_cuda_slab_set_aux_reserve(size_t bytes) {
+// wip/slab-draft-aux-reserve: the target's context-derived reserve (common) is AUTHORITATIVE.  The
+// model-load preflight can only pass the flat weights-inclusive default, and a separate draft model's
+// own load preflights after the target and used to overwrite the derived value with it (3 584 MiB vs
+// 684/1 223 MiB measured on a one-card QFN run: the arena lost ~2.4 GiB).  Once a derived value has
+// been recorded, a non-derived call must not change it; a derived call always updates (a second
+// load / server wake may derive a different reserve).
+static bool   g_slab_aux_reserve_derived = false;
+void ggml_cuda_slab_set_aux_reserve(size_t bytes, bool derived) {
+    if (g_slab_aux_reserve_derived && !derived) {
+        return;
+    }
     g_slab_aux_reserve_bytes = bytes;
+    if (derived) {
+        g_slab_aux_reserve_derived = true;
+    }
 }
 
 // Forward declaration: the reserve policy reads the (single-sourced) headroom.

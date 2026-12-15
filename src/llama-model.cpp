@@ -22,6 +22,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include "ggml-ext.h"
 
 #include <algorithm>
 #include <cassert>
@@ -2234,6 +2235,40 @@ bool llama_hint_device_rdna4(ggml_backend_dev_t dev) {
     return strtol(p + 3, nullptr, 16) >= 0x1200;   // gfx1200/gfx1201 = RDNA4
 }
 
+// GGML_CUDA_Q4K_STRIPS=1: repack the Q4_K matrices that only MUL_MAT reads (q4k-strips.cuh)
+static void llama_model_q4k_strips(const std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & ctxs_bufs) {
+    const char * e = getenv("GGML_CUDA_Q4K_STRIPS");
+    if (e == nullptr || atoi(e) == 0) {
+        return;
+    }
+    static const std::regex names("blk\\.\\d+\\.(ffn_(gate|up|down)|attn_(q|k|v|gate|output))\\.weight|output\\.weight|fc\\.weight");
+    int n = 0, n_large = 0, n_q4k = 0;
+    for (const auto & [ctx, bufs] : ctxs_bufs) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+            if (t->type != GGML_TYPE_Q4_K || t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer)) {
+                continue;
+            }
+            n_q4k++;
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            if (dev == nullptr || !std::regex_match(t->name, names)) {
+                continue;
+            }
+            auto * convert = (bool (*)(ggml_tensor *)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_q4k_strips_convert");
+            n_large += t->ne[0] >= 4096 && ggml_nelements(t) >= 16*1000*1000;
+            n += convert != nullptr && convert(t);
+        }
+    }
+    // warning level: the server shows no lower one of the library by default, and a file without uniform scales is only slower
+    LLAMA_LOG_WARN("%s: %d of %d large Q4_K tensors repacked (%d Q4_K tensors in all)%s\n", __func__, n, n_large, n_q4k,
+        n < n_large ? ": the others keep the normal layout and are slower (scales not uniform, or GPU / shape not supported)" : "");
+    if (n > 0) {
+        const char * q4kw = getenv("GGML_CUDA_Q4KW");
+        if (q4kw != nullptr && atoi(q4kw) != 0) {
+            LLAMA_LOG_WARN("%s: GGML_CUDA_Q4KW=1 does not apply to the %d repacked tensors (the strips layout is not Q4_K; pick one switch)\n", __func__, n);
+        }
+    }
+}
+
 static void llama_model_hint_bf16_dense(
         const std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & ctxs_bufs) {
     if (!llama_hint_env_flag("GGML_CUDA_MMB") ||
@@ -2815,6 +2850,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     check_host_expert_split_shares();
 
     llama_model_hint_bf16_dense(pimpl->ctxs_bufs);
+    llama_model_q4k_strips(pimpl->ctxs_bufs);
 
     return true;
 }
@@ -3411,6 +3447,55 @@ size_t llama_model::max_host_expert_split_bytes(bool merge_up_gate) const {
             }
         } else {
             const size_t b = ggml_nbytes(gate) + ggml_nbytes(up);
+            if (b > max_bytes) {
+                max_bytes = b;
+            }
+        }
+    }
+    return max_bytes;
+}
+
+size_t llama_model::max_host_expert_layer_bytes() const {
+    const size_t n_devs = get_split_state_ud.n_devices;
+    const bool   split  = n_devs > 1 && n_devs <= GGML_BACKEND_META_MAX_DEVICES && get_split_state_ud.model != nullptr;
+    const auto host_expert_weight = [](const ggml_tensor * t) {
+        if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+            return false;
+        }
+        if (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            return false;
+        }
+        return std::string(t->name).find("exps") != std::string::npos;
+    };
+    size_t max_bytes = 0;
+    for (const auto & layer : layers) {
+        const ggml_tensor * exps[4] = {
+            layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps,
+        };
+        if (split) {
+            std::vector<size_t> dev_bytes((size_t) n_devs, 0);
+            for (const ggml_tensor * t : exps) {
+                if (!host_expert_weight(t)) {
+                    continue;
+                }
+                const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(
+                        t, const_cast<void *>(static_cast<const void *>(&get_split_state_ud)));
+                for (size_t d = 0; d < n_devs; d++) {
+                    dev_bytes[d] += ggml_backend_meta_split_dev_bytes(t, &ss, n_devs, d);
+                }
+            }
+            for (size_t d = 0; d < n_devs; d++) {
+                if (dev_bytes[d] > max_bytes) {
+                    max_bytes = dev_bytes[d];
+                }
+            }
+        } else {
+            size_t b = 0;
+            for (const ggml_tensor * t : exps) {
+                if (host_expert_weight(t)) {
+                    b += ggml_nbytes(t);
+                }
+            }
             if (b > max_bytes) {
                 max_bytes = b;
             }
@@ -5316,7 +5401,7 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
     return model->tensors_by_name;
 }
 
-void llama_model_moe_cache_preflight(const llama_model * model, size_t aux_reserve_bytes) {
+static void llama_model_moe_cache_preflight_impl(const llama_model * model, size_t aux_reserve_bytes, bool aux_derived) {
     if (model == nullptr) {
         return;
     }
@@ -5334,9 +5419,21 @@ void llama_model_moe_cache_preflight(const llama_model * model, size_t aux_reser
     // post-prefill drop already relies on that (`ggml_backend_dev_slab_work_size(kv.first)`).
     for (const auto & kv : model->moe_host_expert_bytes) {
         if (kv.second > 0) {
-            ggml_backend_dev_moe_cache_preflight(kv.first, kv.second, aux_reserve_bytes, max_host_table);
+            if (aux_derived) {
+                ggml_backend_dev_moe_cache_preflight_derived(kv.first, kv.second, aux_reserve_bytes, max_host_table);
+            } else {
+                ggml_backend_dev_moe_cache_preflight(kv.first, kv.second, aux_reserve_bytes, max_host_table);
+            }
         }
     }
+}
+
+void llama_model_moe_cache_preflight(const llama_model * model, size_t aux_reserve_bytes) {
+    llama_model_moe_cache_preflight_impl(model, aux_reserve_bytes, false);
+}
+
+void llama_model_moe_cache_preflight_derived(const llama_model * model, size_t aux_reserve_bytes) {
+    llama_model_moe_cache_preflight_impl(model, aux_reserve_bytes, true);
 }
 
 void llama_model_moe_cache_forget(const llama_model * model) {
@@ -5365,6 +5462,42 @@ bool llama_moe_cache_stats(const llama_model * model, int64_t * hits, int64_t * 
     }
     for (size_t i = 0; i < model->devices.size(); i++) {
         if (ggml_backend_dev_moe_cache_stats(llama_model_get_device(model, (uint32_t) i), hits, misses, arena_bytes)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_model_host_expert_verdict(const llama_model * model, llama_host_expert_verdict * out) {
+    if (model == nullptr || out == nullptr) {
+        return false;
+    }
+    auto ask = [&](ggml_backend_dev_t dev) -> bool {
+        char state[32]  = "";
+        char fill[96]   = "";
+        int  slots      = 0;
+        int  n_experts  = 0;
+        double cov      = 0.0;
+        if (!ggml_backend_dev_moe_cache_host_pool_verdict(dev, state, sizeof(state), &slots, &n_experts,
+                                                          &cov, fill, sizeof(fill))) {
+            return false;
+        }
+        out->state        = state;
+        out->fill_mode    = fill;
+        out->slots        = slots;
+        out->n_experts    = n_experts;
+        out->coverage_pct = cov;
+        return true;
+    };
+    // Prefer the devices that carry host-resident experts (the real devices; under -sm tensor the model's
+    // own device list is the Meta wrapper).
+    for (const auto & kv : model->moe_host_expert_bytes) {
+        if (kv.second > 0 && ask(kv.first)) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < model->devices.size(); i++) {
+        if (ask(llama_model_get_device(model, (uint32_t) i))) {
             return true;
         }
     }
