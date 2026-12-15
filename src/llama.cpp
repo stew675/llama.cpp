@@ -194,6 +194,7 @@ static bool llama_igpu_arch_validated(const char * description) {
     for (int i = 0; validated[i] != nullptr; ++i) {
         if (std::strstr(description, validated[i]) != nullptr) {
             return true;
+        }
     }
     return false;
 }
@@ -219,6 +220,7 @@ static bool llama_tensor_split_igpu_rank_ok(ggml_backend_dev_t * devs, size_t n_
                     __func__, i, ggml_backend_dev_name(devs[i]), description);
             return true;
         }
+        LLAMA_LOG_ERROR("%s: rank %zu (%s) of this row split is an INTEGRATED device (%s) that this delivery "
                 "does not validate as a split rank, and it is not supported as a SECONDARY rank of a row split: on a "
                 "mixed discrete + integrated box that shape faults in a split prefill (`mul_mat_q`, "
                 "HSA_STATUS_ERROR_MEMORY_FAULT) and takes the process with it (TODO #455).\n",

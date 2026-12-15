@@ -415,6 +415,8 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .gtt_store_arena                = */ nullptr,
     /* .gtt_store_free_bytes           = */ nullptr,
     /* .gtt_store_arena_min            = */ nullptr,
+    /* .mem_pool_separate              = */ nullptr,
+    /* .event_elapsed_time             = */ nullptr,
 };
 
 bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {

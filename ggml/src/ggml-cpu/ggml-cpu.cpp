@@ -895,6 +895,8 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
     /* .gtt_store_arena           = */ nullptr,
     /* .gtt_store_free_bytes      = */ nullptr,
     /* .gtt_store_arena_min       = */ nullptr,
+    /* .mem_pool_separate              = */ nullptr,
+    /* .event_elapsed_time             = */ nullptr,
 };
 
 // CPU backend - backend (reg)
