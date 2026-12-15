@@ -731,6 +731,31 @@ llama_context::llama_context(
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.two_lane_prefill        = params.two_lane_prefill;
+    cparams.bimodal                 = params.bimodal;
+    if (cparams.bimodal) {
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            // The MTP draft context shares the target's model/device but is not the inferencing context
+            // the bimodal arena policy is defined for.
+            cparams.bimodal = false;
+        } else {
+            // --bimodal is supported on ONE discrete GPU only.  Layer/tensor splits
+            // (including a Meta wrapper) and integrated devices are refused here; the option is turned
+            // off with a warning rather than changing the transport/arena behaviour on those layouts.
+            const bool one_phys = model.n_devices_split() == 1 && model.devices.size() == 1 &&
+                                  !model.devices[0].is_meta;
+            const bool discrete = one_phys &&
+                                  ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            if (!discrete) {
+                const char * why = !one_phys ? "multi-device / split layout (layer, tensor or meta split)"
+                                  : ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_IGPU
+                                      ? "integrated GPU (shared host/device memory)"
+                                      : "non-discrete device";
+                LLAMA_LOG_WARN("%s: --bimodal is only supported on a single discrete GPU; disabling it (%s)\n",
+                               __func__, why);
+                cparams.bimodal = false;
+            }
+        }
+    }
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -1385,6 +1410,15 @@ llama_context::llama_context(
                 const bool merge_up_gate = merge_env == nullptr || merge_env[0] == '\0' || atoi(merge_env) != 0;
                 slice = model.max_host_expert_slice_bytes();
                 split_bytes = model.max_host_expert_split_bytes(merge_up_gate);
+                if (cparams.bimodal) {
+                    // With bimodal complete layers pinning the arena, the cache-aware fusions stand
+                    // down and the scheduler merges all of a layer's routed tables into one split;
+                    // size the transport unit from the whole layer so the pipeline slot fits it.
+                    const size_t layer_bytes = model.max_host_expert_layer_bytes();
+                    if (layer_bytes > split_bytes) {
+                        split_bytes = layer_bytes;
+                    }
+                }
                 if (split_bytes > 0) {
                     n_slots = ggml_backend_dev_slab_stage_slots(stage_dev);
                     if (n_slots == 0) {
@@ -1426,7 +1460,8 @@ llama_context::llama_context(
                         // + 256-byte pipeline packing alignment + h2d_stage_buffer slack) per staged input, so
                         // slab stage slots always accept padded alloc_bytes without refusal.  A merged up+gate
                         // split carries two inputs and needs two tails.
-                        const size_t n_inputs = split_bytes > slice ? 2 : 1;
+                        const size_t n_inputs = cparams.bimodal && split_bytes > 2 * slice ? 3
+                                              : (split_bytes > slice ? 2 : 1);
                         const size_t tail_reserve = 2048 * n_inputs;
                         unit += tail_reserve;
                         size_t vram_cap = (size_t) -1;
@@ -4401,6 +4436,21 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_drop_buffers(sched.get());
         }
     }
+    // --bimodal: enter the complete-layer prefill arena layout AFTER the narrow -> wide
+    // compute-buffer drop above and BEFORE graph build/split, so the split is planned against the new
+    // identity tables and the wide work region is reserved (the complete layers are packed above the
+    // recorded wide band + wide-aux margin).  `moe_cache_rearm` leaves the mode at the prefill drop.
+    if (bimodal_enter_pending && lane == 0 && ubatch.n_tokens > 1) {
+        bimodal_enter_pending = false;
+        for (const auto & kv : model.moe_host_expert_bytes) {
+            (void) ggml_backend_dev_moe_cache_bimodal_enter(kv.first);
+        }
+        for (size_t d = 0; d < model.devices.size(); ++d) {
+            if (!model.devices[d].is_meta) {
+                (void) ggml_backend_dev_moe_cache_bimodal_enter(model.devices[d].dev);
+            }
+        }
+    }
     if (drop_now && lane == 0) {
         ggml_backend_sched_drop_buffers(sched.get());
         // re-reserve the widest post-prefill (verify) layout so the first decode graphs fit.
@@ -5092,6 +5142,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+
+    // --bimodal: decide whether this decode call starts a multi-batch prefill.  A batch larger
+    // than the ubatch needs 2+ ubatches by itself; a full-width server chunk with no output rows is an
+    // intermediate prompt chunk (a single-ubatch prompt carries its output row).  The cache enters after
+    // this ubatch's graph reserve/alloc (so the wide band is accounted) and leaves at the prefill drop.
+    bimodal_enter_pending = false;
+    if (cparams.bimodal && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
+            !cparams.embeddings && !batch_inp.tokens.empty()) {
+        const bool multi_ubatch_in_call = n_tokens_all > (uint32_t) cparams.n_ubatch;
+        const bool more_prompt_chunks   = n_tokens_all >= 64u && n_outputs_all == 0;
+        if (multi_ubatch_in_call || more_prompt_chunks) {
+            bimodal_enter_pending = true;
+        }
+    }
 
     if (output_all) {
         // require that all tokens are output
@@ -6790,6 +6854,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
     add(cparams.n_threads);
     add(cparams.n_threads_batch);
     add(cparams.rs_replay);
+    add(cparams.prefill_lanes);
     add(cparams.spec_draft_kv_window);
     add(cparams.kv_region_pool);
     add(cparams.kv_resident_cells);
@@ -9248,6 +9313,7 @@ llama_context_params llama_context_default_params() {
         /*.drop_compute_buffers        =*/ false,
         /*.pos_2d                      =*/ false,
         /*.two_lane_prefill            =*/ false,
+        /*.bimodal                     =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

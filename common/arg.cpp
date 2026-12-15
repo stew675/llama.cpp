@@ -1940,6 +1940,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_REGION_POOL"));
     add_opt(common_arg(
+        {"-tlp", "--two-lane-prefill"},
+        string_format("run consecutive prefill ubatches on two backend schedulers with interleaved splits, so one "
+                      "device's work overlaps another's (default: %s).  OFF by default.  Reaches only a -sm layer "
+                      "split with >= 2 non-CPU backends, pipeline parallelism off (e.g. any -ot override), a target "
+                      "context (never a draft) and no cache-managed routed-expert tier (-ncmoe / -lme / "
+                      "--host-experts / --moe-cache-mib); a requested run that cannot pair logs a WARN and stays "
+                      "single-lane",
+                      params.two_lane_prefill ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.two_lane_prefill = true;
+        }
+    ));
+    add_opt(common_arg(
+        {"--bimodal"}, "[on|off]",
+        string_format("bimodal MoE prefill arena: on a multi-batch prefill, evict the partial MoE expert arena "
+                      "and pin as many COMPLETE expert layers as fit as identity-resident for the prompt; "
+                      "the heat-seeded arena is rebuilt at the prefill -> decode drop.  Supported on a single "
+                      "discrete GPU only; other layouts log a WARN and disable it (default: %s).  OFF by default.",
+                      params.bimodal ? "on" : "off"),
+        [](common_params & params, const std::string & value) {
+            if (common_arg_utils::is_truthy(value)) {
+                params.bimodal = true;
+            } else if (common_arg_utils::is_falsey(value)) {
+                params.bimodal = false;
+            } else {
+                throw std::invalid_argument(string_format(
+                    "error: unknown value for --bimodal: '%s' (use on or off)\n", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_BIMODAL"));
+    add_opt(common_arg(
         {"--kv-offload-dir"}, "DIR",
         "keep the K/V of sparse attention layers in a file in DIR, mapped to host memory (errors on unsupported models; Linux and macOS only, default: off)",
         [](common_params & params, const std::string & value) {
@@ -2664,6 +2695,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
+        {"--wmma-verify"}, "off|auto|N",
+        "run the dense matvecs of a speculative verify batch (N..8 columns) on the RDNA4 WMMA iu8 kernel\n"
+        "family: each weight is dequantized once for all the verified columns, so the cost is nearly flat in\n"
+        "the column count where the K-split kernel becomes instruction bound\n"
+        "default: off (the delivery's own kernels); `auto` = the measured per-type floor (5 columns for Q4_K\n"
+        "and Q5_K, 8 for Q6_K, IQ4_XS and Q8_0), N = that floor for every type (see ENVIRONMENT.md)\n"
+        "WARNING: opt-in and width-split by design -- 1 column always keeps the K-split kernel, so while this\n"
+        "is on the byte-identical greedy/verify contract does NOT hold (see GREEDY-PURITY.md)",
         [](common_params & params, const std::string & value) {
             if (common_arg_utils::is_falsey(value) || value == "off") {
                 params.wmma_verify = 0;

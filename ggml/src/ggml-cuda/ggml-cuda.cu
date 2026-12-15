@@ -7029,6 +7029,9 @@ struct ggml_backend_cuda_comm_context {
     std::vector<cudaEvent_t>    ce_ev_done;
     std::vector<cudaEvent_t>    ce_ev_recv;
     std::vector<cudaEvent_t>    ce_ev_out;
+    // direct-write sequence-parallel all_gather: per-rank dst-free and sender-ready events (compute streams)
+    std::vector<cudaEvent_t>    ce_ev_gfree;
+    std::vector<cudaEvent_t>    ce_ev_gready;
     std::vector<std::pair<int, void *>> ce_old;   // buffers retired on growth, freed at teardown
     size_t                      ce_bytes = 0;
     // Issue #136 (item C): set when a scratch grow failed (OOM) or exceeded the optional budget
@@ -7122,6 +7125,8 @@ struct ggml_backend_cuda_comm_context {
             if (ce_ev_done[i] != nullptr) (void) cudaEventDestroy(ce_ev_done[i]);
             if (ce_ev_recv[i] != nullptr) (void) cudaEventDestroy(ce_ev_recv[i]);
             if (ce_ev_out[i]  != nullptr) (void) cudaEventDestroy(ce_ev_out[i]);
+            if (i < ce_ev_gfree.size()  && ce_ev_gfree[i]  != nullptr) (void) cudaEventDestroy(ce_ev_gfree[i]);
+            if (i < ce_ev_gready.size() && ce_ev_gready[i] != nullptr) (void) cudaEventDestroy(ce_ev_gready[i]);
             if (ce_buf[i] != nullptr) (void) cudaFree(ce_buf[i]);
             if (ce_tmp[i] != nullptr) (void) cudaFree(ce_tmp[i]);
             if (ce_tmp2[i] != nullptr) (void) cudaFree(ce_tmp2[i]);
@@ -9451,6 +9456,19 @@ static bool ggml_backend_cuda_comm_reduce_scatter_tensor(void * comm_ctx_v, stru
 // src[i]: rank i's slice (contiguous).  dst[i]: rank i's whole tensor (contiguous); rank r's slice lands at element
 // off[r].  Anything larger than the scratch is streamed through the receive region in rounds, so a gather never
 // grows the three copy-engine buffers.  false = not served; the caller then gathers with synchronous per-pair copies.
+bool ggml_cuda_ar_ce_all_gather_direct_raw(
+        const int *                     devices,
+        const cudaStream_t *            streams,
+        int                             n_ranks,
+        void * const *                  src,
+        const int64_t *                 src_ne,
+        void * const *                  dst,
+        const int64_t *                 off,
+        int64_t                         ne,
+        ggml_type                       type,
+        cudaEvent_t *                   gfree,
+        cudaEvent_t *                   gready);
+
 static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct ggml_tensor ** src,
                                                      struct ggml_tensor ** dst, const int64_t * off) {
     if (comm_ctx_v == nullptr) {
@@ -9492,13 +9510,60 @@ static bool ggml_backend_cuda_comm_all_gather_tensor(void * comm_ctx_v, struct g
     {
         // never grow a scratch that already exists -- growth retires the old buffers until teardown (~72 MiB per
         // GPU at -ub 4096).  Chunk through what is there; only an empty scratch is created (up to 24 MiB).
+        static const bool full_scratch = [] {
+            const char * e = getenv("GGML_SEQPAR_GATHER_FULL_SCRATCH");
+            return e == nullptr || atoi(e) != 0;
+        }();
         const size_t want = (size_t) (n - 1) * (size_t) n_max * esz;
-        const size_t need = comm_ctx->ce_bytes > 0 ? comm_ctx->ce_bytes : std::min(want, (size_t) 24 << 20);
-        if (!ggml_backend_cuda_comm_ce_reserve(comm_ctx, need, GGML_CUDA_CE_FOR_ALL_GATHER)) {
+        const size_t base_need = comm_ctx->ce_bytes > 0 ? comm_ctx->ce_bytes : std::min(want, (size_t) 24 << 20);
+        if (full_scratch && want > comm_ctx->ce_bytes && want <= (size_t) 64 << 20) {
+            // One round for the 3-device gather at ub4096 instead of two.  A failure (over the scratch
+            // budget / allocation failed) keeps the chunked path instead of declining the gather.
+            (void) ggml_backend_cuda_comm_ce_reserve(comm_ctx, want, GGML_CUDA_CE_FOR_ALL_GATHER);
+        }
+        if (comm_ctx->ce_bytes < base_need) {
+            if (!ggml_backend_cuda_comm_ce_reserve(comm_ctx, base_need, GGML_CUDA_CE_FOR_ALL_GATHER)) {
+                return false;
+            }
+        }
+        if (comm_ctx->ce_bytes < sizeof(nv_bfloat16)) {
             return false;
         }
     }
     const int wire = ggml_get_op_params_i32(dst[0], 0);
+    // Exact direct-write F32 gather on the compute streams (2 ranks, no receive scratch hop): same bytes and
+    // offsets; GGML_SEQPAR_GATHER_DIRECT=0 restores the buffered path.
+    static const bool gather_direct = [] {
+        const char * e = getenv("GGML_SEQPAR_GATHER_DIRECT");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (gather_direct && n == 2 && wire == 0 && comm_ctx->mar == nullptr && !comm_ctx->mixed_ranks &&
+            comm_ctx->ce_ev_gfree.size() >= (size_t) n && comm_ctx->ce_ev_gfree[0] != nullptr) {
+        void *       dsrcs[GGML_CUDA_MAX_DEVICES] = {};
+        void *       ddsts[GGML_CUDA_MAX_DEVICES] = {};
+        int          ddevs[GGML_CUDA_MAX_DEVICES] = {};
+        cudaStream_t dstrm[GGML_CUDA_MAX_DEVICES] = {};
+        int64_t      dsne [GGML_CUDA_MAX_DEVICES] = {};
+        int64_t      doffs[GGML_CUDA_MAX_DEVICES] = {};
+        for (int i = 0; i < n; ++i) {
+            dsrcs[i] = src[i]->data;
+            ddsts[i] = dst[i]->data;
+            ddevs[i] = ((ggml_backend_cuda_context *) comm_ctx->backends[i]->context)->device;
+            dstrm[i] = ((ggml_backend_cuda_context *) comm_ctx->backends[i]->context)->stream();
+            dsne [i] = ggml_nelements(src[i]);
+            doffs[i] = off[i];
+        }
+        const bool ok = ggml_cuda_ar_ce_all_gather_direct_raw(ddevs, dstrm, n, dsrcs, dsne, ddsts, doffs, ne, type,
+                comm_ctx->ce_ev_gfree.data(), comm_ctx->ce_ev_gready.data());
+        if (ok) {
+            static const bool logged = [] {
+                GGML_LOG_INFO("sequence-parallel all_gather: direct-write F32 gather (2 ranks, no receive scratch hop)\n");
+                return true;
+            }();
+            (void) logged;
+        }
+        return ok;
+    }
 
     void *       srcs[GGML_CUDA_MAX_DEVICES] = {};
     void *       dsts[GGML_CUDA_MAX_DEVICES] = {};
@@ -9537,6 +9602,8 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
     ret->ce_ev_done.assign(nb, nullptr);
     ret->ce_ev_recv.assign(nb, nullptr);
     ret->ce_ev_out.assign(nb, nullptr);
+    ret->ce_ev_gfree.assign(nb, nullptr);
+    ret->ce_ev_gready.assign(nb, nullptr);
     for (size_t i = 0; i < nb; ++i) {
         ggml_cuda_set_device(ret->dev_ids[i]);
         // Peer access is OPT-IN (`GGML_CUDA_AR_CE_PEER=1`) since r165, and OFF is the measured default.
@@ -9578,7 +9645,9 @@ static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret)
         if (cudaEventCreateWithFlags(&ret->ce_ev_send[i], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&ret->ce_ev_done[i], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&ret->ce_ev_recv[i], cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&ret->ce_ev_out[i],  cudaEventDisableTiming) != cudaSuccess) {
+            cudaEventCreateWithFlags(&ret->ce_ev_out[i],  cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ret->ce_ev_gfree[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ret->ce_ev_gready[i], cudaEventDisableTiming) != cudaSuccess) {
             return false;
         }
     }
@@ -16047,13 +16116,36 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_HC_MIX:
             if (op->src[2]->type == GGML_TYPE_BF16) {
                 // the BF16 arm replays the mmvf block for K = hc_lr (320 or 256) at n_embd >= 1024 and
-                // hc_dim % 512 == 0 (the chain's rms and down blocks); other shapes take the unfused chain
-                return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                // hc_dim % 512 == 0 (the chain's rms and down blocks); other shapes take the unfused chain.
+                // x may be F32 or BF16 (matching op->type): a BF16 stream replays the untied BF16 chain.
+                return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) &&
+                    op->type == op->src[0]->type && op->src[1]->type == GGML_TYPE_F32 &&
                     op->src[3]->type == GGML_TYPE_BF16 && op->src[0]->ne[1] == 4 &&
                     (op->src[2]->ne[1] == 320 || op->src[2]->ne[1] == 256) && op->src[3]->ne[0] == op->src[2]->ne[1] &&
                     op->src[0]->ne[0] >= 1024 && (op->src[0]->ne[0]*4) % 512 == 0 &&
-                    (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_BF16) &&
-                    op->type == GGML_TYPE_F32;
+                    (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_BF16);
+            }
+            if (op->src[0]->type == GGML_TYPE_BF16) {
+                // BF16-stream Q8_0/Q6_K mixer: only the exact-shape kernels are implemented (hc 4,
+                // n_embd % 32 == 0, hc_dim == 4*n_embd, low rank 256/320, nt <= 8, RDNA3/4 exact down)
+                if (op->type != GGML_TYPE_BF16 || op->src[1]->type != GGML_TYPE_F32 ||
+                    op->src[2]->type != GGML_TYPE_Q8_0) {
+                    return false;
+                }
+                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                const bool exact_ok = GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc);
+                return exact_ok && ggml_get_op_params_i32(op, 0) == 4 &&
+                    (op->src[3]->type == GGML_TYPE_Q8_0 ||
+                     (op->src[3]->type == GGML_TYPE_Q6_K && op->src[3]->ne[0] == QK_K &&
+                      op->src[2]->ne[1] == QK_K && op->src[0]->ne[1] == 4 &&
+                      op->src[0]->ne[0] % 32 == 0 && op->src[3]->ne[1] == 4*op->src[0]->ne[0])) &&
+                    op->src[0]->ne[1] == 4 && op->src[0]->ne[0] % 32 == 0 &&
+                    op->src[2]->ne[0] == 4*op->src[0]->ne[0] &&
+                    op->src[3]->ne[1] == 4*op->src[0]->ne[0] &&
+                    (op->src[2]->ne[1] == 256 || op->src[2]->ne[1] == 320) &&
+                    op->src[3]->ne[0] == op->src[2]->ne[1] &&
+                    (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_Q8_0) &&
+                    op->src[0]->ne[2] >= 1 && op->src[0]->ne[2] <= 8;
             }
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_Q8_0 &&
@@ -16065,8 +16157,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32 || op->src[4]->type == GGML_TYPE_Q8_0) &&
                 op->type == GGML_TYPE_F32;
         case GGML_OP_HC_COMBINE:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) &&
+                op->src[1]->type == op->src[0]->type && op->src[2]->type == op->src[0]->type &&
+                op->type == op->src[0]->type;
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
@@ -16234,12 +16327,20 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
     ggml_cuda_set_device(dev_ctx->device);
 
     cudaEvent_t event;
-    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
     // block 0019 (two-lane-prefill): only the elapsed-time diagnostic (GGML_SCHED_PAIR_DEBUG>=3) needs a TIMING
     // event, and a timing event is the more expensive one to record.  Keep every other event non-timing so the
     // patch costs the default path nothing.  `hipEventDefault`/`cudaEventDefault` and the elapsed-time query
     // have no hipify alias, so they follow the `#ifdef GGML_USE_HIP` form this file already uses (the per-op
     // timing block) -- an unguarded `hip*` spelling does not compile for CUDA (nvcc).
+    static const bool timing_events = [] {
+        const char * e = getenv("GGML_SCHED_PAIR_DEBUG");
+        return e != nullptr && atoi(e) >= 3;
+    }();
+#ifdef GGML_USE_HIP
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, timing_events ? hipEventDefault : hipEventDisableTiming));
+#else
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, timing_events ? cudaEventDefault : cudaEventDisableTiming));
+#endif
 
     return new ggml_backend_event {
         /* .device  = */ dev,
@@ -16263,6 +16364,38 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 
+static bool ggml_backend_cuda_device_event_elapsed_time(ggml_backend_dev_t dev_a, ggml_backend_dev_t dev_b,
+        ggml_backend_event_t a, ggml_backend_event_t b, double * ms) {
+    (void) dev_a;
+    (void) dev_b;
+    float f = 0;
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+#ifdef GGML_USE_HIP
+    const bool elapsed_ok = hipEventElapsedTime(&f, (hipEvent_t) a->context, (hipEvent_t) b->context) == hipSuccess;
+#else
+    const bool elapsed_ok = cudaEventElapsedTime(&f, (cudaEvent_t) a->context, (cudaEvent_t) b->context) == cudaSuccess;
+#endif
+    if (!elapsed_ok) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    *ms = f;
+    return true;
+}
+
+// wip/slab-ring-region (issue #164): the H2D staging-ring cap.  `GGML_CUDA_SLAB_RING_MIB` is a verbatim
+// per-GPU override; otherwise the context auto-sizes it (`slab_set_ring_cap`) from the ubatch and the
+// host-expert device count.  `g_ring_max_table` is stashed by the preflight so the recompute has the model
+// bound the cap clamps against.  6144 MiB is the fallback for a consumer that never auto-sizes.
+static size_t g_h2d_ring_cap_bytes = 0;
+static size_t g_ring_max_table    = 0;
+
+// wip/slab-ring-region (issue #164): the transport region's CAP, published by `llama_context` (`slab_set_stage_cap`)
+// together with one buffer's bytes (`slab_set_stage_unit`); the backend derives the region as `unit x depth`, capped
+// by this.  `g_stage_max_table` is stashed by the preflight so the pre-context estimate has the model bound it clamps
+// against.  6144 MiB is the fallback for a consumer that never auto-sizes.
 static size_t g_h2d_stage_cap_bytes = 0;
 static size_t g_stage_max_table    = 0;
 // wip/flash-next-prefill: ONE transport buffer's bytes, published by `llama_context` (`slab_set_stage_unit`).  The
@@ -16758,6 +16891,16 @@ static bool ggml_backend_cuda_device_moe_cache_rearm(ggml_backend_dev_t dev) {
     return rearmed;
 }
 
+static bool ggml_backend_cuda_device_moe_cache_bimodal_enter(ggml_backend_dev_t dev) {
+    (void) dev;
+    return moe_cache_bimodal_enter();
+}
+
+static bool ggml_backend_cuda_device_moe_cache_bimodal_active(ggml_backend_dev_t dev) {
+    (void) dev;
+    return moe_cache_bimodal_active();
+}
+
 // issue #130: route the host-pool entry points through the device API so that libllama does not
 // forward-declare and call a ggml-cuda symbol directly (a backend-DL build, and a Windows DLL, only
 // export what is marked GGML_API).  The pool is global in ggml-cuda, so any CUDA device serves.
@@ -16771,6 +16914,13 @@ static void ggml_backend_cuda_device_moe_cache_set_host_pool(ggml_backend_dev_t 
 static void ggml_backend_cuda_device_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct) {
     GGML_UNUSED(dev);
     moe_cache_set_host_fill_mode(direct);
+}
+
+static bool ggml_backend_cuda_device_moe_cache_host_pool_verdict(ggml_backend_dev_t dev,
+        char * state, size_t state_len, int * slots, int * n_experts, double * coverage_pct,
+        char * fill_mode, size_t fill_len) {
+    GGML_UNUSED(dev);
+    return moe_cache_host_pool_verdict(state, state_len, slots, n_experts, coverage_pct, fill_mode, fill_len);
 }
 
 static void ggml_backend_cuda_device_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes,
@@ -17113,6 +17263,10 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
     /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
     /* .mem_pool_separate         = */ ggml_backend_cuda_device_mem_pool_separate,
+    /* .event_elapsed_time       = */ ggml_backend_cuda_device_event_elapsed_time,
+    /* .moe_cache_host_pool_verdict = */ ggml_backend_cuda_device_moe_cache_host_pool_verdict,
+    /* .moe_cache_bimodal_enter    = */ ggml_backend_cuda_device_moe_cache_bimodal_enter,
+    /* .moe_cache_bimodal_active   = */ ggml_backend_cuda_device_moe_cache_bimodal_active,
 };
 
 // backend reg
@@ -17203,6 +17357,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+
+// wip/kv-residency (TODO #117): the KV cache reaches the region buffer type by proc address, so the delivery
+// library gains no new public symbol and a backend without VMM simply does not answer.
+//   ggml_backend_cuda_kv_region_buft : ggml_backend_buffer_type_t (*)(ggml_backend_dev_t)  -- nullptr = no region
+//   ggml_backend_cuda_kv_region_grow : int (*)(ggml_backend_buffer_t, uint32_t n_cells, uint32_t n_used)
+//                                      -- 1 ok, 0 n/a, -1 refused   (n_used = the unpadded extent: the
+//                                      window's spill boundary follows it, the MAPPING follows n_cells)
 static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_for_dev(ggml_backend_dev_t dev) {
     for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
         if (ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i) == dev) {

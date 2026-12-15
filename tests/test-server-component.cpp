@@ -341,9 +341,16 @@ static void test_server_prompt_cache_disk(testing & t) {
             p.wmma_verify = -1;
             t.assert_true("compat wmma_verify", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
         }
+        {
+            common_params p = params;
+            p.two_lane_prefill = true;
+            t.assert_true("compat two_lane_prefill", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
+        {
             common_params p = params;
             p.kv_region_pool = 1;
             t.assert_true("compat kv_region_pool", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+        }
         {
             common_params p = params;
             p.kv_resident_cells = 4096;

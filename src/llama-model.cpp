@@ -3415,6 +3415,55 @@ size_t llama_model::max_host_expert_split_bytes(bool merge_up_gate) const {
     return max_bytes;
 }
 
+size_t llama_model::max_host_expert_layer_bytes() const {
+    const size_t n_devs = get_split_state_ud.n_devices;
+    const bool   split  = n_devs > 1 && n_devs <= GGML_BACKEND_META_MAX_DEVICES && get_split_state_ud.model != nullptr;
+    const auto host_expert_weight = [](const ggml_tensor * t) {
+        if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+            return false;
+        }
+        if (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            return false;
+        }
+        return std::string(t->name).find("exps") != std::string::npos;
+    };
+    size_t max_bytes = 0;
+    for (const auto & layer : layers) {
+        const ggml_tensor * exps[4] = {
+            layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps,
+        };
+        if (split) {
+            std::vector<size_t> dev_bytes((size_t) n_devs, 0);
+            for (const ggml_tensor * t : exps) {
+                if (!host_expert_weight(t)) {
+                    continue;
+                }
+                const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(
+                        t, const_cast<void *>(static_cast<const void *>(&get_split_state_ud)));
+                for (size_t d = 0; d < n_devs; d++) {
+                    dev_bytes[d] += ggml_backend_meta_split_dev_bytes(t, &ss, n_devs, d);
+                }
+            }
+            for (size_t d = 0; d < n_devs; d++) {
+                if (dev_bytes[d] > max_bytes) {
+                    max_bytes = dev_bytes[d];
+                }
+            }
+        } else {
+            size_t b = 0;
+            for (const ggml_tensor * t : exps) {
+                if (host_expert_weight(t)) {
+                    b += ggml_nbytes(t);
+                }
+            }
+            if (b > max_bytes) {
+                max_bytes = b;
+            }
+        }
+    }
+    return max_bytes;
+}
+
 // TODO #124: keep this in step with the split-state callback's own MIRRORED rule for `cache_k_*`/`cache_v_*`
 // (`llama_meta_device_get_split_state`, above): HRM_TEXT replicates every cache tensor, and dsv4
 // (DEEPSEEK4/41, or DFLASH with the hyper-connection state) mirrors the KV cache and its state tensors.
@@ -5361,6 +5410,42 @@ bool llama_moe_cache_stats(const llama_model * model, int64_t * hits, int64_t * 
     }
     for (size_t i = 0; i < model->devices.size(); i++) {
         if (ggml_backend_dev_moe_cache_stats(llama_model_get_device(model, (uint32_t) i), hits, misses, arena_bytes)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_model_host_expert_verdict(const llama_model * model, llama_host_expert_verdict * out) {
+    if (model == nullptr || out == nullptr) {
+        return false;
+    }
+    auto ask = [&](ggml_backend_dev_t dev) -> bool {
+        char state[32]  = "";
+        char fill[96]   = "";
+        int  slots      = 0;
+        int  n_experts  = 0;
+        double cov      = 0.0;
+        if (!ggml_backend_dev_moe_cache_host_pool_verdict(dev, state, sizeof(state), &slots, &n_experts,
+                                                          &cov, fill, sizeof(fill))) {
+            return false;
+        }
+        out->state        = state;
+        out->fill_mode    = fill;
+        out->slots        = slots;
+        out->n_experts    = n_experts;
+        out->coverage_pct = cov;
+        return true;
+    };
+    // Prefer the devices that carry host-resident experts (the real devices; under -sm tensor the model's
+    // own device list is the Meta wrapper).
+    for (const auto & kv : model->moe_host_expert_bytes) {
+        if (kv.second > 0 && ask(kv.first)) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < model->devices.size(); i++) {
+        if (ask(llama_model_get_device(model, (uint32_t) i))) {
             return true;
         }
     }

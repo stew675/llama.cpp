@@ -752,6 +752,19 @@ extern "C" {
         // only used by GGML_SCHED_PAIR_DEBUG diagnostics.  APPENDED at the very end for the positional-
         // initializer reason above; zero-initialized for backends that do not answer (the elapsed-time debug
         // output is then simply skipped).
+        bool    (*event_elapsed_time)(ggml_backend_dev_t dev_a, ggml_backend_dev_t dev_b, ggml_backend_event_t a, ggml_backend_event_t b, double * ms);
+
+        // wip/host-expert-coverage step 3: the RESOLVED host-expert pool verdict for the server's /props
+        // field (state MIRROR / NEAR-MIRROR / COMPLEMENT / NONE, slots/n_experts/coverage and the effective
+        // fill mode).  APPENDED at the very end for the positional-initializer reason above;
+        // zero-initialized for backends that have no host pool to answer for.
+        bool (*moe_cache_host_pool_verdict)(ggml_backend_dev_t dev, char * state, size_t state_len,
+                                            int * slots, int * n_experts, double * coverage_pct,
+                                            char * fill_mode, size_t fill_len);
+
+        // --bimodal: enter the complete-layer prefill arena layout.
+        bool (*moe_cache_bimodal_enter)(ggml_backend_dev_t dev);
+        bool (*moe_cache_bimodal_active)(ggml_backend_dev_t dev);
     };
 
 
