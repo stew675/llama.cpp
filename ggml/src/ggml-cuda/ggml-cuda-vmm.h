@@ -79,7 +79,9 @@ void   ggml_cuda_slab_extend_all();
 void   ggml_cuda_slab_headroom_at_least_mib(size_t mib);
 // fit-slab-accounting revival (G3): the draft-context VRAM the MoE preflight projected; the slab reserve
 // is sized from it (plus the headroom) because the slab is created before the draft context.
-void   ggml_cuda_slab_set_aux_reserve(size_t bytes);
+// wip/slab-draft-aux-reserve: `derived` marks the authoritative context-derived estimate (from `common`);
+// once a derived value is recorded a later non-derived (flat model-load default) write is ignored.
+void   ggml_cuda_slab_set_aux_reserve(size_t bytes, bool derived);
 // The arena's allocation unit (fine: the slab is one mapping, so this is bookkeeping only).
 size_t ggml_cuda_slab_arena_unit  (int device);
 // Base of the work region for a `need`-byte compute buffer, moving the boundary up (evicting the arena

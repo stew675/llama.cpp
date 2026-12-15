@@ -473,6 +473,14 @@ extern "C" {
 
         // Optional full-Meta-split compute scope (enter=true before subgraphs/allreduces, enter=false after).
         void (*moe_cache_split_scope)(ggml_backend_t backend, bool enter);
+
+        // (optional) APPENDED: will this `set_tensor_async` call have copied the caller's host source into
+        // backend-owned stable staging BEFORE it returns (snapshot at issue)?  A true answer lets the
+        // scheduler skip the conservative split-backend synchronize for a copied host input: the caller may
+        // overwrite the source as soon as the call returns.  NULL / false = the conservative reading (the
+        // source stays live until the queued copy completes, so the scheduler drains the split backend).
+        bool (*set_tensor_async_snapshots)(ggml_backend_t backend, const struct ggml_tensor * tensor,
+                                           const void * data, size_t size);
     };
 
 
@@ -752,6 +760,24 @@ extern "C" {
         // only used by GGML_SCHED_PAIR_DEBUG diagnostics.  APPENDED at the very end for the positional-
         // initializer reason above; zero-initialized for backends that do not answer (the elapsed-time debug
         // output is then simply skipped).
+        bool    (*event_elapsed_time)(ggml_backend_dev_t dev_a, ggml_backend_dev_t dev_b, ggml_backend_event_t a, ggml_backend_event_t b, double * ms);
+
+        // wip/host-expert-coverage step 3: the RESOLVED host-expert pool verdict for the server's /props
+        // field (state MIRROR / NEAR-MIRROR / COMPLEMENT / NONE, slots/n_experts/coverage and the effective
+        // fill mode).  APPENDED at the very end for the positional-initializer reason above;
+        // zero-initialized for backends that have no host pool to answer for.
+        bool (*moe_cache_host_pool_verdict)(ggml_backend_dev_t dev, char * state, size_t state_len,
+                                            int * slots, int * n_experts, double * coverage_pct,
+                                            char * fill_mode, size_t fill_len);
+
+        // --bimodal: enter the complete-layer prefill arena layout.
+        bool (*moe_cache_bimodal_enter)(ggml_backend_dev_t dev);
+        bool (*moe_cache_bimodal_active)(ggml_backend_dev_t dev);
+
+        // (optional) wip/slab-draft-aux-reserve: the derived (authoritative) slab aux reserve variant of
+        // `moe_cache_preflight`.  APPENDED at the very end for the positional-initializer reason above;
+        // zero-initialized for backends that do not set it (they take `moe_cache_preflight`).
+        bool (*moe_cache_preflight_derived)(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes);
     };
 
 

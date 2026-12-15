@@ -337,6 +337,41 @@ static void ggml_backend_meta_device_slab_set_stage_unit(ggml_backend_dev_t dev,
     }
 }
 
+// --bimodal: the expert cache is process-global, so the Meta wrapper answers from its child devices
+// (enter once through any child; active if any child reports the global state).
+static bool ggml_backend_meta_device_moe_cache_bimodal_enter(ggml_backend_dev_t dev) {
+    ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
+    bool any = false;
+    for (ggml_backend_dev_t d : ctx->simple_devs) {
+        if (ggml_backend_dev_moe_cache_bimodal_enter(d)) {
+            any = true;
+        }
+    }
+    return any;
+}
+
+static bool ggml_backend_meta_device_moe_cache_bimodal_active(ggml_backend_dev_t dev) {
+    ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
+    for (ggml_backend_dev_t d : ctx->simple_devs) {
+        if (ggml_backend_dev_moe_cache_bimodal_active(d)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The slab is armed process-wide on CUDA, but the meta wrapper must still forward the answer so the
+// generic transport selector's "slab enabled but no region carved" rule sees the children.
+static bool ggml_backend_meta_device_slab_enabled(ggml_backend_dev_t dev) {
+    ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
+    for (ggml_backend_dev_t d : ctx->simple_devs) {
+        if (ggml_backend_dev_slab_enabled(d)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void ggml_backend_meta_device_slab_narrow2_floor(ggml_backend_dev_t dev, size_t bytes) {
     // forward to the simple devices: the meta device owns no slab of its own
     ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
@@ -394,7 +429,7 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .slab_stage_region     = */ ggml_backend_meta_device_slab_stage_region,
     /* .slab_set_stage_cap    = */ ggml_backend_meta_device_slab_set_stage_cap,
     /* .slab_set_stage_unit   = */ ggml_backend_meta_device_slab_set_stage_unit,
-    /* .slab_enabled         = */ nullptr,
+    /* .slab_enabled         = */ ggml_backend_meta_device_slab_enabled,
     /* .slab_stage_slots      = */ ggml_backend_meta_device_slab_stage_slots,
     // The optional hooks appended to `ggml_backend_device_i` after the slab ones: the meta device owns no host
     // master, no heat prior and no GTT store of its own -- host experts are backed by the simple devices' own
@@ -415,6 +450,11 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .gtt_store_arena                = */ nullptr,
     /* .gtt_store_free_bytes           = */ nullptr,
     /* .gtt_store_arena_min            = */ nullptr,
+    /* .mem_pool_separate              = */ nullptr,
+    /* .event_elapsed_time             = */ nullptr,
+    /* .moe_cache_host_pool_verdict    = */ nullptr,
+    /* .moe_cache_bimodal_enter        = */ ggml_backend_meta_device_moe_cache_bimodal_enter,
+    /* .moe_cache_bimodal_active       = */ ggml_backend_meta_device_moe_cache_bimodal_active,
 };
 
 bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
@@ -2858,7 +2898,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
-    buf_ctx->stc_compute_index[g_meta_view_slot] = buf_ctx->stc_compute_index_next[g_meta_view_slot];
+    // A scratch view belongs to no graph: rotating the pair here would drop the registration of the graph that is
+    // still live, and a reused graph (or one rebuilt from its views when its uid is renewed) would then look its
+    // nodes up in the empty container and hit GGML_ASSERT(bcj.nodes[i]) below.
+    if (!g_meta_scratch_views) {
+        buf_ctx->stc_compute_index[g_meta_view_slot] = buf_ctx->stc_compute_index_next[g_meta_view_slot];
+    }
     return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
 }
 
@@ -6110,10 +6155,10 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const 
     if (!ggml_backend_buffer_is_meta(weight_cpy->buffer)) {
         return false;
     }
-    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(weight_cpy, /*assume_sync =*/ false);
-    if (ss.n_segments != 1 || ss.nr[0] != 1 || ss.axis < 0 || ss.axis >= GGML_MAX_DIMS) {
-        return false;
-    }
+    // No contiguous-axis-1 restriction here: a fused/segmented host table (`ffn_gate_up_exps`,
+    // ss.n_segments > 1) is registered per device with its slice list, and the simple CUDA take-over is
+    // keyed on (host master, device) and sets the alias for that device's simple tensor.  All-or-nothing
+    // across the split keeps the identity redirect consistent with the Meta consumer.
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     bool all = true;
     for (size_t j = 0; j < n_backends; j++) {
@@ -6140,10 +6185,9 @@ static bool ggml_backend_meta_moe_cache_in_place(ggml_backend_t backend, const s
     if (!ggml_backend_buffer_is_meta(weight_cpy->buffer)) {
         return false;
     }
-    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(weight_cpy, /*assume_sync =*/ false);
-    if (ss.n_segments != 1 || ss.nr[0] != 1 || ss.axis < 0 || ss.axis >= GGML_MAX_DIMS) {
-        return false;
-    }
+    // A fused/segmented table is registered per device with its slice list and its identity arena holds
+    // this device's whole slice, so the simple in-place predicate answers it exactly like an unfused table
+    // (it is keyed on the host master + this device).  Every device must agree (all-or-nothing).
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     bool any = false;
     for (size_t j = 0; j < n_backends; j++) {

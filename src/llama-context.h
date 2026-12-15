@@ -77,6 +77,7 @@ struct llama_context {
     uint32_t n_ctx_seq() const;
     uint32_t n_batch()   const;
     uint32_t n_ubatch()  const;
+    uint32_t n_prefill_lanes() const; // halo-hybrid: 1, or 2 with two-lane prefill
     uint32_t n_seq_max() const;
 
     uint32_t n_threads()       const;
@@ -194,6 +195,13 @@ struct llama_context {
     // halo-hybrid: the first half of process_ubatch (apply memory, build or reuse the graph, allocate it on
     // the lane's scheduler, set the inputs) without computing it. lane 0 is the main scheduler, lane 1 the
     // second prefill lane. Compute with graph_compute (lane 0) or graph_compute_pair (both).
+    llm_graph_result * prepare_ubatch(
+                const llama_ubatch & ubatch,
+                    llm_graph_type   gtype,
+            llama_memory_context_i * mctx,
+                       ggml_status & ret,
+                               int   lane);
+
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
@@ -212,6 +220,8 @@ struct llama_context {
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+
+    // the backend that owns a state tensor's buffer (nullptr if none).  Fold (r96, PR #189).
     ggml_backend_t state_backend(const ggml_tensor * t);
 
     // The batched state copy's DESTINATION: one PACKED pinned region per simple device of a `-sm tensor` split, and
@@ -352,6 +362,10 @@ private:
     // from backend into host-side embd_layer_inp buffers
     // sched_x: the scheduler that owns the graph; lane 1 of the two-lane prefill passes its own sched,
     //   otherwise the context's own (nullptr).
+    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens,
+                              ggml_backend_sched_t sched_x = nullptr);
+
+    // pinned host rows the *host* layer-input extraction reads (allocated on first use, issue #240)
     bool layer_inp_host_reserve();
 
     // the pinned host buffer type the output buffer (and the host layer-input rows) are allocated from
@@ -385,10 +399,21 @@ public:
     ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched = nullptr);
 
     // halo-hybrid: compute the graphs prepared on both lanes with their splits interleaved
+    ggml_status graph_compute_pair(bool batched);
+    ggml_backend_sched_t lane_sched(int lane) const;
+    llm_graph_result *   lane_res(int lane);
+
     // reserve a graph with a dummy ubatch of the specified size
+    // packed_kq_mask: build the measure graph with the packed kq mask even when the derived form is
+    //   enabled, so the reserved buffers cover a batch the derived form cannot serve (see the note in
+    //   graph_reserve).  Pass kq_mask_packed_reachable() for a worst-case reserve; the fused-op
+    //   support probes must NOT set it - they verify the derived form is present in the graph.
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
         bool packed_kq_mask = false, bool reserve_injection = false, int lane = 0);
+
+    // true when a batch the derived kq mask cannot serve is reachable at runtime, i.e. when the
+    // compute reserve must be sized for the packed mask - see the definition for the full reasoning
     bool kq_mask_packed_reachable() const;
 
     // TODO #96: the width of the decode/verify layout the slab must keep always-resident.
@@ -431,6 +456,8 @@ private:
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
+
+    // swap the second scheduler (and its graph-reuse state) in or out of `sched`, creating it on first use
     void sched_alt_select(bool alt);
 
     // The Meta backend keeps, per (buffer, view slot), a rotating pair of view containers, and a graph must be
@@ -594,6 +621,8 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+    ggml_backend_sched_ptr sched_lane; // halo-hybrid: second scheduler (own compute buffers) for two-lane prefill
+    bool                   lanes_sync_pending = false; // halo-hybrid: a lane pair is in flight; drain before a graph that skips prepare_ubatch
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
@@ -606,6 +635,12 @@ private:
 
     sched_params sched_params_cur;
 
+    // The MTP draft context alternates a no-output ingest graph and a 1-token draft-step graph every cycle; with
+    // one scheduler each switch re-splits and re-allocates the graph.  The graphs with outputs run on a second
+    // scheduler, so both stay allocated and are reused.  It is swapped into `sched` only while a decode or encode
+    // runs (LLAMA_DRAFT_SCHED2=0: off).  A DFlash/DFlash2 draft alternates unlike graphs that BOTH have no
+    // outputs (a KV injection and a noise block whose lattice comes from h_nextn), so there the batch kind picks
+    // the slot - see `sched_alt_for()`.
     ggml_backend_sched_ptr sched_alt;
     bool                   sched_alt_in_use = false;
 
@@ -690,12 +725,13 @@ private:
     struct gf_res_arena {
         llm_graph_result_ptr   res;
         ggml_backend_sched_ptr sched;             // created on first use, kept when the arena takes a new topology
-        ggml_backend_sched_t   sched_owner = nullptr; // the scheduler the graph was allocated in
+        ggml_backend_sched_t   sched_owner = nullptr; // the top-level scheduler (active `sched`) the arena's graph belongs to
         bool                   on_main   = false; // the last graph of res was allocated in the main scheduler
         bool                   allocated = false; // res is allocated in that scheduler
         uint64_t               last_used = 0;
     };
     std::vector<gf_res_arena> gf_res_prev;
+    llm_graph_result_ptr gf_res_prev_lane;   // halo-hybrid: the reuse state of the second prefill lane
     llm_graph_result_ptr gf_res_reserve;
 
     // each arena costs host memory and the creation of its scheduler, more of them do not give more reuse when the
@@ -712,6 +748,7 @@ private:
     // the graph allocated in the main scheduler
     llm_graph_result * gf_res_prev_active = nullptr;
     llm_graph_result * gf_res_prev_active_alt = nullptr; // the reuse state of the scheduler not in `sched`
+    llm_graph_result * gf_res_prev_active_lane = nullptr; // halo-hybrid: the reuse state of the second prefill lane
 
     // the graph of the last computed ubatch, on any scheduler
     llm_graph_result * gf_res_last = nullptr;
@@ -828,6 +865,8 @@ private:
     // was placed, so the slab could carve the H2D staging ring for the first prefill (not only after the
     // first prefill -> decode transition).
     bool slab_narrow_pinned = false;
+    // --bimodal: enter the complete-layer prefill layout on the next prepared ubatch.
+    bool bimodal_enter_pending = false;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;

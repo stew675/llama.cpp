@@ -1223,6 +1223,12 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
         add_delta(server_chat_msg_diff_to_json_oaicompat(diff));
     }
 
+    // An incomplete UTF-8 token may produce no text delta yet; still emit a
+    // chunk carrying its logprobs so token/prob observation is complete.
+    if (deltas.empty() && prob_output.probs.size() > 0) {
+        add_delta(json { {"content", ""} });
+    }
+
     if (!deltas.empty()) {
         auto & last_json = deltas[deltas.size() - 1];
         GGML_ASSERT(last_json.at("choices").size() >= 1);

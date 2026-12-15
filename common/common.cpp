@@ -2376,7 +2376,10 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                     __func__, (double) mtp_subset.per_device / 1048576.0,
                     (double) mtp_subset.total / 1048576.0);
         }
-        llama_model_moe_cache_preflight(model, aux_bytes);
+        // wip/slab-draft-aux-reserve: THIS is the derived, target+draft CONTEXT reserve -- the authoritative
+        // slab aux writer.  A later model-load preflight (the separate draft model's own load, which can only
+        // pass the flat weights-inclusive default) must not overwrite it.
+        llama_model_moe_cache_preflight_derived(model, aux_bytes);
     }
 
     // wip/slab-transient-absorption (step 4): load the draft MODEL now, BEFORE the target context.  The
@@ -2560,26 +2563,6 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
 }
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool preload_draft) {
-    // A WINDOWED KV run gets the loader's anon+mlock staging path BY DEFAULT (wip/adaptive-kv-stream-comparison,
-    // PROGRESS.md §S3.9).  The staged transport's win is measured AWAY under a non-mapped --load-mode: `-lm
-    // dio`/`mlock`/`none` read 16.5 t/s where the mapped family reads 24.7 on the x16 box, and 9.4 against 14.3
-    // on the 3-GPU box (the same 0.66 ratio), because the difference is the LOADER's host staging and nothing the
-    // ring controls.  The loader is the only place it can be decided, and it has to be decided here: the request
-    // is known from the parsed params, and the model is loaded below (the fit's `auto` decision comes later and
-    // cannot reach the loader, which is why `auto` counts as a request).
-    //
-    // SCOPED TO A WINDOWED RUN ON PURPOSE.  With no window requested this sets nothing, so a non-windowed run
-    // loads through exactly the path that ships today and the wider host-allocation policy stays where it belongs
-    // (wip/host-memory-unification/).  An explicit LLAMA_LOAD_ANON_MLOCK=0/1 always wins in both directions.
-    // The arm itself is Linux-only (anon mmap + mlock); off Linux a windowed run keeps the normal
-    // staging path (issue #591).
-#if defined(__linux__)
-    if ((params.kv_resident_cells != 0 || !common_get_env("LLAMA_KV_RESIDENT_CELLS").empty()) &&
-            common_get_env("LLAMA_LOAD_ANON_MLOCK").empty()) {
-        common_set_env("LLAMA_LOAD_ANON_MLOCK", "1");
-    }
-#endif
-
     // --spec-draft-n-max is capped at 15 (a clamp, not an error).  There are two independent
     // bounds, and they have different severities:
     //
@@ -3153,6 +3136,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
     cparams.drop_compute_buffers = params.drop_compute_buffers;
+    cparams.two_lane_prefill    = params.two_lane_prefill;
+    cparams.bimodal             = params.bimodal;
+    // the delivery's KV-placement options (block 15; all three default off since r247)
     cparams.spec_draft_kv_window = params.speculative.draft.kv_window;
     cparams.kv_region_pool       = params.kv_region_pool;
     cparams.kv_resident_cells    = params.kv_resident_cells;

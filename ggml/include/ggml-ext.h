@@ -4,6 +4,9 @@
 // touches these declarations does not invalidate every translation unit.
 #include "ggml.h"
 
+// Forward declaration so this narrow header can name a backend device without pulling in the hub header.
+struct ggml_backend_device;
+
 // Extra FLASH_ATTN_EXT / LIGHTNING_INDEXER_TOPK src slots (delivery-only, top of the range).
 #define GGML_FA_EXT_SRC_SPARSE_TOPK        11
 #define GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS 4
@@ -94,6 +97,17 @@ extern "C" {
     // an op_params slot the op does not use; inert for every other backend.  ggml_get_split_hint returns -1 if unset.
     GGML_API void ggml_set_split_hint(struct ggml_tensor * tensor, int dim);
     GGML_API int  ggml_get_split_hint(const struct ggml_tensor * tensor);
+
+    // wip/slab-draft-aux-reserve: MoE expert cache preflight with an AUTHORITATIVE (derived) slab auxiliary
+    // reserve.  `aux_reserve_bytes` comes from the target+draft context derivation (`common`), not from the
+    // flat weights-inclusive model-load default, and the slab must keep it against any later coarse preflight
+    // (a separate draft model's own load).  Backends without a cache, or without a derived-capable preflight,
+    // fall back to `ggml_backend_dev_moe_cache_preflight`.
+    GGML_API bool ggml_backend_dev_moe_cache_preflight_derived(
+            struct ggml_backend_device * dev,
+            size_t host_expert_bytes,
+            size_t aux_reserve_bytes,
+            size_t max_host_table_bytes);
 
 #ifdef __cplusplus
 }
