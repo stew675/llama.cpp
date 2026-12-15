@@ -2771,6 +2771,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
     cparams.drop_compute_buffers = params.drop_compute_buffers;
+    cparams.two_lane_prefill    = params.two_lane_prefill;
+    // the delivery's KV-placement options (block 15; all three default off since r247)
     cparams.spec_draft_kv_window = params.speculative.draft.kv_window;
     cparams.kv_region_pool       = params.kv_region_pool;
     cparams.kv_resident_cells    = params.kv_resident_cells;

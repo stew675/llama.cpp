@@ -1897,6 +1897,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_REGION_POOL"));
     add_opt(common_arg(
+        {"-tlp", "--two-lane-prefill"},
+        string_format("run consecutive prefill ubatches on two backend schedulers with interleaved splits, so one "
+                      "device's work overlaps another's (default: %s).  OFF by default.  Reaches only a -sm layer "
+                      "split with >= 2 non-CPU backends, pipeline parallelism off (e.g. any -ot override), a target "
+                      "context (never a draft) and no cache-managed routed-expert tier (-ncmoe / -lme / "
+                      "--host-experts / --moe-cache-mib); a requested run that cannot pair logs a WARN and stays "
+                      "single-lane",
+                      params.two_lane_prefill ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.two_lane_prefill = true;
+        }
+    ));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",
@@ -2614,6 +2627,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
+        {"--wmma-verify"}, "off|auto|N",
+        "run the dense matvecs of a speculative verify batch (N..8 columns) on the RDNA4 WMMA iu8 kernel\n"
+        "family: each weight is dequantized once for all the verified columns, so the cost is nearly flat in\n"
+        "the column count where the K-split kernel becomes instruction bound\n"
+        "default: off (the delivery's own kernels); `auto` = the measured per-type floor (5 columns for Q4_K\n"
+        "and Q5_K, 8 for Q6_K, IQ4_XS and Q8_0), N = that floor for every type (see ENVIRONMENT.md)\n"
+        "WARNING: opt-in and width-split by design -- 1 column always keeps the K-split kernel, so while this\n"
+        "is on the byte-identical greedy/verify contract does NOT hold (see GREEDY-PURITY.md)",
         [](common_params & params, const std::string & value) {
             if (common_arg_utils::is_falsey(value) || value == "off") {
                 params.wmma_verify = 0;
