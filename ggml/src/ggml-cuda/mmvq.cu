@@ -1051,7 +1051,7 @@ static __global__ void mul_mat_vec_q(
             }
 
             float result_val = 0.0f;
-            if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_dst)) {
+            if (threadIdx.x == uint32_t(i) && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_dst)) {
                 result_val = tmp[j][i];
                 if constexpr (has_fusion) {
                     if (use_scale) {

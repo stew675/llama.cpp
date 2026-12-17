@@ -115,6 +115,8 @@ ggml_add_backend_library(ggml-hip
                          ${GGML_SOURCES_ROCM}
                         )
 
+target_compile_options(ggml-hip PRIVATE "-include" "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/device-pass.h")
+
 # ---- PER-ARCH BACKEND VARIANT (r401) -------------------------------------------------------------
 # A fat multi-arch HIP backend library cannot link past ~2 GiB: x86-64 has no 64-bit TLS relocation, so
 # `.got` must stay within +-2 GiB of every TLS-referencing instruction, and the ARCH COUNT is what pushes
