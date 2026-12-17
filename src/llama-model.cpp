@@ -5582,3 +5582,12 @@ void llama_model::check_host_expert_split_shares() const {
                 n_bad, n_seen, worst.c_str()));
     }
 }
+
+std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, const char * name) {
+    std::vector<ggml_tensor *> res;
+    for (const auto & [tname, tensor] : model->tensors_by_name) {
+        if (tname == name) { res.push_back(tensor); }
+    }
+
+    return res;
+}
