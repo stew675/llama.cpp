@@ -3941,6 +3941,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
+    result.moe_cache_fit  = false;
 
     // the ATTENDANCE POOL is the trunk cache's placement (its decode read is the sparse QSA arm); a draft
     // context reads densely, so it never takes one -- and its layers are nextn/indexer geometry, which the

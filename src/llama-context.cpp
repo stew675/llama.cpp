@@ -1786,14 +1786,46 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
     // a ubatch of all the sequences works with a unified KV cache and with a stream per sequence, the size grows about linearly with its tokens
     const uint32_t n_seqs     = cparams.n_seq_max;
     const uint32_t n_measured = n_tokens/n_seqs*n_seqs;
-    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx)) {
+    // without allocations, the reserve gives the sizes that the buffers would have
+    std::vector<size_t> sizes(backend_ptrs.size(), 0);
+    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx, model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr)) {
         LLAMA_LOG_WARN("%s: the MoE cache does not use the compute buffer: failed to reserve a small ubatch graph\n", __func__);
         return res;
     }
     for (ggml_backend_t backend : backends) {
-        res.emplace_back(backend, (size_t) ((uint64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend)*n_tokens/n_measured));
+        const size_t ib   = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
+        const size_t size = model.no_alloc() ? sizes[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        res.emplace_back(backend, (size_t) ((uint64_t) size*n_tokens/n_measured));
     }
     return res;
+}
+
+// what sched_shared_parent needs of each of the two contexts
+bool llama_context::sched_shareable() const {
+    // also without allocations, where the MoE cache only tells what it would keep in the compute buffers
+    if (moe_cache && moe_cache->borrow_size(nullptr) > 0) {
+        return false;
+    }
+
+    // The Meta backend (used by -sm tensor) advertises a buffer reset callback for its runtime
+    // partial-sync state.  A shared pool would then bump its generation on every allocation, so the
+    // target and draft graphs would invalidate each other and reallocate on every forward pass.
+    for (size_t i = 0; i < backend_ptrs.size(); i++) {
+        if (ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i])) == GGML_BACKEND_DEVICE_TYPE_META) {
+            LLAMA_LOG_INFO("%s: the split uses the Meta backend, not sharing its compute buffers\n", __func__);
+            return false;
+        }
+    }
+
+    {
+        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+        if (env && atoi(env) == 0) {
+            return false;
+        }
+    }
+
+    // pipeline parallelism keeps several copies of the split inputs in flight
+    return !cparams.pipeline_parallel;
 }
 
 // a context with a parent (the target of a draft context: MTP, DFlash, Eagle3, a draft model) never computes at the same
@@ -1810,26 +1842,11 @@ llama_context * llama_context::sched_shared_parent() const {
         return nullptr;
     }
 
-    {
-        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
-        if (env && atoi(env) == 0) {
-            return nullptr;
-        }
+    if (!sched_shareable() || !parent->sched_shareable()) {
+        return nullptr;
     }
 
-    // The Meta backend (used by -sm tensor) advertises a buffer reset callback for its runtime
-    // partial-sync state.  A shared pool would then bump its generation on every allocation, so the
-    // target and draft graphs would invalidate each other and reallocate on every forward pass.
-    for (size_t i = 0; i < backend_ptrs.size(); i++) {
-        if (ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i])) == GGML_BACKEND_DEVICE_TYPE_META) {
-            LLAMA_LOG_INFO("%s: the split uses the Meta backend, not sharing its compute buffers\n", __func__);
-            return nullptr;
-        }
-    }
-
-    // pipeline parallelism keeps several copies of the split inputs in flight
-    bool ok = parent->sched != nullptr && !cparams.pipeline_parallel && !parent->get_cparams().pipeline_parallel &&
-            parent->backend_ptrs.size() == backend_ptrs.size();
+    bool ok = parent->sched != nullptr && parent->backend_ptrs.size() == backend_ptrs.size();
 
     for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
         ok = ggml_backend_get_device(backend_ptrs[i]) == ggml_backend_get_device(parent->backend_ptrs[i]) &&
@@ -1944,8 +1961,9 @@ void llama_context::sched_reserve() {
 
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // only the main decoder uses the borrowed layers
+    // without allocations nothing is borrowed, the cache only tells what it would borrow (see llama_get_moe_cache_borrow_size)
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
-    if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() && !cparams.training) {
+    if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
         borrow_need = moe_cache_borrow_reserve(mctx.get());
     }
 
@@ -1995,11 +2013,12 @@ void llama_context::sched_reserve() {
 
     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
     for (const auto & [backend, need] : borrow_need) {
-        const size_t have   = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        const size_t ib     = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
+        const size_t have   = model.no_alloc() ? backend_buf_exp_size[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
         const size_t margin = need/4;
         LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
                 ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
-        moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0);
+        moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0, model.no_alloc());
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -7828,6 +7847,10 @@ llama_test_moe_cache_borrow_info llama_context::moe_cache_borrow_info(ggml_backe
     return moe_cache ? moe_cache->borrow_info(dev) : llama_test_moe_cache_borrow_info{};
 }
 
+size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t dev) const {
+    return moe_cache ? moe_cache->borrow_size(dev) : 0;
+}
+
 //
 // training
 //
@@ -9054,6 +9077,14 @@ void llama_get_kv_pool_bytes(const struct llama_context * ctx, size_t * vram, si
 
 llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     return ctx->moe_cache_borrow_info(dev);
+}
+
+size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {
+    return ctx->moe_cache_borrow_size(dev);
+}
+
+bool llama_get_compute_shareable(const struct llama_context * ctx) {
+    return ctx->sched_shareable();
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

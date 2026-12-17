@@ -1086,6 +1086,9 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
+    size_t lazy_size() const;
+
     // Size of the largest host-resident weight tensor (the host MoE expert tables of a `-ncmoe`
     // model).  Used to bound the raw device staging arenas that live outside the compute reserve
     // (issue #33 class): the H2D staging transport holds one table per slot, so its worst case is
