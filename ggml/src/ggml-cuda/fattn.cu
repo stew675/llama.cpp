@@ -548,9 +548,10 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
 
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
-    // a mask with a head dimension is not shared by the Q heads of a K/V head (upstream #32217)
+    // a mask with a head dimension is not shared by the Q heads of a K/V head, neither is an indexed bias
+    // (upstream #32217 / #33180)
     bool use_gqa_opt = ggml_cuda_flash_attn_ext_has_mask(dst) && (mask == nullptr || mask->ne[2] == 1) &&
-        max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+        max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0 && !ggml_flash_attn_ext_bias_is_indexed(dst);
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -1184,8 +1185,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    // the tile and vec kernels implement the indexed bias, the mma kernel does not
-    if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+    // the tile and vec kernels implement the indexed bias; the mma kernel does so only for the
+    // Turing+/Volta ungrouped variant added by #33180 (selected below)
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+    if (bias_indexed) {
         // The delivery's tile kernel reads K/V natively for a q8_0/bf16 cache (and the vec kernel reads
         // the cache type it was instantiated for); neither follows a rows list, which is the delivery's
         // long-standing split -- without a bias, kv_rows goes to the MMA kernel or nowhere.  A biased op
@@ -1204,6 +1207,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (logit_softcap == 0.0f && Q->ne[1] == 1 && n_kv % FATTN_KQ_STRIDE == 0 &&
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
+        }
+        // without Q head grouping tensor cores are only faster for sufficiently large matrices
+        // (upstream #33180: the indexed-bias MMA kernel exists for DKQ 64/128 without head grouping)
+        if (volta_mma_available(cc) || turing_mma_available(cc)) {
+            return Q->ne[1] >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
         }
         return BEST_FATTN_KERNEL_TILE;
     }
@@ -1260,7 +1268,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
-    const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // the vec kernel cases with an indexed bias are selected above
+    const bool can_use_vector_kernel = !bias_indexed && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
