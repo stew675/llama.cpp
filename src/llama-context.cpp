@@ -986,11 +986,16 @@ llama_context::llama_context(
         const bool   kv_rows_opt_in = LLAMA_KV_ROWS_DISABLE != nullptr && LLAMA_KV_ROWS_DISABLE[0] != '\0' &&
                                       atoi(LLAMA_KV_ROWS_DISABLE) == 0;
 
-        cparams.auto_fkvr = kv_rows_opt_in && cparams.kv_unified;
+        // a unified cache attends to the cells of each sequence only
+        // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
+        const bool   kv_rows_supported = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
+                                         (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+
+        cparams.auto_fkvr = kv_rows_opt_in && kv_rows_supported;
 
         LLAMA_LOG_INFO("%s: K/V rows attention: %s\n", __func__,
                 cparams.auto_fkvr ?   "requested (LLAMA_KV_ROWS_DISABLE=0), probing the device" :
-                kv_rows_opt_in ?      "not used (the cache is not --kv-unified)" :
+                kv_rows_opt_in ?      "not used (shape does not support row lists)" :
                                       "dense form (opt-in: LLAMA_KV_ROWS_DISABLE=0; INVARIANTS.md r359)");
     }
 
