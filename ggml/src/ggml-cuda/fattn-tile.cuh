@@ -1240,7 +1240,7 @@ static __global__ void flash_attn_tile(
         NO_DEVICE_CODE;
         return;
     }
-#endif // GCN
+#endif // !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
 
     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
 
