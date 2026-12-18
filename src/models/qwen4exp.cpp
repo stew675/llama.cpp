@@ -971,6 +971,76 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+llama_model::memory_layers llama_model_qwen4exp::get_memory_layers(const llama_memory_params & params, const llama_cparams &) const {
+    memory_layers res = get_memory_layers_trunk();
+
+    if (hparams.indexer_head_size > 0) {
+        // QSA runs on the dense-attention layers only
+        res.idx = [this](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); };
+    }
+
+    // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        res.attn = [this](uint32_t il) { return il >= hparams.n_layer(); };
+        res.recr = [](uint32_t)        { return false; };
+        if (res.idx) {
+            res.idx = [this](uint32_t il) { return il >= hparams.n_layer(); };
+        }
+    }
+
+    // a null idx filter means the GGUF has no indexer tensors
+    res.use_idx = true;
+
+    return res;
+}
+
+llama_memory_i * llama_model_qwen4exp::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        // The qwen4exp MTP draft attends sparsely (QSA) like the trunk by default, so
+        // its MTP context gets an indexer cache instead of a plain KV cache.
+        // LLAMA_MTP_SPARSE=0 restores the plain cache + dense draft attention;
+        // graph_mtp reads the same env, so the memory type and the graph routing cannot
+        // disagree.
+        const bool mtp_sparse = qwen4exp_mtp_sparse_enabled();
+        if (mtp_sparse && hparams.indexer_head_size > 0) {
+            llama_memory_hybrid_idx::layer_filter_cb f_attn =
+                [&](uint32_t il) { return il >= hparams.n_layer(); };
+            llama_memory_hybrid_idx::layer_filter_cb f_recr =
+                [&](uint32_t /*il*/) { return false; };          // the nextn layer is not recurrent
+            llama_memory_hybrid_idx::layer_filter_cb f_idx =
+                [&](uint32_t il) { return il >= hparams.n_layer(); };
+            LLAMA_LOG_INFO("%s: MTP context uses a hybrid-idx memory (sparse draft attention)\n", __func__);
+            return new llama_memory_hybrid_idx(
+                /* model             */ *this,
+                /* no_alloc          */ params.no_alloc,
+                /* attn_type_k       */ params.type_k,
+                /* attn_type_v       */ params.type_v,
+                /* attn_v_trans      */ !cparams.flash_attn,
+                /* attn_kv_size      */ cparams.n_ctx_seq,
+                /* attn_n_swa        */ hparams.n_swa,
+                /* attn_swa_type     */ hparams.swa_type,
+                /* recurrent_type_k  */ GGML_TYPE_F32,
+                /* recurrent_type_v  */ GGML_TYPE_F32,
+                /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                /* n_seq_max         */ cparams.n_seq_max,
+                /* n_rs_seq          */ cparams.n_rs_seq,
+                /* rs_replay         */ cparams.rs_replay,
+                /* offload           */ cparams.offload_kqv,
+                /* unified           */ cparams.kv_unified,
+                /* filter_attn       */ std::move(f_attn),
+                /* filter_recr       */ std::move(f_recr),
+                /* filter_idx        */ std::move(f_idx));
+        }
+
+        // dense MTP head: a plain attention KV cache holding only the nextn layer(s)
+        memory_layers layers;
+        layers.attn = [this](uint32_t il) { return il >= hparams.n_layer(); };
+        return create_memory_attn(params, cparams, layers);
+    }
+
+    return llama_model_base::create_memory(params, cparams);
+}
+
 std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(params);
