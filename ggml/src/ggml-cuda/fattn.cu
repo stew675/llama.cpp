@@ -647,10 +647,11 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
 
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
-    // a mask with a head dimension is not shared by the Q heads of a K/V head, neither is an indexed bias
+    // a mask with a head dimension is not shared by the Q heads of a K/V head, an indexed bias is read per Q head (grouping it is slower on RDNA3)
     // (upstream #32217 / #33180)
     bool use_gqa_opt = ggml_cuda_flash_attn_ext_has_mask(dst) && (mask == nullptr || mask->ne[2] == 1) &&
-        max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0 && !ggml_flash_attn_ext_bias_is_indexed(dst);
+        max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
+        !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -661,6 +662,10 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
                 break;
             }
         }
+    }
+    // on Ampere and newer the bias bins of grouped Q heads are staged in shared memory with 16 byte copies
+    if (ggml_flash_attn_ext_bias_is_indexed(dst) && cp_async_available(cc) && ((uintptr_t) dst->src[7]->data) % 16 != 0) {
+        use_gqa_opt = false;
     }
 
     if (!use_gqa_opt) {
@@ -1307,10 +1312,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        // without Q head grouping tensor cores are only faster for sufficiently large matrices
-        // (upstream #33180: the indexed-bias MMA kernel exists for DKQ 64/128 without head grouping)
+        // tensor cores are only faster for sufficiently large matrices, from 64 columns, grouped Q heads count as columns
+        // (upstream #33180: the indexed-bias MMA kernel exists for DKQ 64/128, grouped on Turing+/Volta; the delivery keeps its TILE fallback on AMD)
         if (volta_mma_available(cc) || turing_mma_available(cc)) {
-            return Q->ne[1] >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
+            return Q->ne[1]*ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
         }
         return BEST_FATTN_KERNEL_TILE;
     }
