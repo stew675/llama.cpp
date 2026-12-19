@@ -311,9 +311,12 @@ static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_
     const ggml_tensor * ids = ids_o ? ids_o : (dst0->op == GGML_OP_MUL_MAT_ID ? dst0->src[2] : nullptr);
     const ggml_tensor * src0 = src0s[0];
 
+    const int    id    = ggml_cuda_get_device();
+    const int    cc    = ggml_cuda_info().devices[id].cc;
+
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst0->type == GGML_TYPE_F32 && dst1->type == GGML_TYPE_F32);
-    GGML_ASSERT(mmq_get_q8_1_ds_layout(src0->type) == mmq_get_q8_1_ds_layout(src0s[1]->type));
+    GGML_ASSERT(mmq_get_q8_1_ds_layout(src0->type, cc) == mmq_get_q8_1_ds_layout(src0s[1]->type, cc));
     // The dispatch (ggml_cuda_try_fuse) excludes the native-FP4 types, so this function always
     // quantizes to Q8_1 and the per-tensor prec handed to ggml_cuda_mul_mat_q_switch_type is Q8.
     // An FP4 weight here would need the fp4 quantize + scale path this function does not implement;
@@ -321,8 +324,6 @@ static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_
     GGML_ASSERT(src0->type    != GGML_TYPE_NVFP4 && src0->type    != GGML_TYPE_MXFP4);
     GGML_ASSERT(src0s[1]->type != GGML_TYPE_NVFP4 && src0s[1]->type != GGML_TYPE_MXFP4);
 
-    const int    id    = ggml_cuda_get_device();
-    const int    cc    = ggml_cuda_info().devices[id].cc;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
     cudaStream_t stream = ctx.stream();
     // gfx1151: chunk the q8_1 mmq-feed quantize (see quantize.cuh)
@@ -1025,7 +1026,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1) {
             return true;
         }
-        if (ne11 <= 256 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
+        if (ne11 <= 256 && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
             return true;
         }
         return false;
@@ -1043,8 +1044,6 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             // For some quantization types MMQ can have lower peak TOPS than hipBLAS
             //     so it's only faster for sufficiently small batch sizes:
             switch (type) {
-                case GGML_TYPE_Q2_K:
-                    return ne11 <= 128;
                 case GGML_TYPE_Q6_K:
                     // OPT-IN (GGML_CUDA_Q6K_MMQ=1, issue #374): on RDNA3_0 extend MMQ up to block 06's MMB dense floor
                     // (mmb_min_t, 512) where upstream's 128 cap instead dequantises Q6_K and hands the GEMM to rocBLAS
@@ -1186,7 +1185,7 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
         ggml_are_same_shape(src0, src0_next) && ggml_are_same_shape(node, next) &&
         ggml_cuda_should_use_mmq(src0->type, cc, mmq_cols, n_experts) &&
         ggml_cuda_should_use_mmq(src0_next->type, cc, mmq_cols, n_experts) &&
-        mmq_get_q8_1_ds_layout(src0->type) == mmq_get_q8_1_ds_layout(src0_next->type);
+        mmq_get_q8_1_ds_layout(src0->type, cc) == mmq_get_q8_1_ds_layout(src0_next->type, cc);
     const int64_t ncols_dst = has_ids ? node->ne[2] : node->ne[1];
     static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
     const bool mmvq_extended_rows = !dense_band_off && !has_ids && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && src0->ne[1] % 128 != 0;

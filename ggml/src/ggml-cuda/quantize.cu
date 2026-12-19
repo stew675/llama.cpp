@@ -1,3 +1,4 @@
+#include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -723,7 +724,8 @@ static void quantize_mmq_q8_1_cuda(
     const int64_t block_num_y = (ne0 + vals_per_block - 1) / vals_per_block;
     const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    switch (mmq_get_q8_1_ds_layout(type_src0)) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    switch (mmq_get_q8_1_ds_layout(type_src0, cc)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, false>
                 <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0, n_chunks);
@@ -1337,7 +1339,8 @@ void quantize_mmq_q8_1_glu_cuda(
     const int64_t block_num_y = (ne0 + vals_per_block - 1) / vals_per_block;
     const dim3 num_blocks(ne1, block_num_y, 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    switch (mmq_get_q8_1_ds_layout(type_src0)) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    switch (mmq_get_q8_1_ds_layout(type_src0, cc)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D4, false, true>
                 <<<num_blocks, block_size, 0, stream>>>(gate, nullptr, vy, ne00, gate_s01, 0, 0, ne0, ne1, 1, 0, n_chunks, up, up_s01);
@@ -1415,7 +1418,8 @@ void quantize_mmq_q8_1_swiglu_cuda(
         const float * gate, const float * up, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t ne0, const int64_t ne1, const int logical_n1,
         const int64_t gate_s1, const int64_t gate_st, const int64_t up_s1, const int64_t up_st, cudaStream_t stream) {
-    GGML_ASSERT(mmq_get_q8_1_ds_layout(type_src0) == MMQ_Q8_1_DS_LAYOUT_D4);
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    GGML_ASSERT(mmq_get_q8_1_ds_layout(type_src0, cc) == MMQ_Q8_1_DS_LAYOUT_D4);
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
     const int64_t block_num_y = (ne0 + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
@@ -1438,7 +1442,8 @@ static void quantize_scatter_mmq_q8_1_cuda(
     const int64_t block_num_y = (ne0 + vals_per_block - 1) / vals_per_block;
     const dim3 num_blocks(n_tokens, block_num_y, 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    switch (mmq_get_q8_1_ds_layout(type_src0)) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    switch (mmq_get_q8_1_ds_layout(type_src0, cc)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, true><<<num_blocks, block_size, 0, stream>>>(
                 x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used, n_chunks);
