@@ -625,9 +625,11 @@ llama_context::llama_context(
     // replaced, decode parity, prefill -1.4 %) -- the per-token snapshot form is gone, with its
     // `n_rs_batch` bound, its `s_copy_extra` relocation and `LLAMA_RS_MOVED_OUT_ROLLBACK`.  Upstream's
     // architecture list is kept verbatim below: if it grows, this block is the one that decides.
+    // (upstream 67c5ad3dd: NEMOCHONK joins the delta-net rollback list; TODO: consider a dedicated
+    // llm_arch_supports_rs_replay helper for the delta-net architecture list)
     cparams.rs_replay = cparams.n_rs_seq > 0 && (
             model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
-            model.arch == LLM_ARCH_CLOVER_MOE ||
+            model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_NEMOCHONK ||
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
