@@ -168,8 +168,11 @@ static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
 //     fall back to element 0 for a dense matmul, so a dense PER-CHANNEL scale (ggml_mul_mat_ext allows a vector
 //     of a->ne[1]) has no index they can use -- e.g. gemma-4-26B-A4B QAT's per-expert router scale [n_expert],
 //     which stays on the plain chain + scale pass;
-//   * routed MUL_MAT_ID: per-tensor, or per-expert (one contiguous F32 value per expert of src0).  A
-//     per-channel x per-expert scale is not threaded (mul_mat_scale_id can apply one; no kernel epilogue does);
+//   * routed MUL_MAT_ID: per-expert only (one contiguous F32 value per expert of src0).  A per-tensor
+//     (scalar) scale is NOT threaded: with ids set the fused MMVQ kernel indexes x_scale by the routed
+//     id (and asserts nelements == src0->ne[2]), so the plain chain's mul_mat_scale_id pass applies it
+//     (channel_stride 0 broadcast, skipped ids left at zero).  A per-channel x per-expert scale is not
+//     threaded either (mul_mat_scale_id can apply one; no kernel epilogue does);
 //   * and only for the weight types whose fused kernel HAS the epilogue.  That is NVFP4 in mmvq (the fused MMVQ
 //     gate kernel multiplies the reduced row, per-tensor or per-expert).  NOT F8_E4M3: the delivery's fused MMVF
 //     arms admit F32/F16/BF16 only (mmvf.cu's epilogue has the F8 form, the delivery's matcher does not reach it),
@@ -189,7 +192,7 @@ static inline bool ggml_cuda_mm_scale_foldable(const struct ggml_tensor * t) {
         return false;
     }
     if (ggml_is_scalar(s)) {
-        return true;
+        return t->op != GGML_OP_MUL_MAT_ID;
     }
     return t->op == GGML_OP_MUL_MAT_ID && s->ne[0] == t->src[0]->ne[2] &&
            s->ne[1] == 1 && s->ne[2] == 1 && s->ne[3] == 1;
