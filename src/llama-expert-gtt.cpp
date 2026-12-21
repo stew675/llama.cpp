@@ -218,9 +218,9 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
     // really reads its rows on demand is served from the read-only model mapping, so its pages are
     // reclaimable page cache and it must not be charged against the ceiling.  The Qwen4 shard that carries
     // only `per_layer_token_embd.weight` (10.7 GiB of a 25.5 GiB model) made both refusals fire on a 30 GiB
-    // APU: the model runs in 14.7 GiB, with under a GiB of that table ever resident.  `mlock`/`mlockr` and
-    // `off` still count it in full, because those modes make it resident.  An MTP/nextn head the load does
-    // not ask for is not counted either (it is skipped, not read).
+    // APU: the model runs in 14.7 GiB, with under a GiB of that table ever resident.  `off` still counts it
+    // in full, because that mode makes it resident.  An MTP/nextn head the load does not ask for is not
+    // counted either (it is skipped, not read).
     size_t weights_on_demand = 0;
     size_t weights_on_device = 0;
     const size_t weights_total = weights_resident_bytes(n_layer_trunk, &weights_on_demand, &weights_on_device);

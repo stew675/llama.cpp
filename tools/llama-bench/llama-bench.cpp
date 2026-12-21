@@ -817,10 +817,6 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                         mode = LLAMA_LAZY_MODE_AUTO;
                     } else if (m == "off") {
                         mode = LLAMA_LAZY_MODE_OFF;
-                    } else if (m == "mlock" || m == "mlockr") {
-                        fprintf(stderr, "error: --lazy-mode mlock/mlockr were removed; use --lazy-mode off/on and --load-mode mlock\n");
-                        invalid_param = true;
-                        break;
                     } else {
                         invalid_param = true;
                         break;

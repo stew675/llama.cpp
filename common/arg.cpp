@@ -3076,26 +3076,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "on-demand reading of certain tensors, for example per-layer embeddings (default: auto)\n"
         "- on: the unified PLE manager owns the marked tables, whatever their size and transport\n"
         "- auto: the manager is used only for marked tables larger than --lazy-threshold (default 4096 MiB)\n"
-        "- off: bypass the manager; marked tensors are ordinary tensors under --load-mode\n"
-        "Note: 'mlock' and 'mlockr' were removed; use --load-mode mlock for residency or "
-        "--lazy-mode off/on for the policy.  The bounded row pool is --lazy-size N (MiB).",
+        "- off: bypass the manager; marked tensors are ordinary tensors under --load-mode",
         [](common_params & params, const std::string & value) {
             /**/ if (value == "on")   { params.lazy_mode = LLAMA_LAZY_MODE_ON;   }
             else if (value == "auto") { params.lazy_mode = LLAMA_LAZY_MODE_AUTO; }
             else if (value == "off")  { params.lazy_mode = LLAMA_LAZY_MODE_OFF;  }
-            else if (value == "mlock" || value == "mlockr") {
-                throw std::invalid_argument("--lazy-mode mlock/mlockr were removed: use --lazy-mode off "
-                        "(ordinary resident tensor) or --lazy-mode on (on-demand) and --load-mode mlock for "
-                        "residency (see ENVIRONMENT.md/DIAGNOSTIC.md)");
-            }
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
     add_opt(common_arg(
         {"--lazy-size"}, "N",
         "bounded row-pool budget for the unified PLE manager, in MiB (default: 0 = unbounded).\n"
-        "A non-zero value requires an unbuffered transport for manager misses; if unavailable the cap is\n"
-        "declined with a warning and the manager runs unbounded.",
+        "The cap limits the managed row pool only; --load-mode still chooses the read transport\n"
+        "(use --load-mode dio for a hard read bound without page cache).",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("--lazy-size must be >= 0 (0 = unbounded)");

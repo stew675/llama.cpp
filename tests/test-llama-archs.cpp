@@ -1121,7 +1121,7 @@ static llama_model_ptr get_model(
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false,
-        // block 11: the managed PLE reader's budget, now the unified manager's lazy_size_mib
+        // the unified PLE manager's lazy_size_mib budget
         const size_t lazy_buf_size = 0) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();

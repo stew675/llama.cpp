@@ -1112,9 +1112,6 @@ void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
 void llama_mlock::lock_range(size_t offset, size_t len) { pimpl->lock_range(offset, len); }
 size_t llama_mlock::size() const { return pimpl->size; }
 
-// Release the pin without dropping the pages: `munlock` only clears the VM_LOCKED flag, so everything the
-// mlock pulled in stays in the page cache and stays hot -- it just becomes reclaimable again, which is what a
-// box that is over-committed (a full expert arena + the model mapping beside a multi-GiB lazy table) needs.
 size_t llama_mlock::granularity() { return impl::lock_granularity(); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
