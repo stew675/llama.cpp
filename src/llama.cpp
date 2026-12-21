@@ -638,6 +638,20 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, file, params);
 }
 
+void llama_model_prefetch_ple(const struct llama_model * model, const struct llama_ple_prefetch * prefetch) {
+    if (model == nullptr || prefetch == nullptr) {
+        return;
+    }
+    model->ple_prefetch(*prefetch);
+}
+
+void llama_context_prefetch_ple(struct llama_context * ctx, const struct llama_ple_prefetch * prefetch) {
+    if (ctx == nullptr) {
+        return;
+    }
+    llama_model_prefetch_ple(llama_get_model(ctx), prefetch);
+}
+
 void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
     llama_model_saver ms(model);
     ms.add_kv_from_model();

@@ -6142,6 +6142,64 @@ private:
             });
         }
 
+        // Next-chunk PLE read-ahead: predict the prompt chunk that follows this batch from its
+        // token ids and enqueue the fetch before this batch runs, so the current chunk's compute
+        // hides the fetch (the -b == -ub shape has one chunk per decode and no intra-batch
+        // runway; multi-ubatch and MTP verify stay on llama_context::decode()'s batch prefetch).
+        if (batch.size() > 0) {
+            for (auto & slot : slots) {
+                if (slot.state != SLOT_STATE_PROCESSING_PROMPT) {
+                    continue;
+                }
+                const auto & input_tokens = slot.task->tokens;
+                const int32_t start = slot.prompt.n_tokens();
+                const int32_t total = slot.task->n_tokens();
+                if (start >= total) {
+                    continue;
+                }
+                const int32_t n_max = std::min<int32_t>(total - start, n_batch > 0 ? n_batch : n_ubatch);
+                if (n_max <= 0) {
+                    continue;
+                }
+                std::vector<llama_token> tok;
+                tok.reserve((size_t) n_max);
+                for (int32_t i = start; i < start + n_max; ++i) {
+                    const llama_token t = input_tokens[i];
+                    if (t == LLAMA_TOKEN_NULL) {
+                        break;
+                    }
+                    tok.push_back(t);
+                }
+                if (tok.empty()) {
+                    continue;
+                }
+                std::vector<llama_pos> pos(tok.size());
+                const llama_pos p0 = slot.prompt.tokens.pos_next();
+                for (size_t i = 0; i < tok.size(); ++i) {
+                    pos[i] = p0 + (llama_pos) i;
+                }
+                // history: the contiguous processed tokens immediately before `start`
+                std::vector<llama_token> hist;
+                const int32_t h0 = std::max<int32_t>(0, start - 16);
+                for (int32_t i = h0; i < start; ++i) {
+                    const llama_token t = slot.prompt.tokens[i];
+                    if (t == LLAMA_TOKEN_NULL) {
+                        hist.clear();
+                        continue;
+                    }
+                    hist.push_back(t);
+                }
+                llama_ple_prefetch req{};
+                req.tokens    = tok.data();
+                req.pos       = pos.data();
+                req.seq_id    = slot.id;
+                req.history   = hist.empty() ? nullptr : hist.data();
+                req.n_history = hist.size();
+                req.n_tokens  = tok.size();
+                llama_context_prefetch_ple(ctx_tgt, &req);
+            }
+        }
+
         // a step counts as a prefill step for the stretch budget only if it really carried prompt tokens: a
         // prefill_now step with nothing left to place is a decode-only step and its duration is not a budget
         prefill_step_prev = prefill_now && (size_t) batch.size() > n_batch_decode;

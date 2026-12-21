@@ -810,100 +810,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
-        bool used_manager = false;
-        if (ple_w != nullptr && ml.lazy.wants(ple_w->tensor)) {
-            const llama_load_mode lm = ml.load_mode;
-            const bool mapped_transport = lm == LLAMA_LOAD_MODE_MMAP || lm == LLAMA_LOAD_MODE_MMAP_MLOCK ||
-                                          (lm == LLAMA_LOAD_MODE_AUTO && ml.use_mmap);
-            const int64_t row_nelems = ple_w->tensor->ne[0];
-            const size_t  row_bytes  = (size_t) row_nelems * ggml_type_size(ple_w->tensor->type)
-                                                    / ggml_blck_size(ple_w->tensor->type);
-            GGML_ASSERT(row_nelems % ggml_blck_size(ple_w->tensor->type) == 0);
-
-            auto make_reader = [&](size_t budget, bool require_direct, llama_lazy_reader::transport tr) {
-                return std::make_shared<llama_lazy_reader>(llama_lazy_reader::config{
-                    /*path*/       ml.files[ple_w->idx]->path(),
-                    /*fd*/         -1,
-                    /*data_offs*/  ple_w->offs,
-                    /*row_bytes*/  row_bytes,
-                    /*n_rows*/     (uint64_t) ple_rows,
-                    /*type*/       ple_w->tensor->type,
-                    /*row_nelems*/ row_nelems,
-                    /*budget*/     budget,
-                    /*n_threads*/  4,
-                    /*tr*/         tr,
-                    /*require_direct*/ require_direct,
-                });
-            };
-
-            size_t budget = ml.lazy.size_bytes;
-            // Unbounded + a mapped transport: the model mapping is the read path (WILLNEED etc).
-            bool mapped_unbounded = (budget == 0 && mapped_transport);
-
-            if (!ml.no_alloc && !mapped_unbounded) {
-                llama_lazy_reader::transport tr = llama_lazy_reader::transport::buffered;
-                bool require_direct = false;
-                if (budget > 0) {
-                    tr = llama_lazy_reader::transport::direct;
-                    require_direct = true;
-                } else if (lm == LLAMA_LOAD_MODE_DIRECT_IO) {
-                    tr = llama_lazy_reader::transport::direct;
-                    require_direct = false;
-                }
-                auto reader = make_reader(budget, require_direct, tr);
-                if (!reader->ready() && budget > 0) {
-                    LLAMA_LOG_WARN("%s: --lazy-size %zu MiB DECLINED for %s (see the manager warning above); "
-                            "falling back to unbounded --lazy-mode on\n",
-                            __func__, budget / (1024 * 1024), ple_name.c_str());
-                    budget = 0;
-                    ml.lazy.size_bytes = 0; // the declined cap is not charged anywhere else either
-                    ml.lazy.pool_bytes = 0;
-                    if (mapped_transport) {
-                        mapped_unbounded = true;
-                    } else {
-                        const auto tr2 = lm == LLAMA_LOAD_MODE_DIRECT_IO
-                            ? llama_lazy_reader::transport::direct
-                            : llama_lazy_reader::transport::buffered;
-                        reader = make_reader(0, false, tr2);
-                        if (reader->ready()) {
-                            lazy_reader = std::move(reader);
-                            used_manager = true;
-                        }
-                    }
-                } else if (reader->ready()) {
-                    lazy_reader = std::move(reader);
-                    used_manager = true;
-                }
-                if (used_manager) {
-                    ml.lazy.pool_bytes = lazy_reader->budget();
-                    LLAMA_LOG_INFO("%s: unified PLE manager active for %s: %s, budget %s, transport %s%s\n",
-                            __func__, ple_name.c_str(),
-                            budget > 0 ? "bounded" : "unbounded",
-                            budget > 0 ? format("%zu MiB", lazy_reader->budget() / (1024 * 1024)).c_str() : "unbounded",
-                            lazy_reader->unbuffered() ? "unbuffered" : "buffered",
-                            lazy_reader->pinned() ? ", pinned" : ", pageable");
-                    ml.lazy.add_range(ple_name, *ple_w);
-                    per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                                       { hparams.ple_head_dim, ple_rows }, TENSOR_SKIP_MANAGED);
-                }
-            } else if (ml.no_alloc || mapped_unbounded) {
-                if (mapped_unbounded) {
-                    LLAMA_LOG_INFO("%s: unified PLE manager active for %s: unbounded, mapped transport\n",
-                            __func__, ple_name.c_str());
-                    // the ordinary TENSOR_READ_LAZY path below records the mapping range
-                }
-                // the memory-fit (no_alloc) pass keeps a non-null tensor for graph reservation;
-                // the bounded pool is charged via weights_resident_bytes() and memory_breakdown()
-                if (ml.no_alloc && ml.lazy.size_bytes > 0) {
-                    ml.lazy.pool_bytes = std::min(ml.lazy.size_bytes, (size_t) ggml_nbytes(ple_w->tensor));
-                }
-            }
-        }
-        if (!used_manager) {
-            per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                               { hparams.ple_head_dim, ple_rows },
-                                               ml.files.empty() ? 0 : TENSOR_READ_LAZY);
-        }
+        // The loader owns the unified-manager decision and reader creation for a
+        // TENSOR_READ_LAZY table: when the lazy policy selects the manager the
+        // table is metadata-only (create_tensor returns nullptr) and
+        // ml.lazy.reader is populated; otherwise it is an ordinary or mapped
+        // tensor under --load-mode.
+        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                                           { hparams.ple_head_dim, ple_rows },
+                                           ml.files.empty() ? 0 : TENSOR_READ_LAZY);
+        lazy_reader = ml.lazy.reader;
         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
@@ -4075,6 +3990,37 @@ void llama_model_qwen4exp::ple_prefetch(const llama_batch_ext & batch) const {
     }
     std::vector<int32_t> idx((size_t) n * n_heads);
     qwen4exp_ple_rows(hparams, tok.data(), prev.data(), n, idx.data());
+    lazy_reader->prefetch(idx.data(), idx.size());
+}
+
+void llama_model_qwen4exp::ple_prefetch(const llama_ple_prefetch & req) const {
+    if (!lazy_reader || hparams.ple_n_heads == 0 || req.n_tokens == 0 || req.tokens == nullptr) {
+        return;
+    }
+    const int64_t n       = (int64_t) req.n_tokens;
+    const int64_t n_gram  = hparams.ple_ngram_size;
+    const int64_t n_prev  = n_gram - 1;
+    const int64_t n_heads = hparams.ple_n_heads;
+    if (n_heads <= 0 || n_prev <= 0) {
+        return;
+    }
+    std::vector<llama_token> prev((size_t) n * n_prev, LLAMA_TOKEN_NULL);
+    for (int64_t i = 0; i < n; ++i) {
+        for (int64_t k = 1; k <= n_prev; ++k) {
+            llama_token pred = LLAMA_TOKEN_NULL;
+            if (k <= i) {
+                pred = req.tokens[i - k];
+            } else if (req.history != nullptr && (size_t) (k - i) <= req.n_history) {
+                pred = req.history[req.n_history - (size_t) (k - i)];
+            }
+            if (req.pos != nullptr && req.pos[i] < k) {
+                pred = LLAMA_TOKEN_NULL;
+            }
+            prev[(size_t) i * n_prev + (size_t) (n_prev - k)] = pred;
+        }
+    }
+    std::vector<int32_t> idx((size_t) n * n_heads);
+    qwen4exp_ple_rows(hparams, req.tokens, prev.data(), n, idx.data());
     lazy_reader->prefetch(idx.data(), idx.size());
 }
 

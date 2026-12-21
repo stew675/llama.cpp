@@ -1212,6 +1212,11 @@ struct llama_model {
     // (unified PLE manager read-ahead; no-op for models without a managed PLE table).
     virtual void ple_prefetch(const llama_batch_ext & batch) const { (void) batch; }
 
+    // Same for a lookahead token stream that is about to be decoded (next
+    // prompt chunk before the current one runs), with its positions and the
+    // token history immediately preceding it in the same sequence.
+    virtual void ple_prefetch(const llama_ple_prefetch & prefetch) const { (void) prefetch; }
+
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
@@ -1246,7 +1251,6 @@ struct llama_model_base : public llama_model {
     const int TENSOR_SKIP_IF_VIRTUAL;
     const int TENSOR_ALLOW_RESHAPE;
     const int TENSOR_READ_LAZY;
-    const int TENSOR_SKIP_MANAGED;
     const int TENSOR_NO_SCALE;
 
     explicit llama_model_base(const llama_model_params & params);

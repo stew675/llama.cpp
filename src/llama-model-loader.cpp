@@ -664,6 +664,7 @@ llama_model_loader::llama_model_loader(
     this->load_mode     = load_mode;
     this->lazy.loader_use_mmap = this->use_mmap;
     this->lazy.loader_no_alloc = no_alloc;
+    this->lazy.loader_load_mode = load_mode;
     // rdna-boosts: tell the host cache which READ TRANSPORT to use for a host-resident weight.  `--load-mode`
     // is the operator's caching decision, so it IS this decision:
     //     mmap / mmap+mlock / none / mlock -> the mapping (a plain memcpy out of the page cache, or out of a
@@ -1083,6 +1084,7 @@ llama_model_loader::llama_model_loader(
         LLAMA_LOG_WARN("%s: mmap is not supported on this platform\n", __func__);
         this->use_mmap = false;
     }
+    this->lazy.loader_use_mmap = this->use_mmap;
 
     this->check_tensors = check_tensors;
     this->no_alloc = no_alloc;
@@ -1347,41 +1349,150 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     return ggml_backend_dev_buffer_type(cpu_dev);
 }
 
-bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
+llama_model_loader::lazy_read::result llama_model_loader::lazy_read::add(
+        const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w,
+        const std::string & path, bool manager_capable) {
     if (!wants(t)) {
         // off / auto-below: the marked table is an ordinary tensor under --load-mode
-        return false;
-    }
-    if (!llama_mmap::SUPPORTED) {
-        LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
-                __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
-        return false;
-    }
-    if (!loader_use_mmap && !loader_no_alloc) {
-        // Non-mmap load of an arch that is not integrated with the unified manager yet: the
-        // row-on-demand path needs a mapping, so fall back to a whole-tensor load.
-        LLAMA_LOG_WARN("%s: tensor %s (size = %zu MiB) is marked TENSOR_READ_LAZY but its arch does not "
-                "implement the unified PLE manager and --load-mode is not mapped; loading it whole\n",
-                __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
-        return false;
+        return result::none;
     }
 
-    if (w) {
+    if (!manager_capable) {
+        // Unported arch: keep the model-mapping fallback (explicit --lazy-mode on
+        // still lands here until the arch is ported to the unified manager).
+        if (!llama_mmap::SUPPORTED) {
+            LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
+                    __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
+            return result::none;
+        }
+        if (!loader_use_mmap && !loader_no_alloc) {
+            // Non-mmap load of an arch that is not integrated with the unified manager yet: the
+            // row-on-demand path needs a mapping, so fall back to a whole-tensor load.
+            LLAMA_LOG_WARN("%s: tensor %s (size = %zu MiB) is marked TENSOR_READ_LAZY but its arch does not "
+                    "implement the unified PLE manager and --load-mode is not mapped; loading it whole\n",
+                    __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
+            return result::none;
+        }
+        if (w) {
+            mapping_tensors.insert(name);
+            ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+            LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled (model mapping, --lazy-mode %s)\n",
+                    __func__, name.c_str(), ggml_nbytes(t)/1024/1024,
+                    mode == LLAMA_LAZY_MODE_ON ? "on" : "auto");
+        }
+        return result::mapping;
+    }
+
+    // Manager-capable arch (qwen4exp): the unified manager owns the table.
+    if (loader_no_alloc) {
+        // memory-fit pass: keep a metadata tensor for graph reservation and charge
+        // the bounded pool once per model.
+        if (w) {
+            mapping_tensors.insert(name);
+            ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+        }
+        if (size_bytes > 0) {
+            pool_bytes = std::min(size_bytes, (size_t) ggml_nbytes(t));
+        }
+        return result::mapping;
+    }
+
+    if (!w) {
+        return result::none;
+    }
+
+    // Exclude the table from the load-time WILLNEED prefetch (it is read by the
+    // manager, not by the mapping); only mapped_unbounded below adds it to
+    // `mapping_tensors`, so a non-mapped manager load builds no mapping for it.
+    ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+
+    const bool mapped_transport =
+        loader_load_mode == LLAMA_LOAD_MODE_MMAP ||
+        loader_load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
+        (loader_load_mode == LLAMA_LOAD_MODE_AUTO && loader_use_mmap);
+    const int64_t row_nelems = t->ne[0];
+    const size_t  row_bytes  = ggml_row_size(t->type, row_nelems);
+    const uint64_t n_rows    = (uint64_t) t->ne[1];
+    if (row_nelems <= 0 || n_rows == 0 || row_nelems % ggml_blck_size(t->type) != 0) {
+        LLAMA_LOG_WARN("%s: tensor %s has an invalid row shape for the unified PLE manager\n",
+                __func__, name.c_str());
+        return result::none;
+    }
+
+    auto make_reader = [&](size_t budget, bool require_direct, llama_lazy_reader::transport tr) {
+        return std::make_shared<llama_lazy_reader>(llama_lazy_reader::config{
+            /*path*/       path,
+            /*fd*/         -1,
+            /*data_offs*/  w->offs,
+            /*row_bytes*/  row_bytes,
+            /*n_rows*/     n_rows,
+            /*type*/       t->type,
+            /*row_nelems*/ row_nelems,
+            /*budget*/     budget,
+            /*n_threads*/  4,
+            /*tr*/         tr,
+            /*require_direct*/ require_direct,
+        });
+    };
+
+    size_t budget = size_bytes;
+    bool mapped_unbounded = (budget == 0 && mapped_transport);
+    bool used_manager = false;
+    if (!mapped_unbounded) {
+        llama_lazy_reader::transport tr = llama_lazy_reader::transport::buffered;
+        bool require_direct = false;
+        if (budget > 0) {
+            tr = llama_lazy_reader::transport::direct;
+            require_direct = true;
+        } else if (loader_load_mode == LLAMA_LOAD_MODE_DIRECT_IO) {
+            tr = llama_lazy_reader::transport::direct;
+        }
+        auto rd = make_reader(budget, require_direct, tr);
+        if (!rd->ready() && budget > 0) {
+            LLAMA_LOG_WARN("%s: --lazy-size %zu MiB DECLINED for %s (see the manager warning above); "
+                    "falling back to unbounded --lazy-mode on\n",
+                    __func__, budget / (1024 * 1024), name.c_str());
+            budget = 0;
+            size_bytes = 0; // the declined cap is not charged anywhere else either
+            pool_bytes = 0;
+            if (mapped_transport) {
+                mapped_unbounded = true;
+            } else {
+                const auto tr2 = loader_load_mode == LLAMA_LOAD_MODE_DIRECT_IO
+                    ? llama_lazy_reader::transport::direct
+                    : llama_lazy_reader::transport::buffered;
+                rd = make_reader(0, false, tr2);
+                if (rd->ready()) {
+                    reader = std::move(rd);
+                    used_manager = true;
+                }
+            }
+        } else if (rd->ready()) {
+            reader = std::move(rd);
+            used_manager = true;
+        }
+        if (used_manager) {
+            pool_bytes = reader->budget();
+            LLAMA_LOG_INFO("%s: unified PLE manager active for %s: %s, budget %s, transport %s%s\n",
+                    __func__, name.c_str(),
+                    budget > 0 ? "bounded" : "unbounded",
+                    budget > 0 ? format("%zu MiB", reader->budget() / (1024 * 1024)).c_str() : "unbounded",
+                    reader->unbuffered() ? "unbuffered" : "buffered",
+                    reader->pinned() ? ", pinned" : ", pageable");
+        }
+    }
+    if (used_manager) {
+        return result::managed;
+    }
+    if (mapped_unbounded) {
+        LLAMA_LOG_INFO("%s: unified PLE manager active for %s: unbounded, mapped transport\n",
+                __func__, name.c_str());
         mapping_tensors.insert(name);
-        ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
-        LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled (model mapping, --lazy-mode %s)\n",
-                __func__, name.c_str(), ggml_nbytes(t)/1024/1024,
-                mode == LLAMA_LAZY_MODE_ON ? "on" : "auto");
+        return result::mapping;
     }
-
-    return true;
-}
-
-void llama_model_loader::lazy_read::add_range(const std::string & name, const llama_tensor_weight & w) {
-    ranges[w.idx].emplace_back(w.offs, w.offs + ggml_nbytes(w.tensor));
-
-    LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) excluded from the load-time prefetch\n",
-            __func__, name.c_str(), ggml_nbytes(w.tensor)/1024/1024);
+    // Unbounded non-mapped reader could not be opened: fall through to the
+    // ordinary tensor load path (the warnings above say why).
+    return result::none;
 }
 
 // The per-layer token embedding table (the PLE / Engram gather target) an arch reads ON DEMAND, i.e.
@@ -1556,7 +1667,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
-    bool is_lazy     = false;
+    bool is_lazy         = false;
+    bool is_lazy_managed = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         const ctx_key key { buft, is_lazy, false };
@@ -1614,9 +1726,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // skip unused tensors
-        if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP) || (flags & TENSOR_SKIP_MANAGED)) {
+        if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP) || is_lazy_managed) {
             const size_t nbytes = ggml_nbytes(t_meta);
-            if (!(flags & TENSOR_SKIP_MANAGED)) {
+            if (!is_lazy_managed) {
                 LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
             }
 
@@ -2004,10 +2116,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         //   tensor is created normally there and filled via set_tensor_data
         const llama_tensor_weight * w = no_alloc ? nullptr : &require_weight(tn.str().c_str());
         if (lazy.wants(cur) && !lazy_manager_capable()) {
-            LLAMA_LOG_WARN("%s: arch %s does not implement the unified PLE manager yet; tensor %s stays on "
-                           "the mapping fallback\n", __func__, arch_name.c_str(), tn.str().c_str());
+            LLAMA_LOG_WARN("%s: arch %s has no unified PLE manager integration yet; tensor %s stays on "
+                           "the model-mapping fallback (explicit --lazy-mode on is not honoured by this arch)\n",
+                           __func__, arch_name.c_str(), tn.str().c_str());
         }
-        is_lazy = lazy.add(tn.str(), cur, w);
+        const std::string lazy_path = w != nullptr && w->idx < files.size() ? files[w->idx]->path() : std::string();
+        const auto lazy_res = lazy.add(tn.str(), cur, w, lazy_path, lazy_manager_capable());
+        is_lazy         = lazy_res == lazy_read::result::mapping;
+        is_lazy_managed = lazy_res == lazy_read::result::managed;
 
         // The memory-fit arithmetic has to know about every on-demand table BEFORE it runs (it decides what
         // may stay in the mapping, and it runs before the arch creates a tensor), so it asks by ARCH and

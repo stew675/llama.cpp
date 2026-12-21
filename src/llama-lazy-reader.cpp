@@ -10,6 +10,7 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <system_error>
 #include <unordered_map>
 
 #if defined(_WIN32)
@@ -875,19 +876,52 @@ void llama_lazy_reader::ensure_chunk(const std::vector<int32_t> & req, size_t po
         }
     }
 
-    for (size_t i = pos; i < end; ++i) {
-        const int32_t r = req[i];
-        const uint32_t s = slot_of[r];
-        float * out = dst + i * (size_t) row_nelems;
-        const uint8_t * src = nullptr;
-        {
-            // slots are pinned, so the arena address stays valid without the lock
-            src = arena.data() + (size_t) s * row_stride;
-        }
-        if (to_float != nullptr) {
-            to_float(src, out, row_nelems);
+    {
+        const size_t n_rows_req = end - pos;
+        const auto dequant_range = [&](size_t k0, size_t k1) {
+            for (size_t i = k0; i < k1; ++i) {
+                const int32_t r = req[i];
+                const uint32_t s = slot_of[r];
+                float * out = dst + i * (size_t) row_nelems;
+                const uint8_t * src = arena.data() + (size_t) s * row_stride;
+                if (to_float != nullptr) {
+                    to_float(src, out, row_nelems);
+                } else {
+                    memcpy(out, src, (size_t) row_nelems * sizeof(float));
+                }
+            }
+        };
+        // Dequantization is per-row and bit-independent: fan out a prompt-sized
+        // chunk across threads just like the mapped host gather (decode-sized
+        // chunks stay on this thread).
+        static const int n_thr_cfg = [] {
+            const char * e = getenv("LLAMA_PLE_THREADS");
+            return e != nullptr ? std::max(1, atoi(e)) : 8;
+        }();
+        static const int n_thr_hw = (int) std::min<size_t>((size_t) n_thr_cfg,
+                std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+        const int n_thr = (int) std::min<size_t>((size_t) n_thr_hw,
+                std::max<size_t>(1, n_rows_req / 4096));
+        if (n_thr <= 1) {
+            dequant_range(0, n_rows_req);
         } else {
-            memcpy(out, src, (size_t) row_nelems * sizeof(float));
+            std::vector<std::thread> dthreads;
+            dthreads.reserve((size_t) n_thr - 1);
+            const size_t chunk = (n_rows_req + (size_t) n_thr - 1) / (size_t) n_thr;
+            try {
+                for (int t = 1; t < n_thr; ++t) {
+                    const size_t k0 = std::min(n_rows_req, (size_t) t * chunk);
+                    const size_t k1 = std::min(n_rows_req, k0 + chunk);
+                    dthreads.emplace_back(dequant_range, k0, k1);
+                }
+            } catch (const std::system_error &) {
+                // a worker could not be started: this thread also takes its rows
+            }
+            dequant_range(0, std::min(n_rows_req, chunk));
+            dequant_range(std::min(n_rows_req, ((size_t) dthreads.size() + 1) * chunk), n_rows_req);
+            for (auto & w : dthreads) {
+                w.join();
+            }
         }
     }
 
@@ -912,27 +946,60 @@ void llama_lazy_reader::gather(const int32_t * rows, size_t n, float * dst) {
 
     if (n_slots == 0) {
         // unbounded: read each row directly through the transport (no arena).
-        // One raw-row buffer and (for O_DIRECT) one aligned bounce buffer are reused.
-        uint8_t * raw = (uint8_t *) alloc_aligned(row_bytes, std::max<size_t>(align_bytes, 64));
-        uint8_t * bounce = direct ? (uint8_t *) alloc_aligned(read_buf_size, std::max<size_t>(align_bytes, 64)) : nullptr;
-        if (raw == nullptr || (direct && bounce == nullptr)) {
-            if (raw) { free_aligned(raw); }
+        // One raw-row buffer and (for O_DIRECT) one aligned bounce buffer per
+        // worker; a prompt-sized gather fans the rows out across the worker
+        // budget (decode-sized gathers stay on this thread).
+        static const int n_thr_cfg = [] {
+            const char * e = getenv("LLAMA_PLE_THREADS");
+            return e != nullptr ? std::max(1, atoi(e)) : 8;
+        }();
+        static const int n_thr_hw = (int) std::min<size_t>((size_t) n_thr_cfg,
+                std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+        const int n_thr = (int) std::min<size_t>((size_t) std::min(n_thr_hw, n_threads),
+                std::max<size_t>(1, n / 4096));
+        const auto read_dequant_range = [&](size_t k0, size_t k1, int worker) {
+            uint8_t * raw = (uint8_t *) alloc_aligned(row_bytes, std::max<size_t>(align_bytes, 64));
+            uint8_t * bounce = direct ? (uint8_t *) alloc_aligned(read_buf_size, std::max<size_t>(align_bytes, 64)) : nullptr;
+            if (raw == nullptr || (direct && bounce == nullptr)) {
+                if (raw) { free_aligned(raw); }
+                if (bounce) { free_aligned(bounce); }
+                GGML_ABORT("%s: out of memory for row scratch", __func__);
+            }
+            for (size_t i = k0; i < k1; ++i) {
+                read_row(worker, (uint64_t) rows[i], raw, bounce);
+                n_misses++;
+                n_bytes_read += row_bytes;
+                float * out = dst + i * (size_t) row_nelems;
+                if (to_float != nullptr) {
+                    to_float(raw, out, row_nelems);
+                } else {
+                    memcpy(out, raw, (size_t) row_nelems * sizeof(float));
+                }
+            }
+            free_aligned(raw);
             if (bounce) { free_aligned(bounce); }
-            GGML_ABORT("%s: out of memory for row scratch", __func__);
-        }
-        for (size_t i = 0; i < n; ++i) {
-            read_row(0, (uint64_t) rows[i], raw, bounce);
-            n_misses++;
-            n_bytes_read += row_bytes;
-            float * out = dst + i * (size_t) row_nelems;
-            if (to_float != nullptr) {
-                to_float(raw, out, row_nelems);
-            } else {
-                memcpy(out, raw, (size_t) row_nelems * sizeof(float));
+        };
+        if (n_thr <= 1) {
+            read_dequant_range(0, n, 0);
+        } else {
+            std::vector<std::thread> dthreads;
+            dthreads.reserve((size_t) n_thr - 1);
+            const size_t chunk = (n + (size_t) n_thr - 1) / (size_t) n_thr;
+            try {
+                for (int t = 1; t < n_thr; ++t) {
+                    const size_t k0 = std::min(n, (size_t) t * chunk);
+                    const size_t k1 = std::min(n, k0 + chunk);
+                    dthreads.emplace_back(read_dequant_range, k0, k1, t);
+                }
+            } catch (const std::system_error &) {
+                // a worker could not be started: this thread also takes its rows
+            }
+            read_dequant_range(0, std::min(n, chunk), 0);
+            read_dequant_range(std::min(n, ((size_t) dthreads.size() + 1) * chunk), n, (int) dthreads.size() + 1);
+            for (auto & w : dthreads) {
+                w.join();
             }
         }
-        free_aligned(raw);
-        if (bounce) { free_aligned(bounce); }
         return;
     }
 

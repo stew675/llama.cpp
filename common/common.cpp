@@ -3397,7 +3397,9 @@ bool common_prompt_batch_decode(
                                int & n_past,
                                int   n_batch,
                   std::string_view   state_path,
-                              bool   save_state) {
+                              bool   save_state,
+                const llama_token * lookahead,
+                               int   n_lookahead) {
     if (n_new == 0) {
         return true;
     }
@@ -3433,6 +3435,23 @@ bool common_prompt_batch_decode(
         }
         n_past++;
     } else {
+        // next-chunk PLE read-ahead: predict the chunk after this one before
+        // decoding this one, so its fetch hides behind this chunk's compute.
+        if (lookahead != nullptr && n_lookahead > 0) {
+            std::vector<llama_pos> pos((size_t) n_lookahead);
+            const llama_pos p0 = n_past + n_new;
+            for (int i = 0; i < n_lookahead; ++i) {
+                pos[(size_t) i] = p0 + i;
+            }
+            llama_ple_prefetch req{};
+            req.tokens    = lookahead;
+            req.pos       = pos.data();
+            req.seq_id    = 0;
+            req.history   = all_tokens.empty() ? nullptr : all_tokens.data();
+            req.n_history = all_tokens.size();
+            req.n_tokens  = (size_t) n_lookahead;
+            llama_context_prefetch_ple(ctx, &req);
+        }
         llama_tokens new_tokens(all_tokens.begin() + offset, all_tokens.begin() + offset + n_new);
         common_batch batch = common_batch_get_one(ctx, new_tokens);
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {

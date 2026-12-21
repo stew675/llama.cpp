@@ -6,12 +6,14 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-lazy-reader.h"
 
 #include "ggml-cpp.h"
 
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -84,8 +86,7 @@ struct llama_model_loader {
     static const int TENSOR_SKIP            = 1 << 2;
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
-    static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
-    static const int TENSOR_SKIP_MANAGED    = 1 << 6; // like TENSOR_SKIP, but for a tensor whose data is read on demand elsewhere (managed lazy reader); no "unused tensor" warning
+    static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand through the unified PLE manager or the model mapping
     static const int TENSOR_NO_SCALE        = 1 << 7; // this weight takes no dequantization scale
 
     int n_kv      = 0;
@@ -287,14 +288,16 @@ struct llama_model_loader {
         // set by the caller before the create_tensor() calls
         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
 
-        // set by the loader constructor; used by add()'s non-mmap fallback
+        // set by the loader constructor; used by add()'s non-mmap fallback and manager transport choice
         bool loader_use_mmap = false;
         bool loader_no_alloc = false;
+        enum llama_load_mode loader_load_mode = LLAMA_LOAD_MODE_AUTO;
 
         // unified PLE manager axes (wip/load-lazy-mode-unification)
         size_t size_bytes      = 0;                 // --lazy-size N MiB, 0 = unbounded
         size_t threshold_bytes = 4ull * 1024 * 1024 * 1024; // --lazy-threshold N MiB (auto cutoff)
         size_t pool_bytes      = 0;                 // actual bounded pool reserved/accepted for this model
+        std::shared_ptr<llama_lazy_reader> reader;  // created here when the manager owns a marked table
 
         // Does the lazy policy select the unified manager for this marked tensor?
         // off = never; auto = only above the threshold; on = always.
@@ -308,17 +311,17 @@ struct llama_model_loader {
             return true;
         }
 
-        // decision for a TENSOR_READ_LAZY tensor served by the model mapping
-        // (qwen4exp unbounded+mmap, and the non-qwen4exp fallback).  Records the
-        // mapping range and tensor when it returns true; returns false when the
-        // tensor is loaded as an ordinary tensor.
-        bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
-
-        // record the on-disk range of a tensor whose data is loaded on demand by
-        // the manager (not by the mapping).  The range is excluded from the
-        // load-time WILLNEED prefetch; unlike add(), this does not make the
-        // loader build a mapping for it.
-        void add_range(const std::string & name, const llama_tensor_weight & w);
+        // How a TENSOR_READ_LAZY table is served:
+        //   none    - ordinary tensor (off / auto-below / fallback to whole load)
+        //   mapping - on-demand rows from the model mapping (unported arch or
+        //             qwen4exp unbounded + mapped transport); the tensor is
+        //             created as metadata and points into the mapping
+        //   managed - the unified PLE manager owns the rows; the table is kept
+        //             out of the mapping and the load-time prefetch, and no
+        //             tensor data is allocated (metadata-only tensor)
+        enum class result { none, mapping, managed };
+        result add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w,
+                   const std::string & path, bool manager_capable);
 
         // true when any tensor is served on demand from the model mapping
         bool any() const {

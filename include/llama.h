@@ -1269,6 +1269,30 @@ extern "C" {
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
+    // Advisory PLE read-ahead: predict the rows an upcoming consecutive token
+    // stream will need and enqueue them in the unified PLE manager.  `tokens`
+    // and `pos` (optional, may be NULL) have `n_tokens` entries in decode
+    // order; `seq_id` is their sequence; `history` (optional, oldest first)
+    // holds the token ids immediately preceding the stream in that sequence,
+    // of which only the last few are read.  A model without a managed PLE
+    // table ignores the request.
+    struct llama_ple_prefetch {
+        const llama_token * tokens;
+        const llama_pos   * pos;
+        llama_seq_id        seq_id;
+        const llama_token * history;
+        size_t              n_history;
+        size_t              n_tokens;
+    };
+
+    LLAMA_API void llama_model_prefetch_ple(
+            const struct llama_model   * model,
+            const struct llama_ple_prefetch * prefetch);
+
+    LLAMA_API void llama_context_prefetch_ple(
+                  struct llama_context * ctx,
+            const struct llama_ple_prefetch * prefetch);
+
     // Return values are the same as llama_decode()
     LLAMA_API int32_t llama_process(
                                 struct llama_context * ctx,
