@@ -1439,15 +1439,17 @@ llama_model_loader::lazy_read::result llama_model_loader::lazy_read::add(
     bool mapped_unbounded = (budget == 0 && mapped_transport);
     bool used_manager = false;
     if (!mapped_unbounded) {
-        llama_lazy_reader::transport tr = llama_lazy_reader::transport::buffered;
-        bool require_direct = false;
-        if (budget > 0) {
-            tr = llama_lazy_reader::transport::direct;
-            require_direct = true;
-        } else if (loader_load_mode == LLAMA_LOAD_MODE_DIRECT_IO) {
-            tr = llama_lazy_reader::transport::direct;
-        }
-        auto rd = make_reader(budget, require_direct, tr);
+        // --load-mode is the read authority for bounded misses too: only an
+        // explicit `dio` uses the unbuffered handle; mmap/buffered/none/auto
+        // read through the page-cache-backed path (the user accepted the page
+        // cache by choosing that transport).  --lazy-size caps the managed
+        // row pool, not the OS page cache; pair it with --load-mode dio for a
+        // hard read bound.  A failed unbuffered open falls back to buffered
+        // with the reader's own WARN, same as the unbounded dio arm.
+        const auto tr = loader_load_mode == LLAMA_LOAD_MODE_DIRECT_IO
+            ? llama_lazy_reader::transport::direct
+            : llama_lazy_reader::transport::buffered;
+        auto rd = make_reader(budget, /*require_direct*/ false, tr);
         if (!rd->ready() && budget > 0) {
             LLAMA_LOG_WARN("%s: --lazy-size %zu MiB DECLINED for %s (see the manager warning above); "
                     "falling back to unbounded --lazy-mode on\n",
@@ -1458,10 +1460,7 @@ llama_model_loader::lazy_read::result llama_model_loader::lazy_read::add(
             if (mapped_transport) {
                 mapped_unbounded = true;
             } else {
-                const auto tr2 = loader_load_mode == LLAMA_LOAD_MODE_DIRECT_IO
-                    ? llama_lazy_reader::transport::direct
-                    : llama_lazy_reader::transport::buffered;
-                rd = make_reader(0, false, tr2);
+                rd = make_reader(0, false, tr);
                 if (rd->ready()) {
                     reader = std::move(rd);
                     used_manager = true;

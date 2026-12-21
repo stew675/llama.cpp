@@ -23,10 +23,12 @@
 //    transport on demand.  The mapped/unbounded path is served by the model
 //    mapping itself (qwen4exp's host gather), not by this object.
 //
-// The transport is the single read authority: buffered pread or unbuffered
-// O_DIRECT / Win32 FILE_FLAG_NO_BUFFERING.  A bounded store requires an
-// unbuffered transport (require_direct), because a buffered miss would leave
-// a second unbounded copy in the OS page cache.
+// The transport follows --load-mode: buffered pread through the page cache for
+// mmap/buffered/none/auto, or unbuffered O_DIRECT / Win32 FILE_FLAG_NO_BUFFERING
+// for dio.  The bounded cap limits the managed row pool; a page-cache copy is
+// accepted when the chosen load mode uses it (use --load-mode dio for a hard
+// read bound).  require_direct is an explicit caller request, not implied by
+// a bounded budget.
 struct llama_lazy_reader {
     enum class transport {
         buffered,
