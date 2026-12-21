@@ -1283,6 +1283,7 @@ extern "C" {
         const llama_token * history;
         size_t              n_history;
         size_t              n_tokens;
+        bool                low_priority; // advisory lookahead: current-batch prefetch/gather jobs overtake it
     };
 
     LLAMA_API void llama_model_prefetch_ple(

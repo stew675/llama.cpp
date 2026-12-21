@@ -3972,6 +3972,7 @@ void llama_model_qwen4exp::ple_prefetch(const llama_batch_ext & batch) const {
     }
     std::vector<llama_token> tok((size_t) n);
     std::vector<llama_token> prev((size_t) n * n_prev, LLAMA_TOKEN_NULL);
+    std::vector<char>        has_hist((size_t) n, 0);
     for (int64_t i = 0; i < n; ++i) {
         tok[(size_t) i] = batch.tokens[(size_t) i].id;
     }
@@ -3981,16 +3982,42 @@ void llama_model_qwen4exp::ple_prefetch(const llama_batch_ext & batch) const {
             continue;
         }
         const llama_seq_id seq = *batch.tokens[(size_t) i].seq_ids.begin();
-        for (int64_t k = 1; k <= n_prev && k <= i; ++k) {
-            const auto & t = batch.tokens[(size_t) (i - k)];
-            if (t.pos[0] == p - k && t.seq_ids.count(seq)) {
-                prev[(size_t) i * n_prev + (n_prev - k)] = t.id;
+        bool ok = true;
+        for (int64_t k = 1; k <= n_prev; ++k) {
+            if (p - k < 0) {
+                continue; // sequence start: EOS/null history is the real predictor
+            }
+            bool found = false;
+            for (int64_t j = i - 1; j >= 0 && i - j <= n_prev; --j) {
+                const auto & t = batch.tokens[(size_t) j];
+                if (t.pos[0] == p - k && t.seq_ids.count(seq)) {
+                    prev[(size_t) i * n_prev + (n_prev - k)] = t.id;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                ok = false;
+                break;
             }
         }
+        has_hist[(size_t) i] = ok;
     }
     std::vector<int32_t> idx((size_t) n * n_heads);
     qwen4exp_ple_rows(hparams, tok.data(), prev.data(), n, idx.data());
-    lazy_reader->prefetch(idx.data(), idx.size());
+    std::vector<int32_t> use;
+    use.reserve(idx.size());
+    for (int64_t i = 0; i < n; ++i) {
+        if (!has_hist[(size_t) i]) {
+            continue;
+        }
+        for (int64_t h = 0; h < n_heads; ++h) {
+            use.push_back(idx[(size_t) i * n_heads + h]);
+        }
+    }
+    if (!use.empty()) {
+        lazy_reader->prefetch(use.data(), use.size());
+    }
 }
 
 void llama_model_qwen4exp::ple_prefetch(const llama_ple_prefetch & req) const {
@@ -4021,7 +4048,7 @@ void llama_model_qwen4exp::ple_prefetch(const llama_ple_prefetch & req) const {
     }
     std::vector<int32_t> idx((size_t) n * n_heads);
     qwen4exp_ple_rows(hparams, req.tokens, prev.data(), n, idx.data());
-    lazy_reader->prefetch(idx.data(), idx.size());
+    lazy_reader->prefetch(idx.data(), idx.size(), req.low_priority);
 }
 
 // File pages the kernel has reclaimed so far (pgsteal_file; the pgsteal_* sum on a kernel without it) plus page-cache drops,

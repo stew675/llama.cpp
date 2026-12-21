@@ -15,6 +15,7 @@
 #include <future>
 #include <regex>
 #include <unordered_set>
+#include <thread>
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -1419,6 +1420,10 @@ llama_model_loader::lazy_read::result llama_model_loader::lazy_read::add(
         return result::none;
     }
 
+    static const int lazy_io_threads_default = [] {
+        const unsigned hw = std::thread::hardware_concurrency();
+        return (int) std::max(4u, std::min(16u, hw ? hw : 4u));
+    }();
     auto make_reader = [&](size_t budget, bool require_direct, llama_lazy_reader::transport tr) {
         return std::make_shared<llama_lazy_reader>(llama_lazy_reader::config{
             /*path*/       path,
@@ -1429,7 +1434,7 @@ llama_model_loader::lazy_read::result llama_model_loader::lazy_read::add(
             /*type*/       t->type,
             /*row_nelems*/ row_nelems,
             /*budget*/     budget,
-            /*n_threads*/  4,
+            /*n_threads*/  lazy_io_threads_default,
             /*tr*/         tr,
             /*require_direct*/ require_direct,
         });

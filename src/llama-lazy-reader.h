@@ -70,9 +70,12 @@ struct llama_lazy_reader {
     void gather(const int32_t * rows, size_t n, float * dst);
 
     // Queue cold rows in the background (token order is preserved by the
-    // caller; the store does not sort).  Unbounded stores have no arena and
-    // therefore no prefetch.
-    void prefetch(const int32_t * rows, size_t n);
+    // caller; the store does not sort).  low_priority jobs (lookahead/advisory
+    // prefetch) are served after normal jobs (the batch about to be gathered)
+    // so a next-chunk lookahead cannot stall the current gather behind its
+    // own FIFO backlog.  Unbounded stores have no arena and therefore no
+    // prefetch.
+    void prefetch(const int32_t * rows, size_t n, bool low_priority = false);
 
     // counters
     uint64_t hits()             const { return n_hits.load(); }
@@ -92,7 +95,7 @@ private:
     int32_t  find_slot(uint64_t row) const;
     void     insert_slot(uint64_t row, uint32_t slot);
     int32_t  alloc_slot(bool allow_wait, std::unique_lock<std::mutex> * lk);
-    void     enqueue_job(uint64_t row, uint32_t slot);
+    void     enqueue_job(uint64_t row, uint32_t slot, bool low_priority = false);
     void     ensure_chunk(const std::vector<int32_t> & rows, size_t pos, size_t end, float * dst);
 
     const config cfg;
@@ -134,8 +137,13 @@ private:
     struct job { uint64_t row; uint32_t slot; };
     std::vector<std::thread> workers;
     std::vector<job> job_queue;
+    std::vector<job> job_queue_low;
     size_t job_head = 0;
+    size_t job_head_low = 0;
     bool stop_workers = false;
+    // gather wait bookkeeping: wake the gather only when its last pinned slot completes
+    bool   gather_wait_active = false;
+    size_t gather_wait_remaining = 0;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
     std::mutex mtx;

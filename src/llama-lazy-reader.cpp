@@ -653,24 +653,46 @@ void llama_lazy_reader::worker_loop(int worker) {
         job j{};
         {
             std::unique_lock<std::mutex> lk(mtx);
-            cv_work.wait(lk, [&] { return stop_workers || job_head < job_queue.size(); });
-            if (stop_workers && job_head >= job_queue.size()) {
+            cv_work.wait(lk, [&] {
+                return stop_workers || job_head < job_queue.size() || job_head_low < job_queue_low.size();
+            });
+            const bool have_normal = job_head < job_queue.size();
+            const bool have_low    = job_head_low < job_queue_low.size();
+            if (stop_workers && !have_normal && !have_low) {
                 return;
             }
-            j = job_queue[job_head++];
-            if (job_head == job_queue.size()) {
-                job_queue.clear();
-                job_head = 0;
+            if (have_normal) {
+                j = job_queue[job_head++];
+                if (job_head == job_queue.size()) {
+                    job_queue.clear();
+                    job_head = 0;
+                }
+            } else {
+                j = job_queue_low[job_head_low++];
+                if (job_head_low == job_queue_low.size()) {
+                    job_queue_low.clear();
+                    job_head_low = 0;
+                }
             }
         }
         uint8_t * dst = arena.data() + (size_t) j.slot * row_stride;
         read_row(worker, j.row, dst);
         n_bytes_read += row_bytes;
+        bool notify_done = false;
         {
             std::lock_guard<std::mutex> lk(mtx);
             slot_state[j.slot] = 2;
+            if (gather_wait_active && slot_pin[j.slot] > 0) {
+                if (gather_wait_remaining > 0 && --gather_wait_remaining == 0) {
+                    notify_done = true;
+                }
+            } else {
+                notify_done = true;
+            }
         }
-        cv_done.notify_all();
+        if (notify_done) {
+            cv_done.notify_all();
+        }
     }
 }
 
@@ -771,15 +793,19 @@ int32_t llama_lazy_reader::alloc_slot(bool allow_wait, std::unique_lock<std::mut
     }
 }
 
-void llama_lazy_reader::enqueue_job(uint64_t row, uint32_t slot) {
-    job_queue.push_back({row, (uint32_t) slot});
+void llama_lazy_reader::enqueue_job(uint64_t row, uint32_t slot, bool low_priority) {
+    if (low_priority) {
+        job_queue_low.push_back({row, (uint32_t) slot});
+    } else {
+        job_queue.push_back({row, (uint32_t) slot});
+    }
 }
 
 // ---------------------------------------------------------------------------
 // public API
 // ---------------------------------------------------------------------------
 
-void llama_lazy_reader::prefetch(const int32_t * rows, size_t n) {
+void llama_lazy_reader::prefetch(const int32_t * rows, size_t n, bool low_priority) {
     if (!is_ready || n == 0 || n_slots == 0) {
         return;
     }
@@ -817,7 +843,7 @@ void llama_lazy_reader::prefetch(const int32_t * rows, size_t n) {
         slot_state[s] = 1;
         slot_pin[s] = 0;
         insert_slot(row, s);
-        enqueue_job(row, s);
+        enqueue_job(row, s, low_priority);
         queued++;
         n_prefetched++;
     }
@@ -864,15 +890,19 @@ void llama_lazy_reader::ensure_chunk(const std::vector<int32_t> & req, size_t po
             slot_of.emplace(r, (uint32_t) s);
         }
         if (!pinned.empty()) {
-            cv_work.notify_all();
-            cv_done.wait(lk, [&] {
-                for (uint32_t s : pinned) {
-                    if (slot_state[s] != 2) {
-                        return false;
-                    }
+            size_t n_unready = 0;
+            for (uint32_t s : pinned) {
+                if (slot_state[s] != 2) {
+                    n_unready++;
                 }
-                return true;
-            });
+            }
+            cv_work.notify_all();
+            if (n_unready > 0) {
+                gather_wait_active    = true;
+                gather_wait_remaining = n_unready;
+                cv_done.wait(lk, [&] { return gather_wait_remaining == 0; });
+                gather_wait_active = false;
+            }
         }
     }
 

@@ -6142,6 +6142,59 @@ private:
             });
         }
 
+        // Current-batch PLE prefetch with real history, normal priority: this batch's rows
+        // (including a generated decode token) are fetched before any advisory next-chunk work,
+        // so the gather never waits behind a lookahead backlog.
+        if (batch.size() > 0) {
+            for (auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    continue;
+                }
+                std::vector<llama_token> btoks;
+                std::vector<llama_pos>   bpos;
+                int32_t n_slot_toks = 0;
+                for (int32_t i = 0; i < batch.size(); ++i) {
+                    const auto & bt = batch.tokens[i];
+                    if (bt.id_slot != slot.id || bt.i_embd >= 0) {
+                        continue;
+                    }
+                    if (bt.token == LLAMA_TOKEN_NULL) {
+                        n_slot_toks++;
+                        continue;
+                    }
+                    btoks.push_back(bt.token);
+                    bpos.push_back(bt.pos[0]);
+                    n_slot_toks++;
+                }
+                if (btoks.empty()) {
+                    continue;
+                }
+                const int32_t start = (int32_t) slot.prompt.tokens.size() - n_slot_toks;
+                if (start < 0) {
+                    continue;
+                }
+                std::vector<llama_token> hist;
+                const int32_t h0 = std::max<int32_t>(0, start - 16);
+                for (int32_t i = h0; i < start; ++i) {
+                    const llama_token t = slot.prompt.tokens[i];
+                    if (t == LLAMA_TOKEN_NULL) {
+                        hist.clear();
+                        continue;
+                    }
+                    hist.push_back(t);
+                }
+                llama_ple_prefetch req{};
+                req.tokens    = btoks.data();
+                req.pos       = bpos.data();
+                req.seq_id    = slot.id;
+                req.history   = hist.empty() ? nullptr : hist.data();
+                req.n_history = hist.size();
+                req.n_tokens  = btoks.size();
+                req.low_priority = false;
+                llama_context_prefetch_ple(ctx_tgt, &req);
+            }
+        }
+
         // Next-chunk PLE read-ahead: predict the prompt chunk that follows this batch from its
         // token ids and enqueue the fetch before this batch runs, so the current chunk's compute
         // hides the fetch (the -b == -ub shape has one chunk per decode and no intra-batch
@@ -6196,6 +6249,7 @@ private:
                 req.history   = hist.empty() ? nullptr : hist.data();
                 req.n_history = hist.size();
                 req.n_tokens  = tok.size();
+                req.low_priority = true;
                 llama_context_prefetch_ple(ctx_tgt, &req);
             }
         }
