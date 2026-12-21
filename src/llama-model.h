@@ -17,6 +17,7 @@
 
 struct llama_cparams;
 struct llama_ubatch;
+struct llama_batch_ext;
 struct llama_model_loader;
 struct llama_model;
 
@@ -1206,6 +1207,10 @@ struct llama_model {
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
+
+    // Predict the PLE rows a decode batch will need and start fetching them
+    // (unified PLE manager read-ahead; no-op for models without a managed PLE table).
+    virtual void ple_prefetch(const llama_batch_ext & batch) const { (void) batch; }
 
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}

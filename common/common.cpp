@@ -2683,6 +2683,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode = params.lazy_mode;
+    mparams.lazy_size_mib      = params.lazy_size_mib;
+    mparams.lazy_threshold_mib = params.lazy_threshold_mib;
     mparams.host_experts_mode = params.host_experts_mode;
     // --limit-host-experts (-lme): the ONE knob for the non-swappable host-expert tier.  It is passed
     // through as a BUDGET; the loader resolves it into a per-tensor placement (and logs the decision and

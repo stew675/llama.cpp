@@ -1115,12 +1115,6 @@ size_t llama_mlock::size() const { return pimpl->size; }
 // Release the pin without dropping the pages: `munlock` only clears the VM_LOCKED flag, so everything the
 // mlock pulled in stays in the page cache and stays hot -- it just becomes reclaimable again, which is what a
 // box that is over-committed (a full expert arena + the model mapping beside a multi-GiB lazy table) needs.
-void llama_mlock::release() {
-    if (pimpl->size > 0) {
-        impl::raw_unlock((uint8_t *) pimpl->addr, pimpl->size);
-        pimpl->size = 0;
-    }
-}
 size_t llama_mlock::granularity() { return impl::lock_granularity(); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)

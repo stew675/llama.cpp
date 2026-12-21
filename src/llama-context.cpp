@@ -4198,6 +4198,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    // unified PLE manager read-ahead: predict this batch's rows and start fetching
+    // them under the ubatches' compute (a no-op for models without a managed table).
+    model.ple_prefetch(batch_inp);
+
     while (true) {
         mctx = memory->init_batch(*balloc, n_ubatch_eff, embd_all);
         if (!mctx) {

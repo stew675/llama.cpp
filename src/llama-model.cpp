@@ -1614,16 +1614,14 @@ struct llama_model::impl {
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
-    // `--lazy-mode mlock`: the pinned on-demand tables (page-cache residency).  Declared after
-    // `mappings` so the locks are gone before the mapping is unmapped; the kernel also releases
-    // them when the process exits, which returns the pages to ordinary reclaimable page cache.
-    llama_mlocks mlock_lazy;
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
     // bytes of the tensors that are read on demand from the mapped file
     size_t lazy_size = 0;
+    // bytes reserved by the unified PLE manager's bounded row pool (host RAM)
+    size_t lazy_pool_size = 0;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -2134,18 +2132,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
-    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
-        for (const auto & dev : devices) {
-            ggml_backend_dev_props props;
-            ggml_backend_dev_get_props(dev.dev, &props);
-            if (!props.caps.mmap_support) {
-                ml.lazy.mode = LLAMA_LAZY_MODE_OFF;
-                break;
-            }
-        }
-    }
-
     const char * load_mode_name = params.load_mode == LLAMA_LOAD_MODE_AUTO
         ? llama_load_mode_name(ml.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE)
         : llama_load_mode_name(params.load_mode);
@@ -2346,6 +2332,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
+    pimpl->lazy_pool_size = ml.lazy.pool_bytes;
+
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 
@@ -2374,12 +2362,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
     }
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
-
-    // `--lazy-mode mlock`: the tables are on the lazy (mapped, on-demand) data path, so their whole
-    // extent is populated and pinned in the page cache now that the mapping exists.  The locks live
-    // in the model, not the loader (which is a temporary), and the kernel drops them at exit.
-    ml.lazy.mlock_ranges(ml.mappings);
-    pimpl->mlock_lazy = std::move(ml.lazy.locks);
 
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -2612,6 +2594,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
+#if defined(_WIN32)
+            // On Windows, retaining an unused file mapping keeps the file's DataSectionObject
+            // alive and causes NTFS to serialize concurrent FILE_FLAG_NO_BUFFERING reads to
+            // QD=1.  Release mappings that have no live host-backed tensor ranges (e.g. a
+            // standalone PLE shard served by the unified manager).  (PR #572, @zhq445078388)
+            if (!use_mlock && idx < ml.mmaps_used.size() && ml.mmaps_used[idx].empty()) {
+                continue;
+            }
+#endif
             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
         }
@@ -3115,6 +3106,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
                 // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
                 ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
             }
+        }
+    }
+    if (pimpl->lazy_pool_size > 0) {
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_buffer_type_t cpu_buft = cpu_dev != nullptr ? ggml_backend_dev_buffer_type(cpu_dev) : nullptr;
+        if (cpu_buft != nullptr) {
+            ret[cpu_buft] += pimpl->lazy_pool_size;
         }
     }
     return ret;
@@ -4166,6 +4164,8 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        /*.lazy_size_mib               =*/ 0,
+        /*.lazy_threshold_mib          =*/ 4096,
         /*.host_experts_mode           =*/ LLAMA_HOST_EXPERTS_MODE_PINNED,
         /*.host_experts_limit_gib      =*/ -1,
         /*.main_gpu                    =*/ 0,

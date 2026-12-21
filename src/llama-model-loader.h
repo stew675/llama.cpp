@@ -97,6 +97,7 @@ struct llama_model_loader {
 
     bool use_mmap = false;
     bool use_direct_io = false;
+    llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO;
     // Host-resident expert weights (`-ncmoe`/`-cmoe`) are always pinned (`ROCm_Host`) unless the caller
     // selected `--host-experts pool`: in that mode the backend may offer a pageable, file-mapping-backed
     // master buffer type and every GPU read is served through the bounded pinned host pool (TODO #55).
@@ -286,68 +287,46 @@ struct llama_model_loader {
         // set by the caller before the create_tensor() calls
         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
 
-        // managed buffer size in bytes for the managed LAZY_MODE_AUTO PLE reader
-        // (qwen4exp per_layer_token_embd); 0 = no managed reader (fall back to the mmap
-        // lazy path / full load).  Set by the caller before the create_tensor() calls.
-        size_t managed_budget = 0;
+        // set by the loader constructor; used by add()'s non-mmap fallback
+        bool loader_use_mmap = false;
+        bool loader_no_alloc = false;
 
-        // decide whether this tensor is read lazily
-        // pass w to also record it, or nullptr to only ask
+        // unified PLE manager axes (wip/load-lazy-mode-unification)
+        size_t size_bytes      = 0;                 // --lazy-size N MiB, 0 = unbounded
+        size_t threshold_bytes = 4ull * 1024 * 1024 * 1024; // --lazy-threshold N MiB (auto cutoff)
+        size_t pool_bytes      = 0;                 // actual bounded pool reserved/accepted for this model
+
+        // Does the lazy policy select the unified manager for this marked tensor?
+        // off = never; auto = only above the threshold; on = always.
+        bool wants(const ggml_tensor * t) const {
+            if (mode == LLAMA_LAZY_MODE_OFF) {
+                return false;
+            }
+            if (mode == LLAMA_LAZY_MODE_AUTO && ggml_nbytes(t) <= threshold_bytes) {
+                return false;
+            }
+            return true;
+        }
+
+        // decision for a TENSOR_READ_LAZY tensor served by the model mapping
+        // (qwen4exp unbounded+mmap, and the non-qwen4exp fallback).  Records the
+        // mapping range and tensor when it returns true; returns false when the
+        // tensor is loaded as an ordinary tensor.
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
 
-        // The bytes of a tensor the ARCH marks TENSOR_READ_LAZY that this load really holds RESIDENT --
-        // the number a memory-fit calculation must compare against the ceiling, NOT the tensor's size on
-        // disk.  Read row by row from the read-only model mapping it costs nothing here (those pages are
-        // reclaimable page cache: the kernel keeps the rows a batch hashes to and drops the rest); the
-        // managed reader's fixed-size row cache costs `managed_budget`; and `off` / `mlock` / `mlockr`
-        // make the whole table resident (read into RAM, or populated and pinned), so they charge it in
-        // full.  `arch_on_demand` is the ARCH's marking (a name alone is not enough: gemma3n stores a
-        // whole resident `per_layer_token_embd.weight` where gemma4 marks it lazy).
-        //
-        // It shares `whole_gate()` with add(), so the plan that decides what stays resident and the load
-        // that decides what to read row by row cannot disagree -- a mode or threshold change moves both.
-        size_t resident_bytes(const ggml_tensor * t, bool arch_on_demand) const;
-
         // record the on-disk range of a tensor whose data is loaded on demand by
-        // other means (the managed lazy reader). Unlike add(), this does not
-        // consult the lazy mode or the tensor size: the range must be excluded
-        // from the load-time WILLNEED prefetch either way, or the kernel would
-        // fault the whole table in
+        // the manager (not by the mapping).  The range is excluded from the
+        // load-time WILLNEED prefetch; unlike add(), this does not make the
+        // loader build a mapping for it.
         void add_range(const std::string & name, const llama_tensor_weight & w);
 
-        // record a tensor that must be loaded into host RAM even though the load is
-        // file-mapped.  An explicit `--lazy-mode off` overrides the mmap-backed buffer for
-        // the tensors the arch marks TENSOR_READ_LAZY (the PLE / engram tables): without
-        // this the mapping wins and the table is only faulted in on access, so `off` does
-        // not deliver the residency it promises.  The bulk of the model stays mapped, so
-        // the load keeps mmap's speed.
-        void add_resident(const std::string & name, const llama_tensor_weight & w);
-
-        // --lazy-mode mlock: pull every recorded table into the page cache and pin it.  Must be
-        // called once the mappings exist (the tables keep the lazy/mapped data path -- nothing is
-        // copied, rows are still read from the mapping on demand -- only their residency is
-        // guaranteed).  The lock is a property of this process: the kernel releases it when the
-        // mapping is unmapped or the process exits, after which the pages are ordinary
-        // reclaimable page cache again.
-        void mlock_ranges(const llama_mmaps & mappings);
-
-        // mlock objects created by mlock_ranges(): they must outlive the mappings, so the caller
-        // moves them into the model (the loader itself is a temporary)
-        llama_mlocks locks;
-
+        // true when any tensor is served on demand from the model mapping
         bool any() const {
-            // a `--lazy-mode mlock` range is deliberately not in `ranges` (no MADV_RANDOM), so the
-            // recorded tensors count too: the table still needs the mapping under `--load-mode none`
-            return !ranges.empty() || !tensors.empty();
+            return !mapping_tensors.empty();
         }
 
         bool has(const ggml_tensor * t) const {
-            return tensors.count(ggml_get_name(t)) > 0;
-        }
-
-        // true for a tensor loaded into its own host buffer instead of the model mapping
-        bool is_resident(const ggml_tensor * t) const {
-            return resident.count(ggml_get_name(t)) > 0;
+            return mapping_tensors.count(ggml_get_name(t)) > 0;
         }
 
         const llama_mmap::ranges & for_file(uint32_t idx) const {
@@ -371,25 +350,10 @@ struct llama_model_loader {
         static ggml_backend_buffer_type_t buft();
 
     private:
-        // Does `add()` decline a TENSOR_READ_LAZY tensor, i.e. load the whole table into RAM instead of
-        // reading its rows on demand?  Shared with `resident_bytes()`, so the two cannot drift apart.
-        enum class whole_t {
-            no,          // it IS read on demand
-            off_or_pin,  // `off` (resident by request) or `mlock`/`mlockr` (populated and pinned)
-            small,       // AUTO stays whole below its size threshold: an on-demand read of a small table
-                         // is overhead, not a saving
-            no_mmap,     // the rows come from the model mapping, and there is no mapping on this platform
-        };
-        static whole_t whole_gate(enum llama_lazy_mode mode, const ggml_tensor * t);
-
-        // ranges excluded from the load-time prefetch (lazy and managed-reader tables)
+        // ranges excluded from the load-time prefetch (lazy and manager tables)
         std::map<uint32_t, llama_mmap::ranges> ranges;
-        std::set<std::string>                  tensors;
-        // tensors read into a private host buffer (not served from the mapping)
-        std::set<std::string>                  resident;
-        // `--lazy-mode mlock`: on-disk ranges to populate and pin in the page cache.  Kept apart
-        // from `ranges`, which is handed to llama_mmap and gets POSIX_MADV_RANDOM.
-        std::map<uint32_t, llama_mmap::ranges> pin;
+        // tensors served on demand from the model mapping (mapping must exist)
+        std::set<std::string>                  mapping_tensors;
     } lazy;
 
     llama_files files;
@@ -555,6 +519,11 @@ struct llama_model_loader {
     // not known (a non-layer weight, which the input embedding and the per-layer table are) is charged to the
     // host pool: the conservative direction, since an over-charge can only refuse a load.
     size_t weights_resident_bytes(int n_layer_trunk, size_t * on_demand = nullptr, size_t * on_device = nullptr) const;
+
+    // true when this arch's marked PLE table is integrated with the unified
+    // row-granular manager (qwen4exp first; the other three TENSOR_READ_LAZY
+    // arches stay on the mapping fallback until ported).
+    bool lazy_manager_capable() const;
 
     const llama_tensor_weight * get_weight(const char * name) const;
 

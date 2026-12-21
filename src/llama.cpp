@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <ctime>
 #include <stdexcept>
 #include <vector>
@@ -416,29 +417,40 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
     return true;
 }
 
-// managed PLE buffer size for the LAZY_MODE_AUTO reader, opt-in via LLAMA_LAZY_BUF_MB (MiB).
-// Unset (or non-positive) disables the managed reader: LAZY_MODE_AUTO then behaves as the
-// classic upstream auto (mmap lazy for large tensors where the mmap path is available).
-// The managed reader is kept for future work but is OFF by default because it measured slower
-// than both the mmap and the resident path on gfx1151 (see wip/closing-the-gap).
-static size_t llama_lazy_managed_budget() {
-    const char * env = getenv("LLAMA_LAZY_BUF_MB");
-    if (env == nullptr) {
-        return 0;
-    }
-    const long mb = strtol(env, nullptr, 10);
-    return mb > 0 ? (size_t) mb * 1024 * 1024 : 0;
+// Legacy lazy-reader environment migration notices (wip/load-lazy-mode-unification).
+static void llama_lazy_legacy_env_notice() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (const char * e = getenv("LLAMA_LAZY_BUF_MB")) {
+            LLAMA_LOG_WARN("%s: LLAMA_LAZY_BUF_MB=%s is retired; use --lazy-size <MiB> / "
+                    "LLAMA_LAZY_SIZE_MIB instead (0/unset = unbounded)\n", __func__, e);
+        }
+        if (const char * e = getenv("LLAMA_LAZY_MLOCK_RESERVE_MIB")) {
+            LLAMA_LOG_WARN("%s: LLAMA_LAZY_MLOCK_RESERVE_MIB=%s is retired with --lazy-mode mlock/mlockr; "
+                    "use --load-mode mlock for residency or --lazy-mode off for a resident table\n",
+                    __func__, e);
+        }
+    });
 }
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
     try {
+        llama_lazy_legacy_env_notice();
+
+        if (params.lazy_size_mib < 0 || params.lazy_threshold_mib < 0) {
+            LLAMA_LOG_ERROR("%s: lazy_size_mib and lazy_threshold_mib must be non-negative (got %lld / %lld)\n",
+                    __func__, (long long) params.lazy_size_mib, (long long) params.lazy_threshold_mib);
+            return {-1, nullptr};
+        }
+
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
             params.host_experts_mode, params.host_experts_limit_gib, params.check_tensors, params.model_scan, params.no_alloc, params.load_mtp, params.allow_nextn_cpu_offload, params.n_cpu_moe_from_end, params.kv_overrides, params.tensor_buft_overrides);
 
         ml.lazy.mode            = params.lazy_mode;
-        ml.lazy.managed_budget  = params.lazy_mode == LLAMA_LAZY_MODE_AUTO ? llama_lazy_managed_budget() : 0;
+        ml.lazy.size_bytes      = (size_t) params.lazy_size_mib * 1024 * 1024;
+        ml.lazy.threshold_bytes = (size_t) params.lazy_threshold_mib * 1024 * 1024;
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));

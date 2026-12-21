@@ -2463,7 +2463,7 @@ int main(int argc, char ** argv) {
         if (params.load_mode != LLAMA_LOAD_MODE_NONE && params.load_mode != LLAMA_LOAD_MODE_AUTO) {
             LOG_WRN("%s: --dkl-probe loads the model without mmap, ignoring --load-mode\n", __func__);
         }
-        if (params.lazy_mode != LLAMA_LAZY_MODE_OFF && params.lazy_mode != LLAMA_LAZY_MODE_AUTO) {
+        if (params.lazy_mode == LLAMA_LAZY_MODE_ON) {
             LOG_WRN("%s: --dkl-probe keeps every tensor resident, ignoring --lazy-mode\n", __func__);
         }
         params.load_mode = LLAMA_LOAD_MODE_NONE;

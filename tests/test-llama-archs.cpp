@@ -1121,30 +1121,15 @@ static llama_model_ptr get_model(
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false,
-        // block 11: the managed PLE reader's budget, handed over as LLAMA_LAZY_BUF_MB around the load
+        // block 11: the managed PLE reader's budget, now the unified manager's lazy_size_mib
         const size_t lazy_buf_size = 0) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
-    // the managed PLE reader budget is driven by LLAMA_LAZY_BUF_MB now (LAZY_MODE_AUTO); keep this
-    // parameter as an override by exporting the equivalent MiB value around the load.
-    // The export has to build on Windows too: clang-cl under the Windows HIP SDK uses the MSVC CRT,
-    // which has no setenv/unsetenv (only _putenv_s), and a Windows build that includes the tests
-    // would stop here otherwise (issue: reported in PR #310, caught by
-    // scripts/check-windows-portability.sh once it judged the lines the delivery inserts into an
-    // upstream file).  `mb == 0` means "no override": unset on both platforms, because _putenv_s with
-    // an empty value removes the variable just like unsetenv does.
-    {
-        const size_t mb = lazy_buf_size > 0 ? std::max<size_t>(lazy_buf_size / (1024*1024), 1) : 0;
-#if defined(_WIN32)
-        _putenv_s("LLAMA_LAZY_BUF_MB", mb > 0 ? std::to_string(mb).c_str() : "");
-#else
-        if (mb > 0) {
-            setenv("LLAMA_LAZY_BUF_MB", std::to_string(mb).c_str(), 1);
-        } else {
-            unsetenv("LLAMA_LAZY_BUF_MB");
-        }
-#endif
+    if (lazy_buf_size > 0) {
+        // a small synthetic PLE table must not be filtered by the `auto` threshold
+        model_params.lazy_mode = LLAMA_LAZY_MODE_ON;
+        model_params.lazy_size_mib = (int64_t) std::max<size_t>(lazy_buf_size / (1024*1024), 1);
     }
     std::vector<ggml_backend_dev_t> devs_copy = devs;
     devs_copy.push_back(nullptr);

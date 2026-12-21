@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-batch.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -23,8 +24,8 @@
 #include <sys/mman.h>
 #endif
 
-#if LLAMA_LAZY_READER_POSIX
-#include <unistd.h> // dup
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+#include <unistd.h>
 #endif
 
 // qsa3 (the packed-block WMMA QSA prefill path) is gated at COMPILE TIME, not by an environment
@@ -809,33 +810,96 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
-#if LLAMA_LAZY_READER_POSIX
-        if (ml.lazy.managed_budget > 0 && ple_w != nullptr) {
-            // managed path: cache the rows on demand in a fixed-size host buffer.
-            // the tensor itself is never materialized; the reader reads straight
-            // from the file with pread()
+        bool used_manager = false;
+        if (ple_w != nullptr && ml.lazy.wants(ple_w->tensor)) {
+            const llama_load_mode lm = ml.load_mode;
+            const bool mapped_transport = lm == LLAMA_LOAD_MODE_MMAP || lm == LLAMA_LOAD_MODE_MMAP_MLOCK ||
+                                          (lm == LLAMA_LOAD_MODE_AUTO && ml.use_mmap);
             const int64_t row_nelems = ple_w->tensor->ne[0];
             const size_t  row_bytes  = (size_t) row_nelems * ggml_type_size(ple_w->tensor->type)
                                                     / ggml_blck_size(ple_w->tensor->type);
             GGML_ASSERT(row_nelems % ggml_blck_size(ple_w->tensor->type) == 0);
-            lazy_reader = std::make_shared<llama_lazy_reader>(llama_lazy_reader::config{
-                /*fd*/         dup(ml.files[ple_w->idx]->file_id()),
-                /*data_offs*/  ple_w->offs,
-                /*row_bytes*/  row_bytes,
-                /*n_rows*/     (uint64_t) ple_rows,
-                /*type*/       ple_w->tensor->type,
-                /*row_nelems*/ row_nelems,
-                /*budget*/     ml.lazy.managed_budget,
-            });
-            // keep the ggml tensor for metadata/counts only; its data is never loaded.
-            // the range must also stay out of the load-time WILLNEED prefetch (the
-            // kernel would fault the whole table in), so record it as a lazy range
-            ml.lazy.add_range(ple_name, *ple_w);
-            per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                               { hparams.ple_head_dim, ple_rows }, TENSOR_SKIP_MANAGED);
-        } else
-#endif // LLAMA_LAZY_READER_POSIX
-        {
+
+            auto make_reader = [&](size_t budget, bool require_direct, llama_lazy_reader::transport tr) {
+                return std::make_shared<llama_lazy_reader>(llama_lazy_reader::config{
+                    /*path*/       ml.files[ple_w->idx]->path(),
+                    /*fd*/         -1,
+                    /*data_offs*/  ple_w->offs,
+                    /*row_bytes*/  row_bytes,
+                    /*n_rows*/     (uint64_t) ple_rows,
+                    /*type*/       ple_w->tensor->type,
+                    /*row_nelems*/ row_nelems,
+                    /*budget*/     budget,
+                    /*n_threads*/  4,
+                    /*tr*/         tr,
+                    /*require_direct*/ require_direct,
+                });
+            };
+
+            size_t budget = ml.lazy.size_bytes;
+            // Unbounded + a mapped transport: the model mapping is the read path (WILLNEED etc).
+            bool mapped_unbounded = (budget == 0 && mapped_transport);
+
+            if (!ml.no_alloc && !mapped_unbounded) {
+                llama_lazy_reader::transport tr = llama_lazy_reader::transport::buffered;
+                bool require_direct = false;
+                if (budget > 0) {
+                    tr = llama_lazy_reader::transport::direct;
+                    require_direct = true;
+                } else if (lm == LLAMA_LOAD_MODE_DIRECT_IO) {
+                    tr = llama_lazy_reader::transport::direct;
+                    require_direct = false;
+                }
+                auto reader = make_reader(budget, require_direct, tr);
+                if (!reader->ready() && budget > 0) {
+                    LLAMA_LOG_WARN("%s: --lazy-size %zu MiB DECLINED for %s (see the manager warning above); "
+                            "falling back to unbounded --lazy-mode on\n",
+                            __func__, budget / (1024 * 1024), ple_name.c_str());
+                    budget = 0;
+                    ml.lazy.size_bytes = 0; // the declined cap is not charged anywhere else either
+                    ml.lazy.pool_bytes = 0;
+                    if (mapped_transport) {
+                        mapped_unbounded = true;
+                    } else {
+                        const auto tr2 = lm == LLAMA_LOAD_MODE_DIRECT_IO
+                            ? llama_lazy_reader::transport::direct
+                            : llama_lazy_reader::transport::buffered;
+                        reader = make_reader(0, false, tr2);
+                        if (reader->ready()) {
+                            lazy_reader = std::move(reader);
+                            used_manager = true;
+                        }
+                    }
+                } else if (reader->ready()) {
+                    lazy_reader = std::move(reader);
+                    used_manager = true;
+                }
+                if (used_manager) {
+                    ml.lazy.pool_bytes = lazy_reader->budget();
+                    LLAMA_LOG_INFO("%s: unified PLE manager active for %s: %s, budget %s, transport %s%s\n",
+                            __func__, ple_name.c_str(),
+                            budget > 0 ? "bounded" : "unbounded",
+                            budget > 0 ? format("%zu MiB", lazy_reader->budget() / (1024 * 1024)).c_str() : "unbounded",
+                            lazy_reader->unbuffered() ? "unbuffered" : "buffered",
+                            lazy_reader->pinned() ? ", pinned" : ", pageable");
+                    ml.lazy.add_range(ple_name, *ple_w);
+                    per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                                                       { hparams.ple_head_dim, ple_rows }, TENSOR_SKIP_MANAGED);
+                }
+            } else if (ml.no_alloc || mapped_unbounded) {
+                if (mapped_unbounded) {
+                    LLAMA_LOG_INFO("%s: unified PLE manager active for %s: unbounded, mapped transport\n",
+                            __func__, ple_name.c_str());
+                    // the ordinary TENSOR_READ_LAZY path below records the mapping range
+                }
+                // the memory-fit (no_alloc) pass keeps a non-null tensor for graph reservation;
+                // the bounded pool is charged via weights_resident_bytes() and memory_breakdown()
+                if (ml.no_alloc && ml.lazy.size_bytes > 0) {
+                    ml.lazy.pool_bytes = std::min(ml.lazy.size_bytes, (size_t) ggml_nbytes(ple_w->tensor));
+                }
+            }
+        }
+        if (!used_manager) {
             per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
                                                { hparams.ple_head_dim, ple_rows },
                                                ml.files.empty() ? 0 : TENSOR_READ_LAZY);
@@ -3943,6 +4007,77 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
 // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
 
+// The PLE n-gram hash, shared by the gather (set_input) and the read-ahead
+// predictor so the two cannot drift: idx[i*n_heads + h] for token i, given the
+// token ids and their predecessors (prev oldest-first, LLAMA_TOKEN_NULL where
+// there is none).
+static void qwen4exp_ple_rows(const llama_hparams & hp,
+                              const llama_token * tok, const llama_token * prev,
+                              int64_t n_tokens, int32_t * idx) {
+    const int64_t n_gram   = hp.ple_ngram_size;
+    const int64_t n_heads  = hp.ple_n_heads;
+    const int64_t per_gram = hp.ple_heads_per_ngram;
+    const int64_t eos      = hp.ple_eos_token_id;
+    const int64_t n_prev   = n_gram - 1;
+
+    std::vector<int64_t> ctx(n_gram);
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        ctx[0] = tok[i];
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+        for (int64_t n = 2; n <= n_gram; ++n) {
+            uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
+            for (int64_t j = 1; j < n; ++j) {
+                mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
+            }
+            const int64_t base = (n - 2) * per_gram;
+            for (int64_t g = 0; g < per_gram; ++g) {
+                const int64_t h_i = base + g;
+                idx[i * n_heads + h_i] =
+                    (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
+            }
+        }
+    }
+}
+
+void llama_model_qwen4exp::ple_prefetch(const llama_batch_ext & batch) const {
+    if (!lazy_reader || hparams.ple_n_heads == 0 || batch.tokens.empty() || batch.n_embd > 0) {
+        return;
+    }
+    const int64_t n       = (int64_t) batch.tokens.size();
+    const int64_t n_gram  = hparams.ple_ngram_size;
+    const int64_t n_prev  = n_gram - 1;
+    const int64_t n_heads = hparams.ple_n_heads;
+    if (n_heads <= 0 || n_prev <= 0) {
+        return;
+    }
+    std::vector<llama_token> tok((size_t) n);
+    std::vector<llama_token> prev((size_t) n * n_prev, LLAMA_TOKEN_NULL);
+    for (int64_t i = 0; i < n; ++i) {
+        tok[(size_t) i] = batch.tokens[(size_t) i].id;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        const llama_pos p = batch.tokens[(size_t) i].pos[0];
+        if (batch.tokens[(size_t) i].seq_ids.empty()) {
+            continue;
+        }
+        const llama_seq_id seq = *batch.tokens[(size_t) i].seq_ids.begin();
+        for (int64_t k = 1; k <= n_prev && k <= i; ++k) {
+            const auto & t = batch.tokens[(size_t) (i - k)];
+            if (t.pos[0] == p - k && t.seq_ids.count(seq)) {
+                prev[(size_t) i * n_prev + (n_prev - k)] = t.id;
+            }
+        }
+    }
+    std::vector<int32_t> idx((size_t) n * n_heads);
+    qwen4exp_ple_rows(hparams, tok.data(), prev.data(), n, idx.data());
+    lazy_reader->prefetch(idx.data(), idx.size());
+}
+
 // File pages the kernel has reclaimed so far (pgsteal_file; the pgsteal_* sum on a kernel without it) plus page-cache drops,
 // or UINT64_MAX when it cannot be read.  Only its changes matter: llm_graph_input_ple forgets which PLE pages it gave to
 // madvise whenever it moves.
@@ -4026,8 +4161,6 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hp.ple_ngram_size;
     const int64_t n_heads  = hp.ple_n_heads;
-    const int64_t per_gram = hp.ple_heads_per_ngram;
-    const int64_t eos      = hp.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
     std::vector<int32_t> idx(n_heads * n_tokens);
@@ -4054,32 +4187,12 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    for (int64_t i = 0; i < n_tokens; ++i) {
-        // an EOS in the window resets everything at or before it
-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
-        // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
-        ctx[0] = tok_of(i);
-        bool cut = false;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
+    {
+        std::vector<llama_token> tok(n_tokens);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            tok[i] = tok_of(i);
         }
-
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
-            }
-        }
+        qwen4exp_ple_rows(hp, tok.data(), prev.data(), n_tokens, idx.data());
     }
 
     if (pmodel.lazy_reader) {

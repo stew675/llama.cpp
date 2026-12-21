@@ -281,10 +281,6 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
             return "auto";
         case LLAMA_LAZY_MODE_ON:
             return "on";
-        case LLAMA_LAZY_MODE_MLOCK:
-            return "mlock";
-        case LLAMA_LAZY_MODE_MLOCKR:
-            return "mlockr";
         default:
             GGML_ABORT("invalid lazy mode");
     }
@@ -499,7 +495,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  --kv-window <auto|N>                              the resident window of the attention KV, in cells (auto = --fit sizes it); see llama-server --help (default: %s)\n", join(cmd_params_defaults.kv_window, ",").c_str());
     printf("  -dev, --device <dev0/dev1/...>                    (default: auto)\n");
     printf("  -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio|buffered> (default: %s)\n", join(transform_to_str(cmd_params_defaults.load_mode, llama_load_mode_name), ",").c_str());
-    printf("  -lzm, --lazy-mode <on|auto|off|mlock>             (default: %s)\n", join(transform_to_str(cmd_params_defaults.lazy_mode, lazy_mode_str), ",").c_str());
+    printf("  -lzm, --lazy-mode <on|auto|off>                   (default: %s)\n", join(transform_to_str(cmd_params_defaults.lazy_mode, lazy_mode_str), ",").c_str());
     printf("  --host-experts <pinned|auto|pool>                 (default: %s)\n", join(transform_to_str(cmd_params_defaults.host_experts_mode, host_experts_mode_str), ",").c_str());
     printf("  -embd, --embeddings <0|1>                         (default: %s)\n", join(cmd_params_defaults.embeddings, ",").c_str());
     printf("  -ts, --tensor-split <ts0/ts1/..>                  (default: 0)\n");
@@ -821,10 +817,10 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                         mode = LLAMA_LAZY_MODE_AUTO;
                     } else if (m == "off") {
                         mode = LLAMA_LAZY_MODE_OFF;
-                    } else if (m == "mlock") {
-                        mode = LLAMA_LAZY_MODE_MLOCK;
-                    } else if (m == "mlockr") {
-                        mode = LLAMA_LAZY_MODE_MLOCKR;
+                    } else if (m == "mlock" || m == "mlockr") {
+                        fprintf(stderr, "error: --lazy-mode mlock/mlockr were removed; use --lazy-mode off/on and --load-mode mlock\n");
+                        invalid_param = true;
+                        break;
                     } else {
                         invalid_param = true;
                         break;

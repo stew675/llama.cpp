@@ -3074,30 +3074,46 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"-lzm", "--lazy-mode"}, "MODE",
         "on-demand reading of certain tensors, for example per-layer embeddings (default: auto)\n"
-        "- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)\n"
-        "- auto: on, but only for tensors larger than 4 GiB; the optional managed host-arena\n"
-        "        PLE reader is enabled with LLAMA_LAZY_BUF_MB=<MiB>\n"
-        "- off: always keep them resident, even with a mapped load (--load-mode mmap):\n"
-        "       the tensors are read into host RAM instead of being served from the mapping\n"
-        "- mlock: on, and every row of such a tensor is also pulled into the page cache and\n"
-        "         pinned there (mlock) at load, so it can never be reclaimed; the pages are read\n"
-        "         from the mapping on demand exactly as in on, and the pin is released when the\n"
-        "         process exits (the pages then go back to being ordinary reclaimable cache)\n"
-        "- mlockr: mlock, but the pin is released as soon as loading is done (munlock, nothing is\n"
-        "          dropped): the tables are populated and stay hot in the page cache, and are\n"
-        "          reclaimable again.  Prefer this over mlock when something else also wants the\n"
-        "          RAM during the run -- an auto-sized expert arena, for one, where an unevictable\n"
-        "          multi-GiB table leaves the model mapping as the only memory the kernel can take\n"
-        "          back, so host-expert misses intermittently come from disk",
+        "- on: the unified PLE manager owns the marked tables, whatever their size and transport\n"
+        "- auto: the manager is used only for marked tables larger than --lazy-threshold (default 4096 MiB)\n"
+        "- off: bypass the manager; marked tensors are ordinary tensors under --load-mode\n"
+        "Note: 'mlock' and 'mlockr' were removed; use --load-mode mlock for residency or "
+        "--lazy-mode off/on for the policy.  The bounded row pool is --lazy-size N (MiB).",
         [](common_params & params, const std::string & value) {
-            /**/ if (value == "on")    { params.lazy_mode = LLAMA_LAZY_MODE_ON;    }
-            else if (value == "auto")  { params.lazy_mode = LLAMA_LAZY_MODE_AUTO;  }
-            else if (value == "off")   { params.lazy_mode = LLAMA_LAZY_MODE_OFF;   }
-            else if (value == "mlock") { params.lazy_mode = LLAMA_LAZY_MODE_MLOCK; }
-            else if (value == "mlockr") { params.lazy_mode = LLAMA_LAZY_MODE_MLOCKR; }
+            /**/ if (value == "on")   { params.lazy_mode = LLAMA_LAZY_MODE_ON;   }
+            else if (value == "auto") { params.lazy_mode = LLAMA_LAZY_MODE_AUTO; }
+            else if (value == "off")  { params.lazy_mode = LLAMA_LAZY_MODE_OFF;  }
+            else if (value == "mlock" || value == "mlockr") {
+                throw std::invalid_argument("--lazy-mode mlock/mlockr were removed: use --lazy-mode off "
+                        "(ordinary resident tensor) or --lazy-mode on (on-demand) and --load-mode mlock for "
+                        "residency (see ENVIRONMENT.md/DIAGNOSTIC.md)");
+            }
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
+    add_opt(common_arg(
+        {"--lazy-size"}, "N",
+        "bounded row-pool budget for the unified PLE manager, in MiB (default: 0 = unbounded).\n"
+        "A non-zero value requires an unbuffered transport for manager misses; if unavailable the cap is\n"
+        "declined with a warning and the manager runs unbounded.",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--lazy-size must be >= 0 (0 = unbounded)");
+            }
+            params.lazy_size_mib = value;
+        }
+    ).set_env("LLAMA_LAZY_SIZE_MIB"));
+    add_opt(common_arg(
+        {"--lazy-threshold"}, "N",
+        "auto lazy-mode size cutoff in MiB (default: 4096).  In --lazy-mode auto a marked table at or below\n"
+        "this size bypasses the manager and is handled as an ordinary tensor under --load-mode.",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--lazy-threshold must be >= 0");
+            }
+            params.lazy_threshold_mib = value;
+        }
+    ).set_env("LLAMA_LAZY_THRESHOLD_MIB"));
     add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"

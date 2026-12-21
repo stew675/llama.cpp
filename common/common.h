@@ -599,6 +599,8 @@ struct common_params {
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
+    int64_t lazy_size_mib      = 0;    // --lazy-size N: bounded PLE manager pool MiB, 0 = unbounded
+    int64_t lazy_threshold_mib = 4096; // --lazy-threshold N: auto lazy-mode cutoff MiB
 
     // how host-resident expert weights (`-ncmoe`/`-cmoe`) are backed when the model is mmap'd
     enum llama_host_experts_mode host_experts_mode = LLAMA_HOST_EXPERTS_MODE_AUTO;

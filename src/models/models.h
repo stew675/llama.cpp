@@ -3281,17 +3281,39 @@ struct llama_model_qwen4exp : public llama_model_base {
                     (unsigned long long) ple_advise_resets.load());
         }
         if (lazy_reader) {
+            // Cache/fallback census: an INFO line (visible at -lv 4) so gates can
+            // prove the manager ran; LLAMA_LAZY_READER_STATS=1 also prints it raw
+            // to stderr for a text arm that must stay un-polluted by -lv 4.
+            LLAMA_LOG_INFO("%s: PLE manager census: %llu hits, %llu misses, %llu bytes read, %llu prefetched, "
+                    "%llu prefetch dropped, %llu evictions, %llu fallbacks, budget %zu bytes%s%s\n",
+                    __func__,
+                    (unsigned long long) lazy_reader->hits(),
+                    (unsigned long long) lazy_reader->misses(),
+                    (unsigned long long) lazy_reader->bytes_read(),
+                    (unsigned long long) lazy_reader->prefetched(),
+                    (unsigned long long) lazy_reader->prefetch_dropped(),
+                    (unsigned long long) lazy_reader->evictions(),
+                    (unsigned long long) lazy_reader->fallbacks(),
+                    lazy_reader->budget(),
+                    lazy_reader->bounded() ? "" : " (unbounded)",
+                    lazy_reader->pinned() ? ", pinned" : "");
             static const bool stats = []() {
                 const char * env = getenv("LLAMA_LAZY_READER_STATS");
                 return env ? atoi(env) : 0;
             }();
             if (stats) {
-                fprintf(stderr, "%s: ngram cache: %llu hits, %llu misses, %llu bytes read, budget %zu bytes\n",
+                fprintf(stderr, "%s: PLE manager: %llu hits, %llu misses, %llu bytes read, %llu prefetched, "
+                        "%llu prefetch dropped, %llu evictions, %llu fallbacks, budget %zu bytes%s\n",
                         __func__,
                         (unsigned long long) lazy_reader->hits(),
                         (unsigned long long) lazy_reader->misses(),
                         (unsigned long long) lazy_reader->bytes_read(),
-                        lazy_reader->budget());
+                        (unsigned long long) lazy_reader->prefetched(),
+                        (unsigned long long) lazy_reader->prefetch_dropped(),
+                        (unsigned long long) lazy_reader->evictions(),
+                        (unsigned long long) lazy_reader->fallbacks(),
+                        lazy_reader->budget(),
+                        lazy_reader->bounded() ? "" : " (unbounded)");
             }
         }
     }
@@ -3302,6 +3324,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void ple_prefetch(const llama_batch_ext & batch) const override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
