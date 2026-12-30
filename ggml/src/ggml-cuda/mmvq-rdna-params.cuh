@@ -21,6 +21,9 @@ static constexpr __host__ __device__ int calc_nwarps_weight(ggml_type type, int 
     if (table_id == MMVQ_PARAMETERS_RDNA4 && type == GGML_TYPE_Q8_0 && !long_k && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
         return 8;
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA4 && type == GGML_TYPE_Q4_0 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+        return long_k ? 8 : 6;
+    }
     return calc_nwarps(type, ncols_dst, table_id, false, false, small_m);
 }
 

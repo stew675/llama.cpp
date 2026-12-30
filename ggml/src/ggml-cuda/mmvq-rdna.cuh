@@ -36,9 +36,9 @@ static constexpr __host__ __device__ int mmvq_rdna_nwarps(ggml_type type, int nc
                                                           mmvq_parameter_table_id table_id,
                                                           bool small_m = false) {
     if (table_id == MMVQ_PARAMETERS_RDNA4) {
-        // Band-uniform nwarps=1 for the whole mmvq band (ncols_dst 1..8).  The Q8_0
-        // *weight* kernel gets a per-(type,K) override from calc_nwarps_weight(); every
-        // other launch (including the GDN/SSM and shared-expert fusions) stays at 1.
+        if (type == GGML_TYPE_Q4_0 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+            return 6;
+        }
         (void) type;
         return 1;
     }

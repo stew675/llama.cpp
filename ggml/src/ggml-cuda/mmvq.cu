@@ -2291,7 +2291,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 // K 640 / 2560: -19..-37 % / -4..-6 %), Q6_K long-K at 2176..3584 rows (-6..-8 %; fewer rows lose up
                 // to 4 %, 4096..5632 rows up to 12 %) and Q3_K (0..-6 %; it loses 8..35 % in the row loop). From 1024
                 // rows, as in r28. Rows are independent: bit-identical.
-                if constexpr (c_ncols_dst == 1 && (type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+                if constexpr (c_ncols_dst == 1 && (type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
                                                    type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS)) {
                     // RDNA3_0 (gfx1100): Q8_0 short-K up to 4096 rows, not for a dense GLU gate/up launch (fusion.gate),
                     // the shapes measured to gain there (Inkling-2 dense projections, 1024..3072 rows at K 2304 / 3072);
@@ -2317,6 +2317,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     }
                 }
 #endif // defined(GGML_USE_HIP)
+                if constexpr (type == GGML_TYPE_Q4_0) {
+                    if (ids == nullptr && !long_k && nrows_x % 4 == 0 && nrows_x >= 4*GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS) {
+                        launch_ksplit_sm(ncols_tag, std::integral_constant<int, 4>{}, std::false_type{});
+                        return;
+                    }
+                }
                 if (long_k) {
                     launch_ksplit_sm(ncols_tag, std::integral_constant<int, 0>{}, std::true_type{});
                 } else {
