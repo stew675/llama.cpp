@@ -2159,7 +2159,7 @@ bool ggml_cuda_flash_attn_ext_stage_eligible(const ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[device].cc;
     // The launcher's native-read band (same predicate as launch_fattn): only a decode/verify launch (or
     // any width on RDNA3_5, which reads the raw cache at prefill too) can reach the stage.
-    const bool prefill_stages = !GGML_CUDA_CC_IS_RDNA3_5(cc);
+    const bool prefill_stages = ggml_cuda_fa_prefill_stages(cc, Q->ne[0]);
     const bool native_width = Q->ne[1] <= 8 || !prefill_stages;
     if (!native_width) {
         return false;

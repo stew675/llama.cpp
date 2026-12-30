@@ -2528,6 +2528,23 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 10240, n,  5120, {1, 1}, {1, 1}));
         }
     }
+    // wip/fa-longkv-prefill WP0: Gemma4-26B-A4B model-shaped GEMM cases (Q4_0 weights, Q6_K lm_head).
+    // Routed MoE: 128 experts, 8 used; gate_up [2816 -> 1408] with broadcast input, down [704 -> 2816].
+    for (int64_t nt : {1, 8, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 8, true,  1408, nt, 2816));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 8, false, 2816, nt,  704));
+    }
+    // Dense projections: 2816x2816, 8192x2816 (global q), 2048x2816 (SWA kv), 2112x2816 (shared FF up), 2816x2112 (shared FF down).
+    for (int64_t n : {1, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2816, n, 2816, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 8192, n, 2816, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2048, n, 2816, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2112, n, 2816, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2816, n, 2112, {1, 1}, {1, 1}));
+    }
+    // Q6_K lm_head at decode.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 262144, 1, 2816, {1, 1}, {1, 1}));
+
     // routed experts of a 2048-token ubatch of Qwen4-35B-A3B as the model runs them (the f16 routed-expert GEMM with GGML_CUDA_MOE_KQ_F16=1): gate / up 2048 -> 512
     // with src1 broadcast to the experts, down 512 -> 2048 per slot
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true,   512, 2048, 2048));
