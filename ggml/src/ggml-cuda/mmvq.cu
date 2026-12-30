@@ -5069,20 +5069,26 @@ void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     const ggml_tensor * mm = nullptr;
     if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT) {
         mm = cgraph->nodes[i + 1];
+    } else if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID) {
+        // MoE down projection: the GLU output is the routed matmul's activation; the MMVQ MoE launch reads
+        // its Q8_1 rows through the same cache, so the GLU kernel can publish them (gemma4 GEGLU -> down).
+        mm = cgraph->nodes[i + 1];
     } else if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
-               cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT) {
+               (cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT || cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT_ID)) {
         mm = cgraph->nodes[i + 2];
     }
     if (mm == nullptr) {
         return;
     }
+    const bool mm_ok = mm->op == GGML_OP_MUL_MAT_ID ? ggml_cuda_glu_q8_1_mmid_ok(mm)
+                                                    : ggml_cuda_should_fuse_mul_mat_vec_q(mm, true);
     const ggml_tensor * a = mm->src[1];
     const ggml_tensor * a_root = a;
     while (a_root->view_src != nullptr) {
         a_root = a_root->view_src;
     }
     if (a_root == node && ggml_is_contiguous(a) && a->ne[0] % QK8_1 == 0 && ggml_nelements(a) == ggml_nelements(node) &&
-            a->ne[1] >= 2 && ggml_is_quantized(mm->src[0]->type) && ggml_cuda_should_fuse_mul_mat_vec_q(mm, true)) {
+            a->ne[1] >= 2 && ggml_is_quantized(mm->src[0]->type) && mm_ok) {
         ctx.glu_q8_1_node = node;
         ctx.glu_q8_1_mm   = mm;
         static const bool epi_log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;

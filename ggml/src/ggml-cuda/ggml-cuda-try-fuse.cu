@@ -6411,6 +6411,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_fusion_disabled()) {
         return 0;
     }
+    // GLU -> Q8_1 marking runs BEFORE the expert-cache stand-down: a GLU followed by a routed down
+    // MUL_MAT_ID in the cache band is deliberately not fused into the matmul (the cache stands the
+    // routed fold down), but the GLU kernel itself can still publish the down's Q8_1 activation.
+    ggml_cuda_glu_q8_1_mark(*cuda_ctx, cgraph, i);
     if (ggml_cuda_cache_blocks_fusion(cuda_ctx, cgraph, i)) {
         cuda_ctx->mwr_fold_experts = nullptr;
         return 0;
@@ -6539,12 +6543,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (const int n_cpy_batch = ggml_cuda_cpy_batch_try_fuse(*cuda_ctx, cgraph, i)) {
         return n_cpy_batch;
     }
-
-    // GLU -> Q8_1 (GGML_CUDA_FUSE_GLU_Q8_1=0: off): an F32 GLU whose next node (or the one after a reshape) is a verify-band
-    // mmvq matmul over it is marked here (RDNA4 / RDNA3_0 only, through ggml_cuda_should_fuse_mul_mat_vec_q(mm, true)); the regular
-    // GLU launcher then also writes the matmul's Q8_1 blocks into the quantize cache, which the matmul finds.
-    // GLU -> Q8_1 marking (owned by mmvq.cu).
-    ggml_cuda_glu_q8_1_mark(*cuda_ctx, cgraph, i);
 
     // Upstream fused shared-expert MMVQ (owned by mmvq.cu).
     if (const int n_shared_expert = ggml_cuda_match_shared_expert_try_fuse(*cuda_ctx, cgraph, i)) {

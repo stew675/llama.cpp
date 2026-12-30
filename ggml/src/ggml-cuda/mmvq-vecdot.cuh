@@ -27,7 +27,11 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type, 
         case GGML_TYPE_Q2_0:    return vec_dot_q2_0_q8_1;
         case GGML_TYPE_TQ1_0:   return vec_dot_tq1_0_q8_1;
         case GGML_TYPE_TQ2_0:   return vec_dot_tq2_0_q8_1;
+#if defined(RDNA4)
+        case GGML_TYPE_Q4_0:    return moe ? vec_dot_q4_0_q8_1 : vec_dot_q4_0_q8_1_dense;
+#else
         case GGML_TYPE_Q4_0:    return vec_dot_q4_0_q8_1;
+#endif
         case GGML_TYPE_Q4_1:    return vec_dot_q4_1_q8_1;
         case GGML_TYPE_Q5_0:    return vec_dot_q5_0_q8_1;
         case GGML_TYPE_Q5_1:    return vec_dot_q5_1_q8_1;
@@ -84,7 +88,11 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type, bool moe =
         case GGML_TYPE_Q2_0:    return VDR_Q2_0_Q8_1_MMVQ;
         case GGML_TYPE_TQ1_0:   return VDR_TQ1_0_Q8_1_MMVQ;
         case GGML_TYPE_TQ2_0:   return VDR_TQ2_0_Q8_1_MMVQ;
+#if defined(RDNA4)
+        case GGML_TYPE_Q4_0:    return moe ? VDR_Q4_0_Q8_1_MMVQ : VDR_Q4_0_Q8_1_MMVQ_DENSE;
+#else
         case GGML_TYPE_Q4_0:    return VDR_Q4_0_Q8_1_MMVQ;
+#endif
         case GGML_TYPE_Q4_1:    return VDR_Q4_1_Q8_1_MMVQ;
         case GGML_TYPE_Q5_0:    return VDR_Q5_0_Q8_1_MMVQ;
         case GGML_TYPE_Q5_1:    return VDR_Q5_1_Q8_1_MMVQ;

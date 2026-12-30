@@ -1604,6 +1604,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 // an MWR-armed down node keeps its down + reduction fold, which declines an x_scale (the scale pass runs)
                 const bool fold = scale_fold && ctx.mwr_fold_experts != dst && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
                 ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
+                // The down + weighted-reduction fold applied the weight scale while writing the reduction
+                // destination (red_dst_step / the lean weighted kernel); the intermediate experts tensor is
+                // dead once the reduction node is served, so the separate mul_mat_scale_id pass is skipped.
+                if (ctx.mwr_done_graph != nullptr) {
+                    return true;
+                }
                 return fold;
             }
         } else if (src0->type == GGML_TYPE_F8_E4M3 &&

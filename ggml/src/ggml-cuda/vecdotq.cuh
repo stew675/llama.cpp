@@ -767,6 +767,23 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
     return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, bq4_0->d, bq8_1->ds);
 }
 
+// Dense RDNA4 Q4_0: one lane per block (VDR 4), four ints / eight q8_1 halves per lane.  The
+// arithmetic is the same partial sums over the four chunks; only the thread mapping changes.
+#define VDR_Q4_0_Q8_1_MMVQ_DENSE 4
+static __device__ __forceinline__ float vec_dot_q4_0_q8_1_dense(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_q4_0 * bq4_0 = (const block_q4_0 *) vbq + kbx;
+    int v[VDR_Q4_0_Q8_1_MMVQ_DENSE];
+    int u[2*VDR_Q4_0_Q8_1_MMVQ_DENSE];
+#pragma unroll
+    for (int i = 0; i < VDR_Q4_0_Q8_1_MMVQ_DENSE; ++i) {
+        v[i]     = get_int_b2(bq4_0->qs, iqs + i);
+        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
+        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_0);
+    }
+    return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ_DENSE>(v, u, bq4_0->d, bq8_1->ds);
+}
+
 
 static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
