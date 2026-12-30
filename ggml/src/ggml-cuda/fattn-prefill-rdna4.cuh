@@ -3,8 +3,9 @@
 #include "common.cuh"
 #include "common-context.cuh"
 
-// Prefill flash attention for head size 256 with 6 query heads per KV head (Qwen3.5 / Qwen3.8 dense) on RDNA4 WMMA,
-// over q8_0 K and q8_0 or q4_0 V read directly. See fattn-prefill-rdna4.cu. Default ON for RDNA4;
+// Prefill flash attention on RDNA4 WMMA over q8_0 K and q8_0 or q4_0 V read directly: head size 256
+// with GQA 6 (Qwen3.5 / Qwen3.8 dense) and head size 512 with GQA 8 (Gemma4 global layers, wip
+// WP2). See fattn-prefill-rdna4.cu. Default ON for RDNA4;
 // GGML_CUDA_PP_ATTN=0 is the kill switch.
 
 // true when ggml_cuda_flash_attn_ext_prefill_rdna4 takes this op
