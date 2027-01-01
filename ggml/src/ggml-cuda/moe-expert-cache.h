@@ -26,6 +26,10 @@
 //                              from *free* memory, so `--fit` need not know about it)
 //   MOE_EXPERT_CACHE_PREFILL_SEED=0  disable the prompt-routing seed (default 1)
 //   MOE_EXPERT_CACHE_PREFILL_SEED_N=N  cap the seeded experts/table (0 = all slots)
+//   MOE_EXPERT_BUNDLE=0        campaign Stage 2 diagnostic/kill switch: disable the logical sibling
+//                              expert-bundle registry and shared bundle access wave (default ON on the
+//                              expert-bundles campaign branch; 0 restores per-table behavior).  Per-table
+//                              arena slots/residency stay untouched either way.
 //   MOE_EXPERT_HEATMAP=0             disable the persistent cross-run expert heat map (default 1;
 //                                    only active when the cache serves host-expert tables)
 //   MOE_EXPERT_HEATMAP=load          load and seed from the heat map but never write it (aliases ro,
