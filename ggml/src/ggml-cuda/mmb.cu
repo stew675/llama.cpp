@@ -7166,6 +7166,7 @@ __global__ void mmb_routed_exact_gemm_kernel(
         float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
         const int M, const int K, const int nrows_x,
         const uint8_t  * __restrict__ W_arena = nullptr, const int32_t * __restrict__ prs = nullptr, const int prs_slots = 0,
+        const size_t arena_stride = 0,
         const float act_scale = 0.0f, const float act_softcap = 0.0f, const int off_unit = 0,
         const bool compact_x = false) {
 #if defined(RDNA4) || defined(RDNA3)
@@ -7240,8 +7241,9 @@ __global__ void mmb_routed_exact_gemm_kernel(
                             : WTYPE == 11 ? (size_t)(K / 256) * 210u
                                          : (size_t)(K / 32) * 17u;
     const int slot = (prs != nullptr && W_arena != nullptr) ? prs[e] : -1;
+    const size_t arena_eb = arena_stride != 0 ? arena_stride : expert_bytes;
     const uint8_t * W_e = (slot >= 0 && slot < prs_slots)
-        ? (W_arena + (size_t) slot * expert_bytes)
+        ? (W_arena + (size_t) slot * arena_eb)
         : (W + (size_t) e * expert_bytes);
     const uint8_t * w_row_ptr = W_e + (size_t)row_m * w_row_bytes;
     // WIP STEP 4b: with compact_x the activation rows are already expert-compact (r0 + r directly);
@@ -7680,7 +7682,7 @@ __global__ void mmb_routed_exact_gemm_kernel(
     GGML_UNUSED(W); GGML_UNUSED(expert_bytes); GGML_UNUSED(X); GGML_UNUSED(Sx);
     GGML_UNUSED(ids_src); GGML_UNUSED(ids_dst); GGML_UNUSED(bounds); GGML_UNUSED(desc);
     GGML_UNUSED(D); GGML_UNUSED(Dh); GGML_UNUSED(store_f32); GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(nrows_x);
-    GGML_UNUSED(W_arena); GGML_UNUSED(prs); GGML_UNUSED(prs_slots);
+    GGML_UNUSED(W_arena); GGML_UNUSED(prs); GGML_UNUSED(prs_slots); GGML_UNUSED(arena_stride);
 #endif
 }
 
@@ -7694,7 +7696,9 @@ __global__ void mmb_routed_exact_glu_kernel(
         float * __restrict__ D_glu, uint16_t * __restrict__ Dh, const bool store_f32,
         const int M, const int K, const int nrows_x,
         const uint8_t * __restrict__ Wg_arena = nullptr, const int32_t * __restrict__ prs_g = nullptr, const int prs_slots_g = 0,
-        const uint8_t * __restrict__ Wu_arena = nullptr, const int32_t * __restrict__ prs_u = nullptr, const int prs_slots_u = 0) {
+        const size_t arena_stride_g = 0,
+        const uint8_t * __restrict__ Wu_arena = nullptr, const int32_t * __restrict__ prs_u = nullptr, const int prs_slots_u = 0,
+        const size_t arena_stride_u = 0) {
 #if defined(RDNA4) || defined(RDNA3)
     static_assert(BN == 128 || BN == 64 || BN == 32, "supported routed exact GLU tile widths");
     static_assert(WTYPE <= 11, "supported routed exact GLU weight types");
@@ -7762,11 +7766,13 @@ __global__ void mmb_routed_exact_glu_kernel(
                                          : (size_t)(K / 256) * 136u;
     const int sg = (prs_g != nullptr && Wg_arena != nullptr) ? prs_g[e] : -1;
     const int su = (prs_u != nullptr && Wu_arena != nullptr) ? prs_u[e] : -1;
+    const size_t arena_eb_g = arena_stride_g != 0 ? arena_stride_g : expert_bytes;
+    const size_t arena_eb_u = arena_stride_u != 0 ? arena_stride_u : expert_bytes;
     const uint8_t * Wg_e = (sg >= 0 && sg < prs_slots_g)
-        ? (Wg_arena + (size_t) sg * expert_bytes)
+        ? (Wg_arena + (size_t) sg * arena_eb_g)
         : (Wg + (size_t) e * expert_bytes);
     const uint8_t * Wu_e = (su >= 0 && su < prs_slots_u)
-        ? (Wu_arena + (size_t) su * expert_bytes)
+        ? (Wu_arena + (size_t) su * arena_eb_u)
         : (Wu + (size_t) e * expert_bytes);
     const uint8_t * w_row_ptr = (is_up ? Wu_e : Wg_e) + (size_t)row_m * w_row_bytes;
     const int src_row = valid_x ? ids_src[r0 + r_t] : 0;
@@ -8178,8 +8184,8 @@ __global__ void mmb_routed_exact_glu_kernel(
     GGML_UNUSED(Wg); GGML_UNUSED(Wu); GGML_UNUSED(expert_bytes); GGML_UNUSED(X); GGML_UNUSED(Sx);
     GGML_UNUSED(ids_src); GGML_UNUSED(ids_dst); GGML_UNUSED(bounds); GGML_UNUSED(desc);
     GGML_UNUSED(D_glu); GGML_UNUSED(Dh); GGML_UNUSED(store_f32); GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(nrows_x);
-    GGML_UNUSED(Wg_arena); GGML_UNUSED(prs_g); GGML_UNUSED(prs_slots_g);
-    GGML_UNUSED(Wu_arena); GGML_UNUSED(prs_u); GGML_UNUSED(prs_slots_u);
+    GGML_UNUSED(Wg_arena); GGML_UNUSED(prs_g); GGML_UNUSED(prs_slots_g); GGML_UNUSED(arena_stride_g);
+    GGML_UNUSED(Wu_arena); GGML_UNUSED(prs_u); GGML_UNUSED(prs_slots_u); GGML_UNUSED(arena_stride_u);
 #endif
 }
 
@@ -8191,57 +8197,58 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
         const uint8_t * W_arena = nullptr, const int32_t * prs = nullptr, const int prs_slots = 0,
         const bool act = false, const float act_scale = 0.0f, const float act_softcap = 0.0f,
         const uint32_t * desc96 = nullptr, const uint32_t * desc64 = nullptr, const uint32_t * desc32 = nullptr,
-        const bool tail = false, const int nmid_max = 0, const bool compact_x = false) {
+        const bool tail = false, const int nmid_max = 0, const bool compact_x = false,
+        const size_t l1_stride = 0) {
     dim3 gbig((M + 127) / 128, nbig_max), gsmall((M + 63) / 64, nsmall_max);
     if (w->type == GGML_TYPE_IQ4_NL) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq4nl_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq4nl_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 0><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 0><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 0><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 0><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     } else if (w->type == GGML_TYPE_IQ3_S) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq3s_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq3s_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 3><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 3><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 3><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 3><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     } else if (w->type == GGML_TYPE_IQ3_XXS) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq3xxs_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq3xxs_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 4><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 4><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 4><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 4><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     } else if (w->type == GGML_TYPE_Q2_0) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].q20_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].q20_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 5><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 5><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 5><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 5><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     } else if (w->type == GGML_TYPE_IQ2_S) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq2s_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq2s_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 6><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 6><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 6><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 6><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     } else if (w->type == GGML_TYPE_IQ2_XS) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq2xs_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq2xs_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 7><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 7><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 7><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 7><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     } else if (w->type == GGML_TYPE_IQ2_XXS) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq2xxs_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq2xxs_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 8><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 8><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 8><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 8><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     } else if (w->type == GGML_TYPE_MXFP4) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].mxfp4_gemm_big.fetch_add(1, std::memory_order_relaxed);
@@ -8254,51 +8261,51 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
             const uint32_t * const d64 = desc64 != nullptr ? desc64 : desc_small;
             const uint32_t * const d32 = desc32 != nullptr ? desc32 : desc_small;
             if (act) {
-                mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
-                mmb_routed_exact_gemm_kernel<128,  96, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d96,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
-                mmb_routed_exact_gemm_kernel<128,  64, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d64,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
-                mmb_routed_exact_gemm_kernel<128,  32, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d32,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
+                mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 32, compact_x);
+                mmb_routed_exact_gemm_kernel<128,  96, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d96,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 32, compact_x);
+                mmb_routed_exact_gemm_kernel<128,  64, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d64,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 32, compact_x);
+                mmb_routed_exact_gemm_kernel<128,  32, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d32,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 32, compact_x);
             } else {
-                mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
-                mmb_routed_exact_gemm_kernel<128,  96, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d96,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
-                mmb_routed_exact_gemm_kernel<128,  64, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d64,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
-                mmb_routed_exact_gemm_kernel<128,  32, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d32,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
+                mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 32, compact_x);
+                mmb_routed_exact_gemm_kernel<128,  96, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d96,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 32, compact_x);
+                mmb_routed_exact_gemm_kernel<128,  64, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d64,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 32, compact_x);
+                mmb_routed_exact_gemm_kernel<128,  32, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d32,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 32, compact_x);
             }
         } else if (act) {
-            mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 0, compact_x);
-            mmb_routed_exact_gemm_kernel< 64,  32, 2, true><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 0, compact_x);
+            mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 0, compact_x);
+            mmb_routed_exact_gemm_kernel< 64,  32, 2, true><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 0, compact_x);
         } else {
-            mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 0, compact_x);
-            mmb_routed_exact_gemm_kernel< 64,  32, 2><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 0, compact_x);
+            mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 0, compact_x);
+            mmb_routed_exact_gemm_kernel< 64,  32, 2><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 0, compact_x);
         }
     } else if (w->type == GGML_TYPE_Q4_K) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].q4k_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].q4k_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 9><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 9><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 9><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 9><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     } else if (w->type == GGML_TYPE_Q5_K) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].q5k_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].q5k_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 10><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 10><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 10><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 10><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     } else if (w->type == GGML_TYPE_Q6_K) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].q6k_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].q6k_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 11><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 11><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 11><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 11><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     } else {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq4xs_gemm_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq4xs_gemm_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_gemm_kernel<128, 128, 1><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
-        mmb_routed_exact_gemm_kernel< 64,  32, 1><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+        mmb_routed_exact_gemm_kernel<128, 128, 1><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+        mmb_routed_exact_gemm_kernel< 64,  32, 1><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -8309,85 +8316,86 @@ static void mmb_routed_exact_glu_launch(const ggml_tensor * gw, cudaStream_t str
         const uint32_t * desc_big, const uint32_t * desc_small, float * D, uint16_t * Dh, const bool store_f32,
         const int M, const int K, const int nrows_x, const int nbig_max, const int nsmall_max, const int dev,
         const uint8_t * Wg_arena = nullptr, const int32_t * prs_g = nullptr, const int prs_slots_g = 0,
-        const uint8_t * Wu_arena = nullptr, const int32_t * prs_u = nullptr, const int prs_slots_u = 0) {
+        const uint8_t * Wu_arena = nullptr, const int32_t * prs_u = nullptr, const int prs_slots_u = 0,
+        const size_t l1_stride_g = 0, const size_t l1_stride_u = 0) {
     dim3 gbig((M + 63) / 64, nbig_max), gsmall((M + 63) / 64, nsmall_max);
     if (gw->type == GGML_TYPE_IQ4_NL) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq4nl_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq4nl_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 0><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 0><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 0><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 0><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     } else if (gw->type == GGML_TYPE_IQ3_S) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq3s_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq3s_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 3><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 3><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 3><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 3><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     } else if (gw->type == GGML_TYPE_IQ3_XXS) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq3xxs_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq3xxs_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 4><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 4><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 4><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 4><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     } else if (gw->type == GGML_TYPE_Q2_0) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].q20_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].q20_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 5><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 5><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 5><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 5><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     } else if (gw->type == GGML_TYPE_IQ2_S) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq2s_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq2s_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 6><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 6><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 6><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 6><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     } else if (gw->type == GGML_TYPE_IQ2_XS) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq2xs_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq2xs_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 7><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 7><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 7><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 7><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     } else if (gw->type == GGML_TYPE_IQ2_XXS) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq2xxs_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq2xxs_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 8><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 8><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 8><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 8><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     } else if (gw->type == GGML_TYPE_Q4_K) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].q4k_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].q4k_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 9><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 9><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 9><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 9><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     } else if (gw->type == GGML_TYPE_Q5_K) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].q5k_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].q5k_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 10><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 10><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 10><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 10><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     } else if (gw->type == GGML_TYPE_Q6_K) {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].q6k_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].q6k_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 11><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 11><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 11><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 11><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     } else {
         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
             g_mmb_routed_exact_census[dev].iq4xs_glu_big.fetch_add(1, std::memory_order_relaxed);
             g_mmb_routed_exact_census[dev].iq4xs_glu_small.fetch_add(1, std::memory_order_relaxed);
         }
-        mmb_routed_exact_glu_kernel<128, 1><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
-        mmb_routed_exact_glu_kernel< 32, 1><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+        mmb_routed_exact_glu_kernel<128, 1><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+        mmb_routed_exact_glu_kernel< 32, 1><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -9465,7 +9473,18 @@ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * 
     if (src0->type == GGML_TYPE_IQ4_XS && ((size_t) src0->nb[2] & 7u) != 0u) return false;
     if (sk16 && ((size_t) src0->nb[2] & 15u) != 0u) return false;
     if ((sk2 || sbyte) && ((size_t) src0->nb[2] & 1u) != 0u) return false;
-    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
+    // expert-bundles Stage 4: a paired VRAM arena redirects the expert table to a slice of a
+    // `bundle_stride` slot record, so nb[2] is the slot stride (> expert_bytes) and the tensor is NOT
+    // ggml-contiguous in dim 2 while every expert's rows stay contiguous.  The routed MMB kernel already
+    // indexes `W + e * expert_bytes` with `expert_bytes = src0->nb[2]`, so accept that exact geometry here
+    // (matching what the graph-optimize pre-check saw on the un-redirected contiguous table).
+    const bool src0_strided_experts =
+        src0->nb[0] == ggml_type_size(src0->type) &&
+        src0->nb[1] == (size_t) (src0->ne[0] / ggml_blck_size(src0->type)) * ggml_type_size(src0->type) &&
+        (size_t) src0->nb[2] >= (size_t) src0->nb[1] * (size_t) src0->ne[1] &&
+        (src0->ne[3] == 1 || (size_t) src0->nb[3] == (size_t) src0->nb[2] * (size_t) src0->ne[2]);
+    if (!(ggml_is_contiguous(src0) || src0_strided_experts) ||
+        !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
     const int64_t K = src0->ne[0], M = src0->ne[1], E = src0->ne[2];
     if (src0->ne[3] != 1 || K % 64 != 0 || E < 1 || E > 1024) return false;
     if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_XXS) && K % 256 != 0) return false;
@@ -10110,13 +10129,14 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool store_f32 = Dh == nullptr;
     if (Dh) { static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_DOWN16 routed down BF16 in place: M=%d K=%d rows=%d\n", M, K, n_rows); }
 #if defined(GGML_USE_HIP)
-    if (l1_prs != nullptr && !moe_cache_get_prefill_l1(src0, dev, &l1_arena, &l1_prs, &l1_slots, nullptr, /*count_hit=*/false)) {
-        l1_arena = nullptr; l1_prs = nullptr; l1_slots = 0;
+    size_t l1_stride = 0;
+    if (l1_prs != nullptr && !moe_cache_get_prefill_l1(src0, dev, &l1_arena, &l1_prs, &l1_slots, &l1_stride, /*count_hit=*/false)) {
+        l1_arena = nullptr; l1_prs = nullptr; l1_slots = 0; l1_stride = 0;
     }
     mmb_routed_exact_gemm_launch(src0, stream, W, eb, act_x, act_sx, ids_src1.get(), ids_dst.get(), bounds.get(),
         desc_big.get(), desc_small.get(), D, Dh, store_f32, M, K, n_rows_x, nbig_max, nsmall_max, dev,
         (const uint8_t *) l1_arena, l1_prs, l1_slots, nmx_act, act_scale, act_softcap,
-        desc96.get(), desc64.get(), desc_small.get(), tail_tiles, nmid_max, compact_x);
+        desc96.get(), desc64.get(), desc_small.get(), tail_tiles, nmid_max, compact_x, l1_stride);
     CUDA_CHECK(cudaGetLastError());
 #endif
 }
@@ -10221,16 +10241,17 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
     static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_GLU fused gate/up+swiglu: M=%d K=%d rows=%d store_f32=%d\n", M, K, n_rows, (int) store_f32);
     const uint8_t * Wg = (const uint8_t *) gw->data, * Wu = (const uint8_t *) uw->data; float * D = (float *) glu->data; const size_t eb = (size_t) gw->nb[2];
 #if defined(GGML_USE_HIP)
-    if (l1_prs_g != nullptr && !moe_cache_get_prefill_l1(gw, dev, &l1_arena_g, &l1_prs_g, &l1_slots_g, nullptr, /*count_hit=*/false)) {
-        l1_arena_g = nullptr; l1_prs_g = nullptr; l1_slots_g = 0;
+    size_t l1_stride_g = 0, l1_stride_u = 0;
+    if (l1_prs_g != nullptr && !moe_cache_get_prefill_l1(gw, dev, &l1_arena_g, &l1_prs_g, &l1_slots_g, &l1_stride_g, /*count_hit=*/false)) {
+        l1_arena_g = nullptr; l1_prs_g = nullptr; l1_slots_g = 0; l1_stride_g = 0;
     }
-    if (l1_prs_u != nullptr && !moe_cache_get_prefill_l1(uw, dev, &l1_arena_u, &l1_prs_u, &l1_slots_u, nullptr, /*count_hit=*/false)) {
-        l1_arena_u = nullptr; l1_prs_u = nullptr; l1_slots_u = 0;
+    if (l1_prs_u != nullptr && !moe_cache_get_prefill_l1(uw, dev, &l1_arena_u, &l1_prs_u, &l1_slots_u, &l1_stride_u, /*count_hit=*/false)) {
+        l1_arena_u = nullptr; l1_prs_u = nullptr; l1_slots_u = 0; l1_stride_u = 0;
     }
     mmb_routed_exact_glu_launch(gw, stream, Wg, Wu, eb, act_x, act_sx, ids_src1.get(), ids_dst.get(), bounds.get(),
         desc_big.get(), desc_small.get(), D, Dh, store_f32, M, K, n_rows_x, nbig_max, nsmall_max, dev,
         (const uint8_t *) l1_arena_g, l1_prs_g, l1_slots_g,
-        (const uint8_t *) l1_arena_u, l1_prs_u, l1_slots_u);
+        (const uint8_t *) l1_arena_u, l1_prs_u, l1_slots_u, l1_stride_g, l1_stride_u);
     CUDA_CHECK(cudaGetLastError());
 #endif
 }

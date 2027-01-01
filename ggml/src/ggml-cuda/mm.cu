@@ -1472,7 +1472,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         int64_t   nu = 0;
         int64_t   nt = 0;
         size_t    eb = 0;
-        const bool served = moe_cache_get_table(dst, src0, ctx.device, &arena, &n_slots, &eb, &remap, &nu, &nt) &&
+        size_t    slot_stride = 0;
+        const bool served = moe_cache_get_table(dst, src0, ctx.device, &arena, &n_slots, &eb, &remap, &nu, &nt,
+                                                &slot_stride) &&
                             (remap == nullptr || (nu == ids->ne[0] && nt == ids->ne[1]));
         if (served) {
             // Keep `ne[2]`/`nb` exactly as the full table so the dispatcher's kernel-family
@@ -1480,10 +1482,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             // bit-identical; only the base pointer moves to the arena, and the remapped ids stay
             // below `slots`, so the kernel never reads an expert outside the arena.  Unused expert
             // slots are never referenced by the ids and are only skipped over.
+            // expert-bundles Stage 4: `slot_stride` is the paired bundle slot record stride (== expert_bytes
+            // for per-table fallback); every routed kernel already derives its expert channel stride from
+            // nb[2], so writing it here is what makes a paired arena readable with no kernel change.
             GGML_UNUSED(n_slots);
             GGML_UNUSED(eb);
             ggml_tensor src0c = *src0;
             src0c.data = arena;
+            src0c.nb[2] = slot_stride;
+            src0c.nb[3] = (size_t) src0c.ne[2] * slot_stride;
             // The arena is a raw cudaMalloc, not a ggml buffer; drop `buffer` so the mmvq
             // compute-buffer padding clear (which would offset by `ggml_nbytes(src0)` = the FULL
             // expert count) is skipped and cannot memset past the compact arena.

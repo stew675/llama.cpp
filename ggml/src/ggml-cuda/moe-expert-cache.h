@@ -484,7 +484,8 @@ bool moe_cache_prefill_stream(const struct ggml_tensor * weight, const struct gg
 // cache-managed (caller uses the normal path).
 bool moe_cache_get_table(const struct ggml_tensor * op, const struct ggml_tensor * weight_cpy, int device,
                          void ** arena, int64_t * n_slots,
-                         size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok);
+                         size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok,
+                         size_t * slot_stride);
 
 // TODO #388: IN-PLACE consume of a table a transport has STAGED into a ring slot.  `slot` holds this device's
 // WHOLE slice of the table in the table's own layout (expert `e` at `e * expert_bytes`), so a registered view
